@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MacHawkEye</title>
+<style>
+:root{--bg:#0d1016;--panel:#141821;--panel2:#1a1f2b;--line:#262c3a;--fg:#e4e7ee;--dim:#8b93a7;--accent:#5b8cff;
+--crit:#ff4d5e;--high:#ff8f3d;--med:#f5c542;--low:#43c1e8;--info:#8b93a7;--ok:#3ccf91}
+*{box-sizing:border-box}
+body{margin:0;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;background:var(--bg);color:var(--fg)}
+code,pre,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+a{color:var(--accent);cursor:pointer;text-decoration:none}
+header{display:flex;align-items:center;gap:18px;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:5}
+header .logo{font-weight:800;letter-spacing:.5px;font-size:15px}
+header .logo span{color:var(--accent)}
+nav{display:flex;gap:4px}
+nav button{background:none;border:0;color:var(--dim);padding:7px 12px;border-radius:6px;cursor:pointer;font:inherit;font-weight:600}
+nav button.active,nav button:hover{background:var(--panel2);color:var(--fg)}
+header .meta{margin-left:auto;color:var(--dim);font-size:12px;text-align:right}
+main{padding:18px;max-width:1500px;margin:0 auto}
+.grid{display:grid;gap:12px}
+.cards{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.card .n{font-size:26px;font-weight:800}
+.card .l{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+.card.sev{border-left:4px solid}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-top:14px}
+.panel h3{margin:0 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim)}
+.two{grid-template-columns:1fr 1fr}
+@media(max-width:1000px){.two{grid-template-columns:1fr}}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px;position:sticky;top:0;background:var(--panel)}
+tr.click:hover{background:var(--panel2);cursor:pointer}
+td.path{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all}
+.pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px;font-weight:700;text-transform:uppercase}
+.critical{color:#fff;background:var(--crit)}.high{color:#111;background:var(--high)}.medium{color:#111;background:var(--med)}
+.low{color:#111;background:var(--low)}.info,.none{color:#111;background:var(--info)}
+.tag{display:inline-block;padding:1px 7px;border-radius:4px;background:var(--panel2);border:1px solid var(--line);font-size:11px;margin:1px 2px 1px 0;color:var(--dim)}
+.bar{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden}
+.bar>div{height:100%;background:var(--accent)}
+.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+input,select,textarea{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit}
+textarea{width:100%;min-height:110px;font-family:ui-monospace,Menlo,monospace;font-size:12px}
+button.btn{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:7px 12px;font:inherit;font-weight:600;cursor:pointer}
+button.ghost{background:var(--panel2);color:var(--fg);border:1px solid var(--line)}
+.chip{cursor:pointer;user-select:none}
+.chip.on{border-color:var(--accent);color:var(--fg)}
+.finding{border:1px solid var(--line);border-left:4px solid var(--info);border-radius:8px;margin-bottom:8px;background:var(--panel)}
+.finding.critical-b{border-left-color:var(--crit)}.finding.high-b{border-left-color:var(--high)}
+.finding.medium-b{border-left-color:var(--med)}.finding.low-b{border-left-color:var(--low)}
+.finding .head{display:flex;gap:10px;align-items:center;padding:9px 12px;cursor:pointer}
+.finding .title{font-weight:600}
+.finding .sub{color:var(--dim);font-size:12px}
+.finding .body{padding:0 12px 12px;display:none}
+.finding.open .body{display:block}
+pre{background:#0a0d12;border:1px solid var(--line);border-radius:6px;padding:9px;overflow:auto;max-height:380px;margin:6px 0;white-space:pre-wrap;word-break:break-all}
+pre.cmd{color:#9fe6b8}
+.kv{display:grid;grid-template-columns:170px 1fr;gap:4px 12px}
+.kv div:nth-child(odd){color:var(--dim)}
+.layout{display:grid;grid-template-columns:270px 1fr;gap:14px}
+.qlist{max-height:75vh;overflow:auto}
+.qlist .cat{color:var(--dim);font-size:11px;text-transform:uppercase;margin:12px 0 4px;letter-spacing:.6px}
+.qlist a{display:block;padding:4px 6px;border-radius:5px;color:var(--fg)}
+.qlist a:hover,.qlist a.on{background:var(--panel2)}
+.muted{color:var(--dim)}
+.warn{color:var(--med)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:20}
+.modal.show{display:flex}
+.modal .box{background:var(--panel);border:1px solid var(--line);border-radius:10px;width:min(1000px,94vw);max-height:90vh;overflow:auto;padding:16px}
+.prize{display:flex;align-items:center;gap:8px;margin:3px 0}
+.prize .w{width:34px;text-align:right;font-weight:700}
+.prize .bar{flex:0 0 120px}
+.hij{color:var(--crit);font-weight:700}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">Mac<span>Hawk</span>Eye <span class="muted" style="font-weight:400">v2</span></div>
+  <nav id="nav"></nav>
+  <div class="meta" id="meta"></div>
+</header>
+<main id="main"></main>
+<div class="modal" id="modal"><div class="box" id="modalbox"></div></div>
+<script>
+"use strict";
+const TOKEN = "__MHE_TOKEN__";
+const SEVS = ["critical","high","medium","low","info"];
+const state = {tab: "overview", findings: {sev: new Set(["critical","high","medium"]), vendor: "", search: "", rule: "", status: ""},
+               bins: {search: "", filter: "", order: "risk"}, query: {sql: "", id: ""}};
+
+// ---------- safe DOM helpers (all scanned data is attacker-controlled: never innerHTML it)
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) {
+    if (k === null || k === undefined || k === false) continue;
+    e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+  return e;
+}
+const pill = s => h("span", {class: "pill " + (s || "none")}, s || "none");
+const tag = t => h("span", {class: "tag"}, t);
+const json = o => JSON.stringify(o, null, 2);
+async function api(path, body) {
+  const opt = {headers: {"X-MHE-Token": TOKEN}};
+  if (body !== undefined) { opt.method = "POST"; opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(path, opt);
+  const ct = r.headers.get("Content-Type") || "";
+  const data = ct.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) throw new Error((data && data.error) || r.statusText);
+  return data;
+}
+function qs(o) { return Object.entries(o).filter(([, v]) => v !== "" && v !== null && v !== undefined)
+  .map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&"); }
+const main = () => document.getElementById("main");
+function setMain(...kids) { const m = main(); m.replaceChildren(...kids.flat().filter(k => k !== "" && k !== null && k !== undefined)); }
+function err(e) { setMain(h("div", {class: "panel warn"}, "Error: " + e.message)); }
+
+// ---------- navigation
+const TABS = [["overview","Overview"],["findings","Findings"],["binaries","Binaries"],["hunt","Hunt (SQL)"],
+              ["ents","Entitlements"],["mach","Mach services"],["reports","Reports"]];
+function renderNav() {
+  const nav = document.getElementById("nav");
+  nav.replaceChildren(...TABS.map(([id, label]) => h("button", {class: state.tab === id ? "active" : "",
+    onclick: () => go(id)}, label)));
+}
+function go(tab, arg) { state.tab = tab; location.hash = tab + (arg ? "/" + encodeURIComponent(arg) : ""); }
+window.addEventListener("hashchange", route);
+function route() {
+  const raw = location.hash.slice(1) || "overview";
+  const i = raw.indexOf("/");
+  const tab = i < 0 ? raw : raw.slice(0, i), arg = i < 0 ? "" : raw.slice(i + 1);
+  state.tab = tab; renderNav();
+  const views = {overview, findings, binaries, hunt, ents, mach, reports, binary: () => binaryView(decodeURIComponent(arg || ""))};
+  (views[tab] || overview)().catch(err);
+}
+
+// ---------- overview
+async function overview() {
+  const ov = await api("/api/overview");
+  const m = ov.meta || {}, os = m.os || {}, c = ov.counts;
+  document.getElementById("meta").replaceChildren(
+    h("div", null, [os.product, os.version, os.build ? "(" + os.build + ")" : "", os.arch].filter(Boolean).join(" ") || "scan"),
+    h("div", null, "scanned " + (m.started || "?") + " as " + (m.principal || "?")));
+  const sevCards = SEVS.map(s => h("div", {class: "card sev", style: "border-left-color:var(--" + ({critical:"crit",high:"high",medium:"med",low:"low",info:"info"})[s] + ")",
+    onclick: () => { state.findings.sev = new Set([s]); go("findings"); }},
+    h("div", {class: "n"}, ov.severity[s]), h("div", {class: "l"}, s)));
+  const assets = [["binaries", c.binaries], ["Apple", c.apple], ["3rd party", c.third_party], ["entitled", c.with_entitlements],
+    ["priv. high", c.privileged_high], ["inject. high", c.injectable_high], ["launchd jobs", c.launchd_jobs],
+    ["mach services", c.mach_services], ["helpers", c.helpers], ["Electron", c.electron], ["running", c.running]]
+    .map(([l, n]) => h("div", {class: "card"}, h("div", {class: "n"}, n), h("div", {class: "l"}, l)));
+  const maxRule = Math.max(1, ...ov.rules.map(r => r.n));
+  const rules = h("table", null, h("tr", null, h("th", null, "rule"), h("th", null, "findings"), h("th", null, "")),
+    ov.rules.map(r => h("tr", {class: "click", onclick: () => { state.findings.rule = r.rule; state.findings.sev = new Set(SEVS); go("findings"); }},
+      h("td", {class: "mono"}, r.rule), h("td", null, r.n),
+      h("td", {style: "width:40%"}, h("div", {class: "bar"}, h("div", {style: "width:" + (100 * r.n / maxRule) + "%"}))))));
+  const top = h("table", null, h("tr", null, ["risk", "level", "priv", "inject", "#", "path"].map(x => h("th", null, x))),
+    ov.top_binaries.map(b => h("tr", {class: "click", onclick: () => go("binary", b.id)},
+      h("td", null, b.risk_score), h("td", null, pill(b.risk_level)), h("td", null, b.privileged), h("td", null, b.injectable),
+      h("td", null, b.findings_count), h("td", {class: "path"}, b.path, b.is_apple ? " " : "", b.is_apple ? tag("Apple") : ""))));
+  const warns = (m.warnings || []).map(w => h("div", {class: "warn"}, "⚠ " + w));
+  setMain(
+    h("div", {class: "grid cards"}, sevCards),
+    warns.length ? h("div", {class: "panel"}, h("h3", null, "Coverage warnings"), warns) : "",
+    h("div", {class: "grid two"},
+      h("div", {class: "panel"}, h("h3", null, "Top targets"), top),
+      h("div", {class: "panel"}, h("h3", null, "Findings by rule"), rules)),
+    h("div", {class: "panel"}, h("h3", null, "Assets"), h("div", {class: "grid cards"}, assets)));
+}
+
+// ---------- findings
+function findingCard(f, opts = {}) {
+  const card = h("div", {class: "finding " + f.severity + "-b"});
+  const status = h("select", {onchange: async e => { await api("/api/triage", {id: f.id, status: e.target.value}); }},
+    ["new","investigating","confirmed","false-positive","reported","wontfix"].map(s => h("option", {value: s, selected: s === f.status}, s)));
+  status.addEventListener("click", e => e.stopPropagation());
+  const head = h("div", {class: "head", onclick: () => card.classList.toggle("open")},
+    pill(f.severity), h("div", {style: "flex:1"}, h("div", {class: "title"}, f.title),
+      h("div", {class: "sub mono"}, f.path, "  ", tag(f.rule), f.is_apple ? tag("Apple") : tag("3rd party"))), status);
+  const body = h("div", {class: "body"},
+    h("p", null, f.detail),
+    f.hint ? [h("div", {class: "muted"}, "How to verify"), h("pre", {class: "cmd"}, f.hint)] : "",
+    h("div", {class: "muted"}, "Bounty bucket: ", f.bounty || "-"),
+    h("details", null, h("summary", {class: "muted"}, "Evidence"), h("pre", null, json(f.evidence))),
+    (f.refs || []).length ? h("div", null, "References: ", f.refs.map(r => h("a", {href: r, target: "_blank", rel: "noopener noreferrer"}, r + " "))) : "",
+    h("div", {class: "toolbar", style: "margin-top:8px"},
+      f.binary_id ? h("button", {class: "btn ghost", onclick: () => go("binary", f.binary_id)}, "Open binary dossier") : "",
+      h("button", {class: "btn", onclick: () => draft(f.id)}, "Bug bounty draft")));
+  card.append(head, body);
+  if (opts.open) card.classList.add("open");
+  return card;
+}
+async function draft(id) {
+  const d = await api("/api/draft?id=" + id);
+  const pre = h("pre", {style: "max-height:65vh"}, d.markdown);
+  showModal(h("div", null, h("div", {class: "toolbar"}, h("b", {style: "flex:1"}, "Report draft (Markdown)"),
+    h("button", {class: "btn", onclick: () => navigator.clipboard.writeText(d.markdown)}, "Copy"),
+    h("button", {class: "btn ghost", onclick: hideModal}, "Close")), pre));
+}
+function showModal(content) { document.getElementById("modalbox").replaceChildren(content); document.getElementById("modal").classList.add("show"); }
+function hideModal() { document.getElementById("modal").classList.remove("show"); }
+document.getElementById("modal").addEventListener("click", e => { if (e.target.id === "modal") hideModal(); });
+
+async function findings() {
+  const F = state.findings;
+  const list = h("div", null, h("div", {class: "muted"}, "loading…"));
+  async function load() {
+    const rows = await api("/api/findings?" + qs({severity: [...F.sev].join(","), vendor: F.vendor, search: F.search,
+      rule: F.rule, status: F.status, limit: 500}));
+    list.replaceChildren(h("div", {class: "muted", style: "margin-bottom:8px"}, rows.length + " findings"), ...rows.map(f => findingCard(f)));
+  }
+  const chips = SEVS.map(s => { const c = h("span", {class: "tag chip" + (F.sev.has(s) ? " on" : ""), onclick: () => {
+    F.sev.has(s) ? F.sev.delete(s) : F.sev.add(s); c.classList.toggle("on"); load(); }}, s); return c; });
+  const search = h("input", {placeholder: "search path / title / identifier", value: F.search, oninput: e => { F.search = e.target.value; debounce(load); }});
+  const rule = h("input", {placeholder: "rule (e.g. XPC*)", value: F.rule, size: 14, oninput: e => { F.rule = e.target.value; debounce(load); }});
+  const vendor = h("select", {onchange: e => { F.vendor = e.target.value; load(); }},
+    [["", "all vendors"], ["apple", "Apple (ASB)"], ["third-party", "3rd party"]].map(([v, l]) => h("option", {value: v, selected: F.vendor === v}, l)));
+  const status = h("select", {onchange: e => { F.status = e.target.value; load(); }},
+    ["", "new", "investigating", "confirmed", "false-positive", "reported", "wontfix"].map(v => h("option", {value: v, selected: F.status === v}, v || "any status")));
+  setMain(h("div", {class: "toolbar"}, chips, search, rule, vendor, status), list);
+  await load();
+}
+let _deb; function debounce(fn) { clearTimeout(_deb); _deb = setTimeout(fn, 250); }
+
+// ---------- binaries
+async function binaries() {
+  const B = state.bins;
+  const tbody = h("tbody");
+  async function load() {
+    const rows = await api("/api/binaries?" + qs({search: B.search, filter: B.filter, order: B.order, limit: 400}));
+    tbody.replaceChildren(...rows.map(b => h("tr", {class: "click", onclick: () => go("binary", b.id)},
+      h("td", null, b.risk_score), h("td", null, pill(b.risk_level)), h("td", null, b.privileged), h("td", null, b.injectable),
+      h("td", {class: "path"}, b.path), h("td", {class: "mono"}, b.identifier || ""),
+      h("td", null, b.is_apple ? tag("Apple") : "", b.run_as_root ? tag("root") : "", b.is_running ? tag("running") : "",
+        b.mach_services ? tag("XPC") : ""))));
+  }
+  const filters = ["", "apple", "third-party", "root", "suid", "running", "helpers", "daemons", "injectable", "privileged", "no-lv", "entitled", "writable"];
+  setMain(h("div", {class: "toolbar"},
+    h("input", {placeholder: "search path / identifier / signer / bundle id", size: 40, value: B.search, oninput: e => { B.search = e.target.value; debounce(load); }}),
+    h("select", {onchange: e => { B.filter = e.target.value; load(); }}, filters.map(f => h("option", {value: f, selected: B.filter === f}, f || "all binaries"))),
+    h("select", {onchange: e => { B.order = e.target.value; load(); }}, [["risk", "by risk"], ["prize", "by prize"], ["path", "by path"]].map(([v, l]) => h("option", {value: v, selected: B.order === v}, l)))),
+    h("div", {class: "panel"}, h("table", null, h("thead", null, h("tr", null, ["risk", "level", "priv", "inject", "path", "identifier", ""].map(x => h("th", null, x)))), tbody)));
+  await load();
+}
+
+async function binaryView(id) {
+  const b = await api("/api/binary?" + qs({id}));
+  const f = b.facts || {};
+  const yes = v => v ? "yes" : "no";
+  const kv = (pairs) => h("div", {class: "kv"}, pairs.flatMap(([k, v]) => [h("div", null, k), h("div", {class: "mono"}, v === undefined || v === null || v === "" ? "-" : v)]));
+  const prizes = (f.prizes || []).map(p => h("div", {class: "prize"}, h("span", {class: "w"}, p.weight),
+    h("div", {class: "bar"}, h("div", {style: "width:" + p.weight + "%"})), h("span", null, p.cap), h("span", {class: "muted mono"}, p.source + " · " + p.key)));
+  const dylibs = h("table", null, h("tr", null, ["kind", "status", "dylib", "resolved", "reason"].map(x => h("th", null, x))),
+    (b.dylibs || []).map(d => h("tr", null, h("td", null, d.kind), h("td", {class: d.hijackable ? "hij" : ""}, d.status + (d.hijackable ? " ⚠" : "")),
+      h("td", {class: "path"}, d.raw), h("td", {class: "path"}, d.resolved !== d.raw ? d.resolved : ""), h("td", null, d.reason))));
+  const ents = h("table", null, Object.entries(b.entitlements || {}).sort().map(([k, v]) => h("tr", null, h("td", {class: "mono"}, k), h("td", {class: "mono"}, JSON.stringify(v)))));
+  const imports = Object.entries(f.imports || {}).map(([g, s]) => h("div", null, h("b", null, g + ": "), h("span", {class: "mono"}, s.join(", "))));
+  const bi = b.bundle_info || {};
+  setMain(
+    h("div", {class: "toolbar"}, h("button", {class: "btn ghost", onclick: () => history.back()}, "← back"),
+      h("h2", {style: "margin:0;font-size:16px", class: "mono"}, b.path), pill(b.risk_level)),
+    h("div", {class: "grid two"},
+      h("div", {class: "panel"}, h("h3", null, "Identity & hardening"), kv([
+        ["signer", b.signer || (b.adhoc ? "ad-hoc" : b.signed ? "?" : "unsigned")], ["identifier", b.identifier], ["team id", b.team_id],
+        ["Apple", yes(b.is_apple)], ["platform binary", yes(b.platform_binary)], ["cs flags", b.cs_flag_names],
+        ["hardened runtime", yes(b.hardened_runtime)], ["library validation off", yes(b.lib_validation_off) + " " + (f.lib_validation_off_reasons || []).join(", ")],
+        ["DYLD env honored", yes(b.dyld_env_allowed) + " " + (f.dyld_env_reasons || []).join(", ")], ["get-task-allow", yes(b.get_task_allow)],
+        ["launch constraints", f.launch_constraints && Object.keys(f.launch_constraints).length ? JSON.stringify(f.launch_constraints) : "none"],
+        ["cdhash", b.cdhash], ["trust cache", b.in_trust_cache ? "yes (cat " + b.trust_cache_category + ")" : "no/unknown"],
+        ["archs", b.archs], ["file", (b.owner || "") + ":" + (b.grp || "") + " " + (b.mode || "") + (b.suid ? " SUID" : "") + (b.sgid ? " SGID" : "")],
+        ["writable by user", b.writable_reason || "no"], ["runs as root", f.root_reason || "no"],
+        ["running", (f.running || []).map(p => p.pid + "(" + p.user + ")").join(", ") || "no"],
+        ["mach services", b.mach_services], ["bundle", (b.bundle || "") + " " + (b.bundle_id || "")]])),
+      h("div", {class: "panel"}, h("h3", null, "Prize: what code inside it gets"), prizes.length ? prizes : h("div", {class: "muted"}, "nothing obvious"),
+        bi.url_schemes && bi.url_schemes.length ? [h("h3", {style: "margin-top:14px"}, "URL schemes"), bi.url_schemes.map(tag)] : "",
+        bi.is_electron ? [h("h3", {style: "margin-top:14px"}, "Electron fuses"), h("pre", null, json(bi.electron_fuses))] : "",
+        (b.jobs || []).length ? [h("h3", {style: "margin-top:14px"}, "launchd"), b.jobs.map(j => h("div", {class: "mono"}, j.label + " [" + j.domain + "] user=" + j.user + " " + j.plist_path))] : "")),
+    h("div", {class: "panel"}, h("h3", null, "Findings (" + b.findings.length + ")"), b.findings.map(x => findingCard(Object.assign({is_apple: b.is_apple}, x), {open: b.findings.length < 3}))),
+    h("div", {class: "panel"}, h("h3", null, "Entitlements"), Object.keys(b.entitlements || {}).length ? ents : h("div", {class: "muted"}, "none")),
+    h("div", {class: "panel"}, h("h3", null, "Dylibs"), dylibs),
+    h("div", {class: "grid two"},
+      h("div", {class: "panel"}, h("h3", null, "Interesting imports"), imports.length ? imports : h("div", {class: "muted"}, "none"),
+        (f.objc_markers || []).length ? [h("h3", {style: "margin-top:14px"}, "ObjC markers"), f.objc_markers.map(tag)] : ""),
+      h("div", {class: "panel"}, h("h3", null, "XPC-looking selectors"), h("pre", null, (f.xpc_selectors || []).join("\n") || "-"),
+        h("h3", null, "Interesting strings"), h("pre", null, (f.interesting_strings || []).join("\n") || "-"))),
+    h("div", {class: "panel"}, h("details", null, h("summary", {class: "muted"}, "Raw facts (JSON)"), h("pre", null, json(f)))));
+}
+
+// ---------- hunt (SQL)
+function resultTable(res) {
+  if (!res.columns.length) return h("div", {class: "muted"}, "no columns");
+  const pathCol = res.columns.indexOf("path");
+  return h("div", null, h("div", {class: "muted", style: "margin:6px 0"}, res.rows.length + " rows"),
+    h("div", {style: "overflow:auto;max-height:65vh"}, h("table", null, h("thead", null, h("tr", null, res.columns.map(c => h("th", null, c)))),
+      h("tbody", null, res.rows.map(r => h("tr", pathCol >= 0 ? {class: "click", onclick: () => go("binary", r[pathCol])} : null,
+        r.map(v => h("td", {class: typeof v === "string" && v.startsWith("/") ? "path" : ""}, v === null ? "" : String(v)))))))));
+}
+function toCSV(res) {
+  const esc = v => { v = v === null ? "" : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  return [res.columns.map(esc).join(","), ...res.rows.map(r => r.map(esc).join(","))].join("\n");
+}
+async function hunt() {
+  const qlist = await api("/api/queries");
+  const out = h("div");
+  const desc = h("div", {class: "muted", style: "margin-bottom:6px"});
+  const ta = h("textarea", {spellcheck: "false"}, state.query.sql || "SELECT path, risk_level, privileged_reasons FROM binaries ORDER BY risk_score DESC LIMIT 50");
+  let last = null;
+  async function run() {
+    state.query.sql = ta.value;
+    out.replaceChildren(h("div", {class: "muted"}, "running…"));
+    try { last = await api("/api/query", {sql: ta.value}); out.replaceChildren(resultTable(last)); }
+    catch (e) { out.replaceChildren(h("div", {class: "warn"}, e.message)); }
+  }
+  ta.addEventListener("keydown", e => { if ((e.metaKey || e.ctrlKey) && e.key === "Enter") run(); });
+  let cat = null;
+  const side = h("div", {class: "panel qlist"});
+  for (const q of qlist) {
+    if (q.category !== cat) { cat = q.category; side.append(h("div", {class: "cat"}, cat)); }
+    side.append(h("a", {title: q.description, onclick: () => { ta.value = q.sql; desc.textContent = q.title + " — " + q.description; run(); }}, q.title));
+  }
+  setMain(h("div", {class: "layout"}, side, h("div", null,
+    h("div", {class: "panel"}, desc, ta, h("div", {class: "toolbar", style: "margin-top:8px"},
+      h("button", {class: "btn", onclick: run}, "Run (⌘/Ctrl+Enter)"),
+      h("button", {class: "btn ghost", onclick: () => { if (last) navigator.clipboard.writeText(toCSV(last)); }}, "Copy CSV"),
+      h("span", {class: "muted"}, "read-only · tables: binaries, findings, entitlements, dylibs, imports, launchd_jobs, mach_services, bundles, tcc, processes, auth_rules, scripts · view: executables (legacy)"))),
+    h("div", {class: "panel"}, out))));
+  if (state.query.sql) run();
+}
+
+// ---------- entitlements / mach
+async function ents() {
+  const out = h("div");
+  const inp = h("input", {placeholder: "entitlement (wildcards: *tcc*, com.apple.private.*)", size: 50, value: "com.apple.private.tcc*"});
+  async function load() {
+    const rows = await api("/api/ent?" + qs({pattern: inp.value || "*"}));
+    out.replaceChildren(h("div", {class: "muted"}, rows.length + " holders"), h("table", null, h("tr", null, ["key", "path", "value", "inject", "risk"].map(x => h("th", null, x))),
+      rows.map(r => h("tr", {class: "click", onclick: () => go("binary", r.id)}, h("td", {class: "mono"}, r.key), h("td", {class: "path"}, r.path),
+        h("td", {class: "mono"}, (r.value || "").slice(0, 160)), h("td", null, r.injectable), h("td", null, pill(r.risk_level))))));
+  }
+  inp.addEventListener("input", () => debounce(load));
+  setMain(h("div", {class: "toolbar"}, inp), h("div", {class: "panel"}, out));
+  await load();
+}
+async function mach() {
+  const out = h("div");
+  const inp = h("input", {placeholder: "mach service name", size: 40});
+  async function load() {
+    const rows = await api("/api/mach?" + qs({pattern: inp.value}));
+    out.replaceChildren(h("div", {class: "muted"}, rows.length + " services"), h("table", null, h("tr", null, ["service", "domain", "user", "program", "risk"].map(x => h("th", null, x))),
+      rows.map(r => h("tr", r.binary_id ? {class: "click", onclick: () => go("binary", r.binary_id)} : null, h("td", {class: "mono"}, r.name), h("td", null, r.domain),
+        h("td", null, r.user), h("td", {class: "path"}, r.program || ""), h("td", null, r.risk_level ? pill(r.risk_level) : "")))));
+  }
+  inp.addEventListener("input", () => debounce(load));
+  setMain(h("div", {class: "toolbar"}, inp), h("div", {class: "panel"}, out));
+  await load();
+}
+
+// ---------- reports
+async function reports() {
+  async function dl(fmt) {
+    const r = await fetch("/api/report?format=" + fmt, {headers: {"X-MHE-Token": TOKEN}});
+    const blob = await r.blob();
+    const a = h("a", {href: URL.createObjectURL(blob), download: "machawkeye-report." + (fmt === "sarif" ? "sarif.json" : fmt)});
+    document.body.append(a); a.click(); a.remove();
+  }
+  const rules = await api("/api/rules");
+  setMain(h("div", {class: "panel"}, h("h3", null, "Export"), h("div", {class: "toolbar"},
+      ["md", "html", "json", "sarif"].map(f => h("button", {class: "btn ghost", onclick: () => dl(f)}, f.toUpperCase()))),
+      h("p", {class: "muted"}, "Per-finding bug bounty drafts: open a finding and click “Bug bounty draft”. Diff two scans from the CLI: machawkeye diff old.db new.db")),
+    h("div", {class: "panel"}, h("h3", null, "Detection rules"), h("table", null, rules.map(r => h("tr", null, h("td", {class: "mono"}, r.id), h("td", null, r.description))))));
+}
+
+route();
+</script>
+</body>
+</html>

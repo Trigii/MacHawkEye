@@ -1,0 +1,27 @@
+name: machawkeye
+on:
+  push:
+    paths: ["machawkeye/**", "tests/**", ".github/workflows/machawkeye.yml"]
+  pull_request:
+jobs:
+  tests:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unit + end-to-end tests (synthetic macOS filesystem)
+        run: python -m unittest discover -s tests -v
+      - name: Real scan of macOS system binaries
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye scan /usr/libexec /usr/bin /System/Applications -o ci.db -q -j 3
+          python -m machawkeye overview -d ci.db
+          python -m machawkeye findings -d ci.db -s high -n 30
+      - name: Cross-check signature parser against codesign
+        if: runner.os == 'macOS'
+        run: python tests/verify_codesign.py ci.db 60

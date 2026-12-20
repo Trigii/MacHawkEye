@@ -28,3 +28,12 @@ Temporary Items
 
 
 xcuserdata/
+# MacHawkEye v2
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.egg-info/
+build/
+dist/

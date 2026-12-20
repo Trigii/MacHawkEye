@@ -1,74 +1,201 @@
-# MacHawkEye
+# MacHawkEye v2
 
-Engine for analyzing binaries on macOS systems to identify potential vulnerabilities
+**macOS attack-surface & privilege-escalation hunter for red teamers and bug bounty researchers.**
 
-<img width="781" alt="image" src="https://github.com/Trigii/MacHawkEye/assets/17181413/8f0b916a-21e9-41b5-9f84-7cf518853e01">
+MacHawkEye scans a Mac (or an offline copy of one), parses every Mach-O with its own code-signature parser, joins it with
+system context (TCC, launchd, XPC, auth.db, running processes, Electron fuses, trust caches) and ranks **attack paths**:
 
-## Run the engine
+> *door* (how you get code into the binary) **×** *prize* (what that code gets: TCC, root, SIP bypass, task ports...)
 
-- Install pyimg4
-
-```bash
-pip3 install pyimg4
-# And make sure you have the binary pyimg4 in PATH
-```
-
-- Install [trustcache](https://github.com/CRKatri/trustcache)
-
-```bash
-Download it from https://github.com/CRKatri/trustcache and put it in the PATH
-```
-
-- Create a copy of `$HOME/Library/Application Support/com.apple.TCC/TCC.db`. From Terminal with FDA permissions: 
-
-```bash
-cp "$HOME/Library/Application Support/com.apple.TCC/TCC.db" /tmp/TCC_user.db && sudo chmod +r /tmp/TCC_user.db
-```
-
-- Create a copy of `/Library/Application Support/com.apple.TCC/TCC.db`. From Terminal with FDA permissions:
-
-```bash
-cp "/Library/Application Support/com.apple.TCC/TCC.db" /tmp/TCC_system.db && chmod +r /tmp/TCC_system.db
-```
-
-- Create a copy of `/var/db/auth.db`. From Terminal with FDA permissions:
-
-```bash
-sudo cp "/var/db/auth.db" /tmp/auth.db && sudo chmod +r /tmp/auth.db
-```
-
-Run:
-
-```bash
-./MacHawkEye-engine  --user-tcc-db /tmp/TCC_user.db --system-tcc-db /tmp/TCC_system.db --auth-db /tmp/auth.db -o /tmp/executables.db
+Everything lives in one command: scan, interactive shell, web dashboard, SQL hunting, diffs between macOS versions and
+bug-bounty report drafts.
 
 ```
-
-## Run the GUI
-
-### Run from Xcode
-- Open the GUI project on Xcode and click the Run button (it will build and run the GUI automatically)
-
-### Run from Terminal
-
-- Build the project on Xcode (`Product -> Build`)
-
-- Navigate to the build (location is under `File -> Project Settings` on Xcode):
-```bash
-cd $HOME/Library/Developer/Xcode/DerivedData/MacHawkEye-gui-{RANDOM}
+machawkeye scan --serve          # scan the whole system and open the dashboard
 ```
 
-- Execute the GUI:
+<img width="781" alt="legacy GUI" src="https://github.com/Trigii/MacHawkEye/assets/17181413/8f0b916a-21e9-41b5-9f84-7cf518853e01">
+
+---
+
+## Install
+
+Python 3.8+ and **no third-party dependencies** (the Python shipped with the Xcode Command Line Tools works).
+
 ```bash
-./MacHawkEye-gui.app/Contents/MacOS/MacHawkEye-gui
+git clone https://github.com/Trigii/MacHawkEye && cd MacHawkEye
+python3 -m machawkeye --help          # run from the checkout
+# or
+pip3 install .  &&  machawkeye --help
 ```
-### Usage
-- Enter the path to the generated DB from the engine under the Configuration tab (default location is `/tmp/executables.db`):
-![image](https://github.com/Trigii/MacHawkEye/assets/95245480/1e6e01bc-fe73-4482-abda-d399b3f37c57)
 
+For full coverage give your terminal **Full Disk Access** (to read the TCC databases) and run with `sudo` if you want
+`/var/db/auth.db`. When run with `sudo`, writability is still evaluated for the *invoking* user (the attacker model),
+not root. Optional: `pip3 install pyimg4` + [trustcache](https://github.com/CRKatri/trustcache) for `--trust-cache`.
 
-- Run prebuilt queries or customize your own queries and run them against the DB:
-![image](https://github.com/Trigii/MacHawkEye/assets/95245480/d8d4a810-a07c-4118-bc61-6ed51840a3fe)
+## Quick start
 
-- Visualize the results:
-![image](https://github.com/Trigii/MacHawkEye/assets/95245480/38289aa5-9b8b-47ea-a00e-33c2ae83a682)
+```bash
+machawkeye scan -o mac.db                 # full system scan (/, launchd, TCC, processes, helpers...)
+machawkeye overview -d mac.db             # summary + top targets
+machawkeye findings -d mac.db -s high -v  # best leads with "how to verify" commands
+machawkeye show -d mac.db tccd            # full dossier of a binary
+machawkeye shell -d mac.db                # interactive hunting shell
+machawkeye serve -d mac.db --open         # web dashboard on http://localhost:8765
+```
+
+### What it finds
+
+| Rule | Attack path |
+|---|---|
+| `INJ-DYLD-INSERT` | `DYLD_INSERT_LIBRARIES` honored + no library validation on a binary with TCC / private entitlements |
+| `INJ-DYLIB-HIJACK` | linked dylib missing, writable, or shadowed by an earlier `@rpath` entry the user can create (root daemons = LPE) |
+| `INJ-RELOCATE-HIJACK` | relative imports + LV off + **no launch constraints** → copy the binary next to a malicious dylib, entitlements travel with it |
+| `INJ-DLOPEN` | runtime `dlopen`/`NSBundle` loading with LV off on a valuable binary |
+| `INJ-TASK-PORT` | `get-task-allow` on a binary that holds something worth stealing |
+| `INJ-ELECTRON` | Electron fuses `RunAsNode`, `NODE_OPTIONS`, `--inspect`, ASAR integrity → JS injection inheriting the app's TCC |
+| `XPC-CLIENT-CHECK` | privileged XPC server that validates clients by **PID** (PID-reuse race) or not at all; lists `...withReply:` methods that look dangerous |
+| `XPC-PRIV-METHODS` | root helper exposing powerful methods (check the code requirement it enforces) |
+| `IPC-TCC-DEPUTY` | TCC-entitled binary with mach services / URL schemes / AppleScript / document handlers (confused deputy) |
+| `AUTH-WEAK-RULE` | authorizationdb rights of a component granted to everyone |
+| `FS-LAUNCHD-WRITABLE` | writable launchd plist, program, missing-but-creatable program or script argument (daemon → root) |
+| `FS-WRITABLE-PRIV-BINARY` | user-writable SUID / root / TCC-holding binary (notes path-based TCC grants) |
+| `FS-TMP-RACE` | root process with hardcoded `/tmp`, `/Users/Shared` paths (symlink / TOCTOU) |
+| `SUID-NONAPPLE` | third-party setuid-root binaries, with `system()`/rpath/`LC_DYLD_ENVIRONMENT` notes |
+| `SIP-HERITABLE-SPAWN` | `com.apple.rootless.install.heritable` + spawns children → children inherit the SIP bypass |
+| `SANDBOX-EXCEPTIONS` | sandbox temporary exceptions (mach-lookup, files, raw SBPL) |
+| `PLATFORM-NO-LAUNCH-CONSTRAINTS` | very powerful Apple binary without launch constraints |
+| `INFO-*` | privileged IPC servers calling `system()`, `LC_DYLD_ENVIRONMENT`, unsigned root daemons |
+
+Each finding has severity, evidence, a **how-to-verify** hint, references and the
+[Apple Security Bounty](https://security.apple.com/bounty/categories) bucket it could map to (TCC bypass, sandbox escape,
+Gatekeeper, logic/LPE...) or *third-party vendor* when the code is not Apple's.
+
+### What it extracts per binary (pure Python, works offline on any OS)
+
+* fat/thin slices, file type, PIE, `__RESTRICT`, encryption, platform/min OS/SDK
+* code signature: identifier, team ID, signer & certificate chain, ad-hoc/linker-signed, CS flags, hardened runtime,
+  exec-seg flags, **cdhash**, XML and DER **entitlements**, **launch constraints**, platform binary
+* dylibs (load/weak/reexport/upward/lazy), `LC_RPATH`, `LC_DYLD_ENVIRONMENT` and full `@rpath/@executable_path/@loader_path`
+  resolution with dyld shared cache awareness
+* imported symbols (symtab + chained fixups) grouped by meaning: XPC server, PID vs audit-token checks, spawn/shell,
+  dlopen, Authorization, SMJobBless, task ports, TCC SPI, script engines
+* Objective-C selectors that look like NSXPC methods and validation markers
+  (`processIdentifier`, `auditToken`, `setCodeSigningRequirement:`)
+* embedded `__info_plist` / `__launchd_plist` (privileged helpers' `SMAuthorizedClients`)
+* interesting strings: temp paths, shells, interpreters, DYLD variables
+* owner/mode/SUID/ACLs/xattrs and **writability for the attacker user** (file or parent dir)
+
+System context: launchd daemons/agents (system, user and **bundle-embedded SMAppService** jobs), mach services, running
+processes and their users, TCC grants (user + system DB, bundle-id and path clients), authorization rules, privileged
+helper tools, app bundles (URL schemes, document types, XPC services, `SMPrivilegedExecutables`), Electron fuses, trust
+caches.
+
+## Interactive shell
+
+```
+$ machawkeye shell -d mac.db
+mhe > findings high XPC*
+mhe > use com.vendor.helper          # select a target
+mhe com.vendor.helper > show         # dossier: prize, entitlements, dylibs, selectors, strings, findings
+mhe com.vendor.helper > dylibs
+mhe > ents *rootless*                # who holds an entitlement
+mhe > mach com.apple.tccd            # who serves a mach service
+mhe > q hijackable-dylibs            # saved hunting query
+mhe > SELECT path FROM binaries WHERE lib_validation_off AND tcc_services LIKE '%AllFiles%'
+mhe > triage 42 confirmed "works on 26.2"
+mhe > draft 42 report.md             # bug bounty report draft
+```
+
+## Web dashboard
+
+`machawkeye serve` (or `scan --serve`) starts a local, dependency-free dashboard: overview, findings with triage status,
+binary dossiers, SQL hunting console with 30+ saved queries (including the legacy GUI prebuilt queries), entitlement and
+mach-service explorers, exports and one-click bug-bounty drafts.
+
+It binds to `127.0.0.1`, requires a per-run token on every API call (no CSRF from web pages), checks the `Host` header
+(no DNS rebinding), escapes all scanned data (binaries are attacker controlled) and runs SQL on a read-only connection.
+
+## Diff macOS versions
+
+New entitlements, new daemons and dropped hardening are where new bugs live:
+
+```bash
+machawkeye scan -o 26.1.db        # before the update
+machawkeye scan -o 26.2.db        # after the update / on the beta
+machawkeye diff 26.1.db 26.2.db   # new findings, entitlement changes ranked by value, new mach services & jobs
+```
+
+## Offline analysis
+
+```bash
+machawkeye scan --sysroot /Volumes/MacintoshHD -o target.db   # mounted disk, image or copied filesystem
+machawkeye analyze ./extracted/usr/libexec/somed              # single files, e.g. pulled from an IPSW
+```
+
+## Reports
+
+```bash
+machawkeye report -d mac.db -f html -o report.html   # also md, json, sarif
+machawkeye report -d mac.db --finding 42             # Apple Security Bounty style draft for one finding
+```
+
+## Database
+
+SQLite, one file per scan. Tables: `binaries` (one row per binary + full JSON dossier in `facts`), `findings`,
+`entitlements`, `dylibs`, `imports`, `launchd_jobs`, `mach_services`, `bundles`, `tcc`, `processes`, `auth_rules`,
+`scripts`, `scan_meta`. A legacy-compatible **`executables` view** keeps old MacHawkEye queries (`privileged`,
+`injectable`, `noLibVal`, `allowDyldEnv`, `isAppleBin`...) working.
+
+## Extending
+
+* **Rules**: add a function decorated with `@rule("MY-RULE", "...")` in `machawkeye/rules.py` that yields `Finding`s.
+  `f` contains all facts plus `prizes`, `lib_validation_off`, `dyld_env_allowed`, `run_as_root`, `tcc_grants`,
+  `launchd_jobs`, `bundle_info`...
+* **Knowledge**: entitlement and TCC values live in `machawkeye/knowledge.py`.
+* **Queries**: add hunting queries to `machawkeye/queries.py`; they show up in the CLI, shell and dashboard.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v              # builds a synthetic macOS filesystem full of known bugs
+python3 tests/verify_codesign.py mac.db 60            # on a Mac: cross-check cdhash/entitlements against codesign
+```
+
+CI (`.github/workflows/machawkeye.yml`) runs the suite on Linux and macOS and cross-checks the parser against `codesign`
+on real Apple binaries.
+
+## Notes for bug bounty hunters
+
+* Findings are **leads**, not confirmed vulnerabilities: static analysis cannot see every runtime check. Use the
+  how-to-verify hints and confirm with a PoC before reporting.
+* The Apple Security Bounty only covers Apple software; third-party findings go to the vendor's own program.
+  Amounts and categories change: check https://security.apple.com/bounty/categories.
+* Only test systems you own or are authorised to assess.
+
+---
+
+## Legacy v1 (Objective-C engine + SwiftUI GUI)
+
+The original engine (`MacHawkEye-engine/`) and GUI (`MacHawkEye-gui/`) are kept untouched for reference. v2 replaces them
+and fixes issues found while reviewing them:
+
+* `noLibVal` / `allowDyldEnv` used `!info[@"isRestricted"]` (an object nil check, always false), so library validation and
+  DYLD analysis only ever came from entitlements.
+* `isAppleBin` trusted the identifier prefix `com.apple`, which any ad-hoc signed binary can claim. v2 uses the
+  certificate chain / platform flag.
+* TCC and auth.db lookups built SQL with string formatting from the binary's identifier (SQL injection from a crafted
+  binary), and `security authorizationdb read %@` / trust cache commands went through `sh -c` unquoted.
+* The trust cache step wrote to fixed `/tmp` paths while running as root (symlink clobbering).
+* Scripts were stored with the directory path instead of the script path; UTIs were only recorded when the bundle had
+  URL schemes; `canInstallApps` looked for a misspelled right.
+* A compiled `executable` was committed in the engine sources.
+
+<details><summary>Legacy run instructions</summary>
+
+```bash
+./MacHawkEye-engine --user-tcc-db /tmp/TCC_user.db --system-tcc-db /tmp/TCC_system.db --auth-db /tmp/auth.db -o /tmp/executables.db
+```
+
+Open `MacHawkEye-gui` in Xcode, run it and set the DB path in the Configuration tab.
+</details>

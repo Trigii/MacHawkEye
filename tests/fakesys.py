@@ -1,0 +1,147 @@
+"""Build a synthetic macOS filesystem (sysroot) full of known-vulnerable patterns."""
+import os
+import plistlib
+import sqlite3
+
+import machobuilder as mb
+
+ATTACKER_UID = 501
+APPLE_CHAIN = ["Apple Root CA", "Apple Code Signing Certification Authority", "Software Signing"]
+DEVID = lambda name, team: ["Apple Root CA", "Developer ID Certification Authority",
+                            "Developer ID Application: %s (%s)" % (name, team)]
+RUNTIME = 0x10000
+FUSES = {"RunAsNode": "1", "EnableCookieEncryption": "0", "EnableNodeOptionsEnvironmentVariable": "1",
+         "EnableNodeCliInspectArguments": "1", "EnableEmbeddedAsarIntegrityValidation": "0"}
+
+
+def w(root, rel, data, mode=0o755, uid=0, gid=0):
+    p = os.path.join(root, rel.lstrip("/"))
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as fh:
+        fh.write(data)
+    try:
+        os.chown(p, uid, gid)  # chown first: it clears setuid bits
+    except PermissionError:
+        pass
+    os.chmod(p, mode)
+    return p
+
+
+def plist(root, rel, obj, mode=0o644, uid=0):
+    return w(root, rel, plistlib.dumps(obj), mode, uid)
+
+
+def mkdir(root, rel, mode=0o755, uid=0, gid=0):
+    p = os.path.join(root, rel.lstrip("/"))
+    os.makedirs(p, exist_ok=True)
+    os.chmod(p, mode)
+    try:
+        os.chown(p, uid, gid)
+    except PermissionError:
+        pass
+    return p
+
+
+def build(root, variant=1):
+    # make every directory root-owned 0755 by default
+    os.chmod(root, 0o755)
+    plist(root, "/System/Library/CoreServices/SystemVersion.plist",
+          {"ProductName": "macOS", "ProductVersion": "26.%d" % variant, "ProductBuildVersion": "25X%d" % variant})
+
+    # 1) Apple daemon: TCC FDA + LV disabled + @rpath dylib searched first in a user-writable dir
+    mkdir(root, "/usr/local", 0o755, ATTACKER_UID, 20)  # homebrew style: user owns /usr/local
+    w(root, "/usr/libexec/tccdeputyd", mb.build(
+        dylibs=[("@rpath/Plugin.dylib", "load"), ("/usr/lib/libSystem.B.dylib", "load")],
+        rpaths=["/usr/local/lib/tccdeputy", "/usr/lib/tccdeputy"],
+        imports=["_xpc_connection_create_mach_service", "_xpc_connection_get_audit_token", "_dlopen"],
+        identifier="com.apple.tccdeputyd", platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN,
+        entitlements={"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"],
+                      "com.apple.security.cs.disable-library-validation": True}))
+    w(root, "/usr/lib/tccdeputy/Plugin.dylib", mb.build(filetype=6, identifier="Plugin"), 0o644)
+    plist(root, "/System/Library/LaunchDaemons/com.apple.tccdeputyd.plist",
+          {"Label": "com.apple.tccdeputyd", "Program": "/usr/libexec/tccdeputyd",
+           "MachServices": {"com.apple.tccdeputyd.xpc": True}})
+
+    # 2) Apple binary with heritable SIP bypass that spawns children
+    w(root, "/usr/bin/sipper", mb.build(
+        imports=["_posix_spawn", "_execve"], identifier="com.apple.sipper", platform=0x0e, cs_flags=RUNTIME,
+        cms_cns=APPLE_CHAIN, entitlements={"com.apple.rootless.install.heritable": True},
+        cstrings=["/usr/bin/perl", "/tmp/sipper.pl"]))
+
+    # 3) Apple binary with get-task-allow + accessibility
+    w(root, "/usr/bin/legacytool", mb.build(
+        identifier="com.apple.legacytool", platform=0x0e, cs_flags=RUNTIME | 0x4, cms_cns=APPLE_CHAIN,
+        entitlements={"com.apple.security.get-task-allow": True,
+                      "com.apple.private.tcc.allow": ["kTCCServiceAccessibility"]}, launch_constraints=True))
+
+    # 4) Third-party privileged helper: PID based XPC check, shell, /tmp usage, writable launchd plist
+    w(root, "/Library/PrivilegedHelperTools/com.vendor.helper", mb.build(
+        imports=["_OBJC_CLASS_$_NSXPCListener", "_system", "_chmod"],
+        selectors=["listener:shouldAcceptNewConnection:", "processIdentifier", "runCommand:withReply:",
+                   "installPackageAtPath:withReply:", "versionWithReply:"],
+        cstrings=["/tmp/vendor_helper.log", "/bin/sh -c"],
+        info_plist={"CFBundleIdentifier": "com.vendor.helper", "SMAuthorizedClients": ["identifier com.vendor.app"]},
+        identifier="com.vendor.helper", team="VNDR123456", cs_flags=RUNTIME, cms_cns=DEVID("Vendor", "VNDR123456")))
+    plist(root, "/Library/LaunchDaemons/com.vendor.helper.plist",
+          {"Label": "com.vendor.helper", "Program": "/Library/PrivilegedHelperTools/com.vendor.helper",
+           "MachServices": {"com.vendor.helper": True}}, 0o644, ATTACKER_UID)
+
+    # 5) Third-party root daemon running a world-writable script
+    w(root, "/Library/Application Support/Vendor/update.sh", b"#!/bin/sh\necho update\n", 0o777)
+    plist(root, "/Library/LaunchDaemons/com.vendor.updater.plist",
+          {"Label": "com.vendor.updater",
+           "ProgramArguments": ["/bin/sh", "/Library/Application Support/Vendor/update.sh"], "RunAtLoad": True})
+
+    # 6) Electron app with dangerous fuses and camera/screen TCC grants
+    app = "/Applications/Chat.app/Contents"
+    plist(root, app + "/Info.plist", {"CFBundleIdentifier": "com.chat.app", "CFBundleExecutable": "Chat",
+                                      "CFBundleName": "Chat", "CFBundleShortVersionString": "1.2.3",
+                                      "CFBundleURLTypes": [{"CFBundleURLSchemes": ["chat"]}],
+                                      "NSCameraUsageDescription": "video calls"})
+    w(root, app + "/MacOS/Chat", mb.build(identifier="com.chat.app", team="CHAT123456", cs_flags=RUNTIME,
+                                          cms_cns=DEVID("Chat Inc", "CHAT123456"),
+                                          entitlements={"com.apple.security.cs.allow-jit": True}))
+    wire = "".join(FUSES.values()).encode()
+    w(root, app + "/Frameworks/Electron Framework.framework/Electron Framework",
+      b"\x00" * 64 + b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX" + bytes([1, len(wire)]) + wire + b"\x00" * 64, 0o644)
+    w(root, app + "/Resources/app.asar", b"asar", 0o644)
+
+    # 7) Third-party app without hardened runtime + Full Disk Access granted in TCC.db
+    app2 = "/Applications/Notes2.app/Contents"
+    plist(root, app2 + "/Info.plist", {"CFBundleIdentifier": "com.notes2.app", "CFBundleExecutable": "Notes2"})
+    w(root, app2 + "/MacOS/Notes2", mb.build(identifier="com.notes2.app", cs_flags=0x2 | 0x20000,
+                                             dylibs=[("@executable_path/../Frameworks/Sync.framework/Sync", "load")]))
+
+    # 8) third-party setuid root calling system()
+    w(root, "/usr/local/bin/suidtool", mb.build(imports=["_system", "_setuid"], identifier="suidtool",
+                                                cs_flags=0x2), 0o4755)
+
+    # 9) Sandboxed app with mach-lookup exceptions
+    app3 = "/Applications/Box.app/Contents"
+    plist(root, app3 + "/Info.plist", {"CFBundleIdentifier": "com.box.app", "CFBundleExecutable": "Box"})
+    ents = {"com.apple.security.app-sandbox": True,
+            "com.apple.security.temporary-exception.mach-lookup.global-name": ["com.apple.tccdeputyd.xpc"]}
+    if variant > 1:
+        ents["com.apple.private.tcc.manager"] = True  # new dangerous entitlement for diff tests
+    w(root, app3 + "/MacOS/Box", mb.build(identifier="com.box.app", team="BOX1234567", cs_flags=RUNTIME,
+                                          cms_cns=DEVID("Box", "BOX1234567"), entitlements=ents))
+
+    # 10) user agent + TCC databases
+    home = mkdir(root, "/Users/alice", 0o755, ATTACKER_UID, 20)
+    plist(root, "/Users/alice/Library/LaunchAgents/com.alice.agent.plist",
+          {"Label": "com.alice.agent", "Program": "/Applications/Notes2.app/Contents/MacOS/Notes2"}, 0o644,
+          ATTACKER_UID)
+    tcc = os.path.join(home, "Library/Application Support/com.apple.TCC/TCC.db")
+    os.makedirs(os.path.dirname(tcc), exist_ok=True)
+    con = sqlite3.connect(tcc)
+    con.execute("CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER, "
+                "auth_reason INTEGER, auth_version INTEGER, csreq BLOB, indirect_object_identifier TEXT)")
+    con.executemany("INSERT INTO access VALUES (?,?,?,?,4,1,NULL,'UNUSED')", [
+        ("kTCCServiceCamera", "com.chat.app", 0, 2),
+        ("kTCCServiceScreenCapture", "com.chat.app", 0, 2),
+        ("kTCCServiceSystemPolicyAllFiles", "com.notes2.app", 0, 2),
+        ("kTCCServiceMicrophone", "com.denied.app", 0, 0),
+    ])
+    con.commit()
+    con.close()
+    return root

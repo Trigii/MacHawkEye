@@ -1,0 +1,457 @@
+"""machawkeye command line: one tool for scanning, hunting, diffing and reporting."""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+from typing import Any, Dict, List
+
+from . import __version__, db, queries, report, rules, ui, views
+from .rules import SEVERITY_ORDER
+
+DEFAULT_DB = os.environ.get("MACHAWKEYE_DB", "machawkeye.db")
+
+
+# --------------------------------------------------------------------------
+# Rendering
+# --------------------------------------------------------------------------
+def print_overview(con) -> None:
+    ov = views.overview(con)
+    m, cnt = ov["meta"], ov["counts"]
+    o = m.get("os") or {}
+    print(ui.bold("System  ") + " ".join(str(o.get(k, "")) for k in ("product", "version", "build", "arch")).strip())
+    if o.get("sip"):
+        print(ui.bold("SIP     ") + o["sip"])
+    print(ui.bold("Scan    ") + "%s, %ss, attacker model user '%s'" % (m.get("started"), m.get("elapsed_seconds"),
+                                                                       m.get("principal")))
+    print(ui.bold("Assets  ") + "%(binaries)d binaries (%(apple)d Apple / %(third_party)d 3rd party), "
+          "%(launchd_jobs)d launchd jobs, %(mach_services)d mach services, %(helpers)d helpers, "
+          "%(electron)d Electron apps, %(running)d running" % cnt)
+    print(ui.bold("Findings ") + "  ".join("%s %d" % (ui.sev(s).strip(), n) for s, n in ov["severity"].items()))
+    for w in m.get("warnings") or []:
+        print(ui.c("  ! " + w, "33"))
+    if ov["top_binaries"]:
+        print()
+        print(ui.bold("Top targets"))
+        print(ui.table(["risk", "level", "priv", "inject", "#", "path"],
+                       [[b["risk_score"], b["risk_level"], b["privileged"], b["injectable"], b["findings_count"],
+                         b["path"]] for b in ov["top_binaries"]]))
+
+
+def print_findings(rows: List[Dict[str, Any]], verbose: bool = False) -> None:
+    if not rows:
+        print(ui.dim("no findings match"))
+        return
+    for f in rows:
+        print("%s %s %s" % (ui.sev(f["severity"]), ui.dim("#%d" % f["id"]), ui.bold(f["title"])))
+        print("         %s  %s" % (f["path"], ui.dim("[%s]" % f["rule"])))
+        if verbose:
+            print("         " + f["detail"])
+            if f.get("hint"):
+                for line in f["hint"].splitlines():
+                    print("         " + ui.c("$ " + line, "32"))
+            print("         " + ui.dim(f.get("bounty", "")))
+            print()
+
+
+def print_binary(b: Dict[str, Any]) -> None:
+    f = b["facts"]
+    print(ui.bold(b["path"]))
+    print(ui.kv([
+        ("risk", "%s (%s)  privileged=%s injectable=%s" % (b["risk_score"], b["risk_level"], b["privileged"],
+                                                          b["injectable"])),
+        ("signature", "%s | id=%s team=%s %s" % (b.get("signer") or ("ad-hoc" if b.get("adhoc") else "unsigned"),
+                                                 b.get("identifier"), b.get("team_id") or "-",
+                                                 "| APPLE" if b.get("is_apple") else "")),
+        ("cs flags", b.get("cs_flag_names")),
+        ("hardening", "runtime=%s LV-off=%s dyld-env=%s restrict-seg=%s launch-constraints=%s"
+         % (bool(b["hardened_runtime"]), bool(b["lib_validation_off"]), bool(b["dyld_env_allowed"]),
+            bool(b["restrict_segment"]), bool(b["has_launch_constraints"]))),
+        ("file", "%s %s:%s %s%s%s" % (b.get("archs"), b.get("owner"), b.get("grp"), b.get("mode"),
+                                      " SUID" if b.get("suid") else "", " SGID" if b.get("sgid") else "")),
+        ("writable", b.get("writable_reason") or "no"),
+        ("runs as root", f.get("root_reason") or "no"),
+        ("running", ", ".join("%s(%s)" % (p["pid"], p["user"]) for p in f.get("running") or []) or "no"),
+        ("mach services", b.get("mach_services") or "-"),
+        ("bundle", "%s %s" % (b.get("bundle") or "-", b.get("bundle_id") or "")),
+        ("cdhash", b.get("cdhash")),
+        ("trust cache", "yes (cat %s)" % b.get("trust_cache_category") if b.get("in_trust_cache") else "no/unknown"),
+    ]))
+    if f.get("prizes"):
+        print(ui.bold("\nPrize (what you get inside it)"))
+        for p in f["prizes"][:15]:
+            print("  %3d  %-38s %s" % (p["weight"], p["cap"][:38], ui.dim(p["source"] + " " + p["key"])))
+    if b["entitlements"]:
+        print(ui.bold("\nEntitlements"))
+        for k, v in sorted(b["entitlements"].items()):
+            print("  %s = %s" % (k, ui.dim(json.dumps(v)[:200])))
+    if f.get("launch_constraints"):
+        print(ui.bold("\nLaunch constraints") + " " + json.dumps(f["launch_constraints"])[:300])
+    if b["dylibs"]:
+        print(ui.bold("\nDylibs"))
+        for d in b["dylibs"]:
+            mark = ui.c(" HIJACKABLE", "1;91") if d["hijackable"] else ""
+            print("  %-8s %-11s %s%s %s" % (d["kind"], d["status"], d["raw"], mark,
+                                            ui.dim("-> " + d["resolved"]) if d["resolved"] != d["raw"] else ""))
+    imp = f.get("imports") or {}
+    if imp:
+        print(ui.bold("\nInteresting imports"))
+        for g, syms in imp.items():
+            print("  %-16s %s" % (g, ", ".join(syms)))
+    if f.get("xpc_selectors"):
+        print(ui.bold("\nXPC-looking selectors") + " (%d)" % len(f["xpc_selectors"]))
+        for s in f["xpc_selectors"][:40]:
+            print("  " + s)
+    if f.get("interesting_strings"):
+        print(ui.bold("\nInteresting strings"))
+        for s in f["interesting_strings"][:30]:
+            print("  " + s)
+    if b["jobs"]:
+        print(ui.bold("\nlaunchd"))
+        for j in b["jobs"]:
+            print("  %s [%s] user=%s %s" % (j["label"], j["domain"], j["user"], j["plist_path"]))
+    bi = b.get("bundle_info") or {}
+    if bi.get("url_schemes") or bi.get("is_electron"):
+        print(ui.bold("\nBundle surface"))
+        if bi.get("url_schemes"):
+            print("  URL schemes: " + ", ".join(bi["url_schemes"]))
+        if bi.get("is_electron"):
+            print("  Electron fuses: " + json.dumps(bi.get("electron_fuses")))
+    print(ui.bold("\nFindings (%d)" % len(b["findings"])))
+    for x in b["findings"]:
+        x.setdefault("is_apple", b.get("is_apple"))
+    print_findings(b["findings"], verbose=True)
+
+
+def print_result(res: Dict[str, Any], fmt: str = "table") -> None:
+    if fmt == "json":
+        print(json.dumps([dict(zip(res["columns"], r)) for r in res["rows"]], indent=2, default=str))
+    elif fmt == "csv":
+        w = csv.writer(sys.stdout)
+        w.writerow(res["columns"])
+        w.writerows(res["rows"])
+    else:
+        print(ui.table(res["columns"], res["rows"]))
+        print(ui.dim("(%d rows)" % len(res["rows"])))
+
+
+def print_diff(d: Dict[str, Any]) -> None:
+    def osl(x):
+        o = x.get("os") or {}
+        return "%s %s" % (o.get("version", "?"), o.get("build", ""))
+    print(ui.bold("Diff %s -> %s" % (osl(d["old"]), osl(d["new"]))))
+    print("binaries: +%d -%d" % (len(d["added_binaries"]), len(d["removed_binaries"])))
+    sections = [
+        ("New findings", [("%s %s  %s" % (ui.sev(x["severity"]), x["title"], x["path"])) for x in d["new_findings"]]),
+        ("Entitlement changes", ["[%3d] %s%s  +%s -%s ~%s" % (x["weight"], x["path"], " (NEW)" if x.get("new_binary") else "",
+                                                             list(x["added"])[:6], x["removed"][:6], list(x["changed"])[:6])
+                                 for x in d["entitlement_changes"][:80]]),
+        ("Hardening changes", ["%s: %s" % (x["path"], x["change"]) for x in d["hardening_changes"]]),
+        ("New mach services", ["%s (%s) %s" % (x["name"], x["user"], x["program"]) for x in d["added_mach_services"]]),
+        ("New launchd jobs", ["%s [%s] %s" % (x["label"], x["domain"], x["program"]) for x in d["added_jobs"]]),
+        ("Fixed findings", ["%s %s" % (x["title"], x["path"]) for x in d["fixed_findings"]]),
+    ]
+    for title, lines in sections:
+        print(ui.bold("\n%s (%d)" % (title, len(lines))))
+        for line in lines[:100]:
+            print("  " + line)
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+def _open(path: str):
+    if not os.path.exists(path):
+        sys.exit("database %s not found: run `machawkeye scan -o %s` first" % (path, path))
+    return db.connect(path)
+
+
+def cmd_scan(a) -> int:
+    from .scanner import ScanOptions, scan, DEFAULT_EXCLUDES
+    if not a.quiet:
+        print(ui.banner(), file=sys.stderr)
+    opts = ScanOptions(roots=a.roots or ["/"], sysroot=os.path.abspath(a.sysroot) if a.sysroot else "/",
+                       output=a.output, as_uid=a.as_uid, include_libraries=a.include_libraries,
+                       jobs=a.jobs, tcc_dbs=a.tcc_db or [], auth_db=a.auth_db, trust_cache=a.trust_cache,
+                       processes=not a.no_processes, launchd=not a.no_launchd, quiet=a.quiet, limit=a.limit,
+                       excludes=DEFAULT_EXCLUDES + (a.exclude or []), disabled_rules=a.disable_rule or [])
+    scan(opts)
+    con = db.connect(a.output)
+    if not a.quiet:
+        print()
+        print_overview(con)
+        print()
+        print_findings(views.findings(con, severity=["critical", "high"], limit=25))
+        print(ui.dim("\nNext: machawkeye shell -d %s   |   machawkeye serve -d %s" % (a.output, a.output)))
+    if a.serve:
+        from .server import serve
+        serve(a.output, a.host, a.port, open_browser=True)
+    return 0
+
+
+def cmd_overview(a) -> int:
+    print_overview(_open(a.db))
+    return 0
+
+
+def cmd_findings(a) -> int:
+    con = _open(a.db)
+    sev = None
+    if a.min_severity:
+        sev = SEVERITY_ORDER[: SEVERITY_ORDER.index(a.min_severity) + 1]
+    rows = views.findings(con, severity=sev, rule=a.rule, category=a.category, vendor=a.vendor, search=a.search,
+                          limit=a.limit)
+    if a.json:
+        print(json.dumps(rows, indent=2, default=str))
+    else:
+        print_findings(rows, verbose=a.verbose)
+    return 0
+
+
+def cmd_show(a) -> int:
+    b = views.binary(_open(a.db), a.target)
+    if not b:
+        print("no binary matches %r" % a.target)
+        return 1
+    if a.json:
+        print(json.dumps(b, indent=2, default=str))
+    else:
+        print_binary(b)
+    return 0
+
+
+def cmd_analyze(a) -> int:
+    """Analyse files directly (no DB): great for binaries pulled from an IPSW."""
+    from .analyzer import analyze_file
+    from .system import Principal
+    who = Principal.current()
+    for p in a.files:
+        f = analyze_file(os.path.abspath(p), who)
+        f["launchd_jobs"], f["tcc_grants"], f["mach_services"], f["bundle_info"] = [], [], [], {}
+        found = rules.evaluate(f)
+        rules.summarize(f, found)
+        if a.json:
+            print(json.dumps({"facts": f, "findings": [x.to_dict() for x in found]}, indent=2, default=str))
+            continue
+        b = {"path": f["path"], "facts": f, "entitlements": f.get("entitlements") or {}, "dylibs":
+             [dict(d, hijackable=int(d["hijackable"])) for d in f.get("dylibs") or []], "jobs": [], "bundle_info": {},
+             "findings": [dict(x.to_dict(), id=i) for i, x in enumerate(found)], "grp": f.get("group"),
+             "mach_services": "", "bundle_id": ""}
+        for k in ("risk_score", "risk_level", "privileged", "injectable", "signer", "adhoc", "identifier", "team_id",
+                  "is_apple", "cs_flag_names", "hardened_runtime", "lib_validation_off", "dyld_env_allowed",
+                  "restrict_segment", "has_launch_constraints", "archs", "owner", "mode", "suid", "sgid",
+                  "writable_reason", "bundle", "cdhash", "in_trust_cache", "trust_cache_category"):
+            b[k] = f.get(k)
+        b["archs"] = ",".join(f.get("archs") or [])
+        b["cs_flag_names"] = ",".join(f.get("cs_flag_names") or [])
+        print_binary(b)
+        print()
+    return 0
+
+
+def cmd_ent(a) -> int:
+    rows = views.entitlement_holders(_open(a.db), a.pattern)
+    print(ui.table(["key", "path", "value", "apple", "inject", "risk"],
+                   [[r["key"], r["path"], r["value"][:80], r["is_apple"], r["injectable"], r["risk_level"]]
+                    for r in rows]))
+    print(ui.dim("(%d)" % len(rows)))
+    return 0
+
+
+def cmd_mach(a) -> int:
+    rows = views.mach_service(_open(a.db), a.pattern)
+    print(ui.table(["service", "domain", "user", "program", "risk"],
+                   [[r["name"], r["domain"], r["user"], r["program"], r["risk_level"]] for r in rows]))
+    return 0
+
+
+def cmd_query(a) -> int:
+    con = _open(a.db)
+    sql = a.sql
+    q = queries.by_id(sql)
+    if q:
+        sql = q["sql"]
+    print_result(db.query(con, sql), a.format)
+    return 0
+
+
+def cmd_queries(a) -> int:
+    cat = None
+    for q in queries.QUERIES:
+        if q["category"] != cat:
+            cat = q["category"]
+            print(ui.bold("\n" + cat))
+        print("  %-22s %s" % (q["id"], q["title"]))
+    print(ui.dim("\nrun one: machawkeye query <id>"))
+    return 0
+
+
+def cmd_rules(a) -> int:
+    for r in rules.rules_catalog():
+        print("%-32s %s" % (r["id"], r["description"]))
+    return 0
+
+
+def cmd_diff(a) -> int:
+    from .diff import diff
+    d = diff(a.old, a.new)
+    if a.json:
+        print(json.dumps(d, indent=2, default=str))
+    else:
+        print_diff(d)
+    return 0
+
+
+def cmd_report(a) -> int:
+    out = report.render(_open(a.db), a.format, a.min_severity, a.finding)
+    if a.output:
+        with open(a.output, "w") as fh:
+            fh.write(out)
+        print("report written to %s" % a.output)
+    else:
+        print(out)
+    return 0
+
+
+def cmd_serve(a) -> int:
+    from .server import serve
+    _open(a.db)
+    serve(a.db, a.host, a.port, open_browser=a.open)
+    return 0
+
+
+def cmd_shell(a) -> int:
+    from .shell import Shell
+    Shell(a.db).cmdloop()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="machawkeye", description="macOS attack-surface & privilege escalation hunter")
+    p.add_argument("--version", action="version", version="machawkeye " + __version__)
+    sub = p.add_subparsers(dest="cmd")
+
+    def add_db(sp):
+        sp.add_argument("-d", "--db", default=DEFAULT_DB, help="scan database (default %(default)s)")
+
+    s = sub.add_parser("scan", help="scan the system (or paths) and build the database")
+    s.add_argument("roots", nargs="*", help="paths to scan (default /)")
+    s.add_argument("-o", "--output", default=DEFAULT_DB)
+    s.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    s.add_argument("--as-uid", type=int, help="model this uid as the attacker (default: invoking user)")
+    s.add_argument("--sysroot", help="analyse a mounted/copied macOS filesystem offline (e.g. /Volumes/Target)")
+    s.add_argument("--include-libraries", action="store_true", help="also analyse dylibs/bundles/kexts")
+    s.add_argument("--tcc-db", action="append", help="readable TCC.db copy (repeatable)")
+    s.add_argument("--auth-db", help="readable copy of /var/db/auth.db")
+    s.add_argument("--trust-cache", action="store_true", help="parse trust caches (needs pyimg4 + trustcache)")
+    s.add_argument("--no-processes", action="store_true")
+    s.add_argument("--no-launchd", action="store_true")
+    s.add_argument("--exclude", action="append", help="extra directory to skip (repeatable)")
+    s.add_argument("--disable-rule", action="append", help="rule id to skip (repeatable)")
+    s.add_argument("--limit", type=int, help="stop after N Mach-O files (quick tests)")
+    s.add_argument("--serve", action="store_true", help="open the web dashboard when done")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("-q", "--quiet", action="store_true")
+    s.set_defaults(fn=cmd_scan)
+
+    s = sub.add_parser("overview", help="scan summary + top targets")
+    add_db(s)
+    s.set_defaults(fn=cmd_overview)
+
+    s = sub.add_parser("findings", help="list findings")
+    add_db(s)
+    s.add_argument("-s", "--min-severity", choices=SEVERITY_ORDER, default="low")
+    s.add_argument("-r", "--rule", help="rule id (wildcards with *)")
+    s.add_argument("-c", "--category")
+    s.add_argument("--vendor", choices=["apple", "third-party"])
+    s.add_argument("--search")
+    s.add_argument("-n", "--limit", type=int, default=200)
+    s.add_argument("-v", "--verbose", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_findings)
+
+    s = sub.add_parser("show", help="full dossier of a binary (path, substring or id)")
+    add_db(s)
+    s.add_argument("target")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("analyze", help="analyse Mach-O files directly, no database")
+    s.add_argument("files", nargs="+")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_analyze)
+
+    s = sub.add_parser("ent", help="who holds an entitlement (substring or wildcard)")
+    add_db(s)
+    s.add_argument("pattern")
+    s.set_defaults(fn=cmd_ent)
+
+    s = sub.add_parser("mach", help="find mach services (who serves them, as which user)")
+    add_db(s)
+    s.add_argument("pattern")
+    s.set_defaults(fn=cmd_mach)
+
+    s = sub.add_parser("query", help="run SQL or a saved query id")
+    add_db(s)
+    s.add_argument("sql")
+    s.add_argument("-f", "--format", choices=["table", "json", "csv"], default="table")
+    s.set_defaults(fn=cmd_query)
+
+    s = sub.add_parser("queries", help="list saved hunting queries")
+    s.set_defaults(fn=cmd_queries)
+
+    s = sub.add_parser("rules", help="list detection rules")
+    s.set_defaults(fn=cmd_rules)
+
+    s = sub.add_parser("diff", help="compare two scans (e.g. macOS updates)")
+    s.add_argument("old")
+    s.add_argument("new")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_diff)
+
+    s = sub.add_parser("report", help="export md/html/json/sarif, or a bounty draft for one finding")
+    add_db(s)
+    s.add_argument("-f", "--format", choices=["md", "html", "json", "sarif"], default="md")
+    s.add_argument("-s", "--min-severity", choices=SEVERITY_ORDER, default="low")
+    s.add_argument("--finding", type=int, help="finding id: produce a bug bounty report draft")
+    s.add_argument("-o", "--output")
+    s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("serve", help="local web dashboard")
+    add_db(s)
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--open", action="store_true", help="open the browser")
+    s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("shell", help="interactive hunting shell")
+    add_db(s)
+    s.set_defaults(fn=cmd_shell)
+    return p
+
+
+def main(argv=None) -> int:
+    p = build_parser()
+    a = p.parse_args(argv)
+    if not a.cmd:
+        # interactive by default
+        if os.path.exists(DEFAULT_DB):
+            from .shell import Shell
+            Shell(DEFAULT_DB).cmdloop()
+            return 0
+        print(ui.banner())
+        p.print_help()
+        print("\nQuick start:\n  machawkeye scan -o machawkeye.db      # full system scan\n"
+              "  machawkeye shell                      # interactive hunting\n"
+              "  machawkeye serve --open               # web dashboard")
+        return 0
+    try:
+        return a.fn(a) or 0
+    except BrokenPipeError:
+        return 0
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130

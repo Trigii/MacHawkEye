@@ -1,0 +1,588 @@
+"""Attack-path rules engine.
+
+Each binary is scored on two axes, the way an operator thinks:
+
+* **prize**  - what you gain by running code inside it (entitlements, TCC
+  grants, root, SIP bypass...).
+* **doors**  - how you get code into it (DYLD_INSERT_LIBRARIES, dylib
+  hijacking, Electron, task port, writable files, weak XPC servers...).
+
+Rules combine both and emit findings with severity, evidence, a "how to
+verify" hint and the Apple Security Bounty bucket it could map to. Add a rule
+by writing a function decorated with ``@rule`` that yields ``Finding``s.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Tuple
+
+from .knowledge import (BOUNTY, DANGEROUS_SELECTOR_WORDS, REFERENCES, TCC_SERVICES, entitlement_truthy,
+                        lookup_entitlement, tcc_services_in_entitlements)
+
+SEVERITY_SCORE = {"critical": 95, "high": 75, "medium": 50, "low": 25, "info": 5}
+SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
+
+
+@dataclass
+class Finding:
+    rule: str
+    title: str
+    severity: str
+    category: str
+    detail: str
+    evidence: Dict[str, Any] = field(default_factory=dict)
+    hint: str = ""
+    bounty: str = ""
+    refs: List[str] = field(default_factory=list)
+
+    @property
+    def score(self) -> int:
+        return SEVERITY_SCORE[self.severity]
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        d["score"] = self.score
+        return d
+
+
+RULES: List[Tuple[str, str, Callable]] = []
+
+
+def rule(rule_id: str, description: str):
+    def deco(fn):
+        RULES.append((rule_id, description, fn))
+        fn.rule_id = rule_id
+        return fn
+    return deco
+
+
+# --------------------------------------------------------------------------
+# Derived facts
+# --------------------------------------------------------------------------
+def _sev_from_prize(p: int, floor: str = "low") -> str:
+    if p >= 85:
+        s = "critical"
+    elif p >= 60:
+        s = "high"
+    elif p >= 35:
+        s = "medium"
+    else:
+        s = "low"
+    return s if SEVERITY_ORDER.index(s) <= SEVERITY_ORDER.index(floor) else floor
+
+
+def derive(f: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute prize / door facts. Mutates and returns ``f``."""
+    ents: Dict[str, Any] = f.get("entitlements") or {}
+    platform = bool(f.get("platform_binary"))
+    hardened = bool(f.get("hardened_runtime"))
+    suid_sgid = bool(f.get("suid") or f.get("sgid"))
+    private_ents = any(k.startswith("com.apple.private.") or k.startswith("com.apple.rootless.") for k in ents)
+
+    lv_off_reasons = []
+    if entitlement_truthy(ents, "com.apple.security.cs.disable-library-validation"):
+        lv_off_reasons.append("disable-library-validation")
+    if entitlement_truthy(ents, "com.apple.private.security.clear-library-validation"):
+        lv_off_reasons.append("clear-library-validation (needs csops call)")
+    if f.get("signed") is not None and not hardened and not f.get("lv_flag") and not platform:
+        lv_off_reasons.append("no hardened runtime / library validation")
+    dyld_reasons = []
+    if entitlement_truthy(ents, "com.apple.security.cs.allow-dyld-environment-variables"):
+        dyld_reasons.append("allow-dyld-environment-variables")
+    elif (not hardened and not f.get("restrict_flag") and not f.get("restrict_segment") and not suid_sgid
+          and not (platform and ents) and not private_ents):
+        dyld_reasons.append("not hardened / not restricted")
+    gta = entitlement_truthy(ents, "com.apple.security.get-task-allow") or "get-task-allow" in (f.get("cs_flag_names") or [])
+
+    # ---- prize --------------------------------------------------------------
+    prizes: List[Dict[str, Any]] = []
+    tcc_ent = tcc_services_in_entitlements(ents)
+    for k, v in ents.items():
+        if k.startswith("com.apple.private.tcc.allow") and tcc_ent:
+            continue  # the concrete services are scored below
+        hit = lookup_entitlement(k)
+        if hit and hit[0] > 0 and entitlement_truthy(ents, k):
+            prizes.append({"weight": hit[0], "cap": hit[1], "source": "entitlement", "key": k})
+        if k == "keychain-access-groups" and isinstance(v, list) and "*" in v:
+            prizes.append({"weight": 80, "cap": "ALL keychain items", "source": "entitlement", "key": k})
+    for svc in tcc_ent:
+        w, cap = TCC_SERVICES.get(svc, (30, svc))
+        prizes.append({"weight": w, "cap": "TCC " + cap, "source": "tcc-entitlement", "key": svc})
+    for g in f.get("tcc_grants") or []:
+        w, cap = TCC_SERVICES.get(g["service"], (30, g["service"]))
+        prizes.append({"weight": w, "cap": "TCC " + cap, "source": "tcc-db(%s)" % g.get("db", ""),
+                       "key": g["service"]})
+    launchable = [p for p in prizes]  # prizes you get when YOU launch it (env injection)
+    if f.get("run_as_root"):
+        prizes.append({"weight": 80, "cap": "root", "source": f.get("root_reason", "runs as root"), "key": "root"})
+    if f.get("suid") and f.get("uid") == 0:
+        p = {"weight": 85, "cap": "root (setuid)", "source": "setuid", "key": "suid"}
+        prizes.append(p)
+        launchable.append(p)
+
+    def score(ps):
+        if not ps:
+            return 0
+        ws = sorted((p["weight"] for p in ps), reverse=True)
+        return min(100, ws[0] + sum(3 for _ in ws[1:4]))
+
+    f["lib_validation_off"] = bool(lv_off_reasons)
+    f["lib_validation_off_reasons"] = lv_off_reasons
+    f["dyld_env_allowed"] = bool(dyld_reasons)
+    f["dyld_env_reasons"] = dyld_reasons
+    f["get_task_allow"] = gta
+    f["prizes"] = sorted(prizes, key=lambda p: -p["weight"])
+    f["prize_score"] = score(prizes)
+    f["launch_prize_score"] = score(launchable)
+    f["tcc_prize_score"] = score([p for p in prizes if p["source"].startswith("tcc")])
+    f["ent_prize_score"] = score([p for p in prizes if p["source"] == "entitlement"])
+    f["has_launch_constraints"] = bool(f.get("launch_constraints"))
+    return f
+
+
+def _prize_summary(f, n=4) -> str:
+    caps = []
+    for p in f.get("prizes", []):
+        if p["cap"] not in caps:
+            caps.append(p["cap"])
+    return ", ".join(caps[:n]) or "nothing obvious"
+
+
+def _bounty(f, kind="logic") -> str:
+    return BOUNTY[kind] if f.get("is_apple") else BOUNTY["third_party"]
+
+
+def _tcc_or_logic(f) -> str:
+    return "tcc" if f.get("tcc_prize_score", 0) >= f.get("ent_prize_score", 0) and f.get("tcc_prize_score") else "logic"
+
+
+# --------------------------------------------------------------------------
+# Injection rules
+# --------------------------------------------------------------------------
+@rule("INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES honored and library validation off on a valuable binary")
+def r_dyld_insert(f):
+    if f["dyld_env_allowed"] and f["lib_validation_off"] and f["launch_prize_score"] >= 30:
+        p = f["launch_prize_score"]
+        yield Finding(
+            "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f), _sev_from_prize(p, "critical"),
+            "injection",
+            "dyld will load an attacker dylib through DYLD_INSERT_LIBRARIES and library validation will not "
+            "reject it. Code runs with this binary's entitlements/TCC grants (%s)." % _prize_summary(f),
+            {"dyld_env": f["dyld_env_reasons"], "library_validation": f["lib_validation_off_reasons"],
+             "prizes": f["prizes"][:6]},
+            "cc -dynamiclib -o /tmp/mhe.dylib poc.c  (constructor that logs getpid()/writes a marker)\n"
+            "DYLD_INSERT_LIBRARIES=/tmp/mhe.dylib '%s'\n"
+            "Then confirm the TCC/entitlement is usable from the injected code." % f["path"],
+            _bounty(f, _tcc_or_logic(f)), [REFERENCES["dyld"], REFERENCES["tcc"]])
+
+
+@rule("INJ-DYLIB-HIJACK", "Linked dylib can be planted/replaced by the user and LV is off")
+def r_dylib_hijack(f):
+    hij = [d for d in f.get("dylibs") or [] if d.get("hijackable")]
+    if not hij:
+        return
+    p = f["prize_score"]
+    if f["lib_validation_off"]:
+        sev = _sev_from_prize(p, "critical") if p >= 30 else "medium"
+        lv = "library validation is off (%s)" % ", ".join(f["lib_validation_off_reasons"])
+    else:
+        # LV on: a planted unsigned dylib is rejected. Still worth noting for DoS / team-signed tricks.
+        sev, lv = "low", "library validation ON: a planted dylib must be signed by the same team/Apple"
+    root_note = " The binary runs as root, so a planted dylib gives root." if f.get("run_as_root") else ""
+    yield Finding(
+        "INJ-DYLIB-HIJACK", "Dylib hijack (%d hijackable) -> %s" % (len(hij), _prize_summary(f)), sev, "injection",
+        "A dylib this binary loads lives in (or is searched first in) a location the user can write; %s.%s"
+        % (lv, root_note),
+        {"dylibs": hij[:10], "library_validation": f["lib_validation_off_reasons"]},
+        "Build a dylib exporting the same symbols (or re-export the original with -reexport_library), "
+        "drop it at: %s, then start '%s' (or wait for launchd)." % (hij[0]["resolved"], f["path"]),
+        _bounty(f, "logic"), [REFERENCES["dylib_hijack"]])
+
+
+@rule("INJ-RELOCATE-HIJACK", "Relative imports + LV off + no launch constraints: copy binary and plant dylib")
+def r_relocation(f):
+    if not f["lib_validation_off"] or f.get("has_launch_constraints"):
+        return
+    rel = [d for d in f.get("dylibs") or [] if d.get("relative") and d.get("status") != "shared_cache"]
+    if not rel or f["ent_prize_score"] < 40 or f.get("suid"):
+        return
+    yield Finding(
+        "INJ-RELOCATE-HIJACK", "Copy & hijack relative dylib -> " + _prize_summary(f),
+        _sev_from_prize(f["ent_prize_score"], "high"), "injection",
+        "The binary loads dylibs relative to its own location (@executable_path/@loader_path/@rpath), has no "
+        "launch constraints and no library validation. Entitlements travel with the code signature, so a copy "
+        "placed in a user-writable directory next to a malicious dylib keeps its entitlements.",
+        {"relative_dylibs": [d["raw"] for d in rel[:10]], "rpaths": f.get("rpaths")},
+        "mkdir -p /tmp/reloc && cp -R <bundle or binary> /tmp/reloc/ ; plant %s relative to the copy; run it."
+        % rel[0]["raw"],
+        _bounty(f, _tcc_or_logic(f)), [REFERENCES["dylib_hijack"], REFERENCES["launch_constraints"]])
+
+
+@rule("INJ-DLOPEN", "dlopen/NSBundle loading with LV off on a valuable binary")
+def r_dlopen(f):
+    if (f["lib_validation_off"] and "dlopen" in (f.get("imports") or {}) and f["prize_score"] >= 50
+            and not any(d.get("hijackable") for d in f.get("dylibs") or [])):
+        yield Finding(
+            "INJ-DLOPEN", "Runtime dlopen with LV off -> " + _prize_summary(f), "medium", "injection",
+            "The binary loads code at runtime (dlopen/NSBundle) and does not enforce library validation. "
+            "If any dlopen path is relative, user-controlled (env, prefs, plugin dir) or missing, it is injectable.",
+            {"imports": f["imports"]["dlopen"]},
+            "Run it under `sudo fs_usage -w -f filesys <pid>` or an ES client and look for failed opens of "
+            "*.dylib/*.bundle/*.plugin in writable paths; check plugin directories and defaults keys.",
+            _bounty(f, "logic"), [REFERENCES["dylib_hijack"]])
+
+
+@rule("INJ-TASK-PORT", "get-task-allow on a valuable binary")
+def r_task_port(f):
+    if f["get_task_allow"] and f["prize_score"] >= 30:
+        yield Finding(
+            "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f),
+            _sev_from_prize(f["prize_score"], "critical"), "injection",
+            "Signed with get-task-allow: any same-user process can obtain its task port and write memory / "
+            "create threads (no debugger entitlement needed).",
+            {"cs_flags": f.get("cs_flag_names")},
+            "lldb -p <pid> (or task_for_pid + thread_create_running) and call into the entitled APIs.",
+            _bounty(f, _tcc_or_logic(f)), [REFERENCES["dyld"]])
+
+
+@rule("INJ-ELECTRON", "Electron app with exploitable fuses")
+def r_electron(f):
+    b = f.get("bundle_info") or {}
+    if not b.get("is_electron") or not f.get("is_bundle_main"):
+        return
+    fuses = b.get("electron_fuses") or {}
+    vectors = []
+    if fuses.get("RunAsNode") == "enabled":
+        vectors.append("ELECTRON_RUN_AS_NODE=1 '%s' -e '<js>'" % f["path"])
+    if fuses.get("EnableNodeOptionsEnvironmentVariable") == "enabled":
+        vectors.append("NODE_OPTIONS='--require /tmp/payload.js' '%s'" % f["path"])
+    if fuses.get("EnableNodeCliInspectArguments") == "enabled":
+        vectors.append("'%s' --inspect=9229  (then attach a debugger)" % f["path"])
+    if fuses.get("EnableEmbeddedAsarIntegrityValidation") in ("disabled", None) and b.get("electron_asar"):
+        vectors.append("modify Contents/Resources/app.asar (needs write to the bundle: copy the app or "
+                       "kTCCServiceSystemPolicyAppBundles)")
+    if not fuses:
+        vectors.append("fuse wire not found (old Electron: ELECTRON_RUN_AS_NODE / --inspect likely work)")
+    if not vectors:
+        return
+    p = max(f["prize_score"], 0)
+    sev = _sev_from_prize(p, "high") if p >= 35 else "medium"
+    yield Finding(
+        "INJ-ELECTRON", "Electron code injection -> " + _prize_summary(f), sev, "injection",
+        "Electron app whose fuses allow running attacker JavaScript inside the app process, inheriting its "
+        "TCC permissions and entitlements.",
+        {"fuses": fuses, "vectors": vectors, "usage_descriptions": list((b.get("usage_descriptions") or {}).keys())},
+        "\n".join(vectors), _bounty(f, "tcc"), [REFERENCES["electron"]])
+
+
+# --------------------------------------------------------------------------
+# XPC / IPC attack surface
+# --------------------------------------------------------------------------
+def _dangerous_selectors(f) -> List[str]:
+    out = []
+    for s in f.get("xpc_selectors") or []:
+        low = s.lower()
+        if any(w.lower() in low for w in DANGEROUS_SELECTOR_WORDS):
+            out.append(s)
+    return out
+
+
+@rule("XPC-CLIENT-CHECK", "Privileged XPC server with missing / PID-based client validation")
+def r_xpc(f):
+    imports = f.get("imports") or {}
+    markers = set(f.get("objc_markers") or [])
+    is_server = "xpc_server" in imports or "listener:shouldAcceptNewConnection:" in markers \
+        or "initWithMachServiceName:" in markers
+    if not is_server or not (f.get("run_as_root") or f["prize_score"] >= 60):
+        return
+    if not f.get("mach_services") and not f.get("is_helper_tool"):
+        return
+    strong = "xpc_audit_token" in imports or "setCodeSigningRequirement:" in markers \
+        or "setConnectionCodeSigningRequirement:" in markers or "auditToken" in markers
+    pid_based = "xpc_pid_check" in imports or "processIdentifier" in markers
+    danger = _dangerous_selectors(f)
+    ev = {"mach_services": f.get("mach_services"), "objc_markers": sorted(markers),
+          "imports": {k: imports[k] for k in ("xpc_server", "xpc_pid_check", "xpc_audit_token", "shell",
+                                              "authorization") if k in imports},
+          "dangerous_selectors": danger[:30], "all_selectors": (f.get("xpc_selectors") or [])[:60],
+          "authorized_clients": (f.get("embedded_info_plist") or {}).get("SMAuthorizedClients")}
+    base = 2 if f.get("run_as_root") else 1
+    if not strong and pid_based:
+        sev = "critical" if base == 2 and not f.get("is_apple") else "high"
+        yield Finding(
+            "XPC-CLIENT-CHECK", "XPC client validated by PID only (PID reuse) -> " + _prize_summary(f), sev, "ipc",
+            "The XPC server references processIdentifier/xpc_connection_get_pid but no audit-token / code "
+            "requirement API. PID-based checks are bypassable with posix_spawn PID reuse races.",
+            ev, "Enumerate the protocol (class-dump / ipsw class-dump), connect with NSXPCConnection to %s, "
+            "and race exec of an allowed client binary after sending the message." %
+            ", ".join(f.get("mach_services") or ["<service>"]),
+            _bounty(f, "logic"), [REFERENCES["xpc"], REFERENCES["pid_reuse"]])
+    elif not strong:
+        sev = ("critical" if danger else "high") if base == 2 and not f.get("is_apple") else "medium"
+        yield Finding(
+            "XPC-CLIENT-CHECK", "XPC server without visible client validation -> " + _prize_summary(f), sev, "ipc",
+            "No audit-token, code-signing-requirement or entitlement check API is referenced. Any local "
+            "process may be able to call its methods%s." % (" (dangerous-looking selectors present)" if danger else ""),
+            ev, "Dump the exported protocol and call the methods from an unsigned client; check "
+            "shouldAcceptNewConnection: in a disassembler (it may validate via a helper library).",
+            _bounty(f, "logic"), [REFERENCES["xpc"]])
+    elif danger and base == 2 and not f.get("is_apple"):
+        yield Finding(
+            "XPC-PRIV-METHODS", "Root XPC helper exposing dangerous methods (validate the checks)", "low", "ipc",
+            "Client validation APIs are referenced, but the exported methods look powerful. Verify the "
+            "requirement string (team id + identifier + hardened runtime / version pin) and look for "
+            "path/command injection in arguments.", ev,
+            "Read the code requirement passed to setCodeSigningRequirement:; if it does not pin the "
+            "hardened runtime or a minimum version, an old vulnerable signed client can be injected and used.",
+            _bounty(f, "logic"), [REFERENCES["xpc"]])
+
+
+@rule("IPC-TCC-DEPUTY", "TCC-entitled binary exposing IPC / URL / document surface")
+def r_tcc_deputy(f):
+    if f["tcc_prize_score"] < 50:
+        return
+    b = f.get("bundle_info") or {}
+    surface = {}
+    if f.get("mach_services"):
+        surface["mach_services"] = f["mach_services"]
+    if b.get("url_schemes") and f.get("is_bundle_main"):
+        surface["url_schemes"] = b["url_schemes"]
+    if b.get("apple_script_enabled") and f.get("is_bundle_main"):
+        surface["apple_script"] = True
+    if b.get("document_types") and f.get("is_bundle_main"):
+        surface["document_types"] = b["document_types"][:20]
+    if not surface:
+        return
+    yield Finding(
+        "IPC-TCC-DEPUTY", "TCC confused-deputy surface -> " + _prize_summary(f), "medium", "ipc",
+        "Holds valuable TCC access and accepts input from other processes. Look for actions that read/write "
+        "files, take screenshots, or run scripts on behalf of the caller.",
+        {"surface": surface, "prizes": [p for p in f["prizes"] if p["source"].startswith("tcc")][:8]},
+        "Fuzz the URL handlers (open 'scheme://...'), Apple Events dictionary (sdef), and XPC methods for "
+        "file paths controlled by the caller.", _bounty(f, "tcc"), [REFERENCES["tcc"]])
+
+
+@rule("AUTH-WEAK-RULE", "Authorization rule for this bundle is weak")
+def r_auth(f):
+    weak = [r for r in f.get("auth_rules") or [] if r.get("class") == "allow"
+            or r.get("group") in ("everyone", "staff")]
+    if weak:
+        yield Finding(
+            "AUTH-WEAK-RULE", "Weak authorization right(s) used by a privileged component", "high", "ipc",
+            "authorizationdb rules prefixed with the bundle id are granted to everyone / without credentials. "
+            "If the helper gates privileged XPC methods with these rights, any user can call them.",
+            {"rules": weak}, "security authorizationdb read <right>; then call the helper method that checks it.",
+            _bounty(f, "logic"), [REFERENCES["xpc"]])
+
+
+# --------------------------------------------------------------------------
+# Filesystem / launchd LPE
+# --------------------------------------------------------------------------
+@rule("FS-LAUNCHD-WRITABLE", "launchd job plist / program / arguments writable by the user")
+def r_launchd(f):
+    for j in f.get("launchd_jobs") or []:
+        issues = []
+        if j.get("plist_writable"):
+            issues.append("plist writable (%s)" % j.get("plist_writable_reason"))
+        if j.get("program_writable"):
+            issues.append("program writable (%s)" % j.get("program_writable_reason"))
+        if j.get("program_missing_creatable"):
+            issues.append("program missing and creatable (%s)" % j.get("program_missing_reason"))
+        for a in j.get("writable_args") or []:
+            issues.append("argument file writable: %s (%s)" % (a["path"], a["why"]))
+        if not issues:
+            continue
+        daemon = "daemon" in j.get("domain", "")
+        if daemon or j.get("user") == "root":
+            sev, gain = "critical", "root"
+        elif j.get("domain") in ("agent", "system-agent", "bundle-agent"):
+            sev, gain = "medium", "code execution in every user's session"
+        else:
+            sev, gain = "low", "persistence"
+        yield Finding(
+            "FS-LAUNCHD-WRITABLE", "Writable launchd job %s -> %s" % (j["label"], gain), sev, "filesystem",
+            "; ".join(issues), {"job": {k: j.get(k) for k in ("label", "plist_path", "domain", "user", "program",
+                                                               "program_args", "run_at_load", "keep_alive")}},
+            "Replace the writable component with a payload and trigger the job (reboot/login or "
+            "`launchctl kickstart`).", BOUNTY["logic"] if f.get("is_apple") else BOUNTY["third_party"], [])
+
+
+@rule("FS-WRITABLE-PRIV-BINARY", "A privileged binary can be modified/replaced by the user")
+def r_writable_binary(f):
+    if not f.get("writable"):
+        return
+    if f.get("suid") or f.get("run_as_root") or f["prize_score"] >= 50:
+        sev = "critical" if (f.get("suid") or f.get("run_as_root")) else "high"
+        tcc_path = [g for g in f.get("tcc_grants") or [] if g.get("client_type") == 1]
+        note = ""
+        if f["prize_score"] >= 50 and not (f.get("suid") or f.get("run_as_root")):
+            note = (" TCC grants are usually pinned to the code requirement (csreq): replacing the binary breaks "
+                    "them unless the grant is path-based without csreq%s." % (" (path-based grants found!)"
+                                                                               if tcc_path else ""))
+        yield Finding(
+            "FS-WRITABLE-PRIV-BINARY", "Writable privileged binary -> " + _prize_summary(f), sev, "filesystem",
+            "The file (or its directory) is writable by the current user: %s.%s" % (f.get("writable_reason"), note),
+            {"owner": f.get("owner"), "mode": f.get("mode"), "tcc_path_grants": tcc_path},
+            "Back it up, replace it with a wrapper that runs your payload then execs the original.",
+            BOUNTY["third_party"] if not f.get("is_apple") else BOUNTY["logic"], [])
+
+
+@rule("FS-TMP-RACE", "Privileged binary references world-writable temp locations")
+def r_tmp(f):
+    if not (f.get("run_as_root") or (f.get("suid") and f.get("uid") == 0)):
+        return
+    tmp = [s for s in f.get("interesting_strings") or [] if "/tmp/" in s or "/Users/Shared/" in s]
+    if tmp:
+        yield Finding(
+            "FS-TMP-RACE", "Root process uses shared temp paths (symlink / race candidates)", "medium", "filesystem",
+            "Hardcoded paths in world-writable directories inside a root process are classic symlink, "
+            "TOCTOU and file-clobber primitives.", {"paths": tmp[:25]},
+            "Pre-create the path as a symlink to a protected file (or a dir you own) and trigger the code path; "
+            "watch with `sudo fs_usage -w -f filesys`.", _bounty(f, "logic"), [])
+
+
+@rule("SUID-NONAPPLE", "Third-party / unusual setuid binary")
+def r_suid(f):
+    if not (f.get("suid") and f.get("uid") == 0) or f.get("is_apple"):
+        return
+    extra = []
+    if f.get("dyld_environment"):
+        extra.append("LC_DYLD_ENVIRONMENT: %s" % f["dyld_environment"])
+    if f.get("rpaths"):
+        extra.append("rpaths: %s" % f["rpaths"])
+    if "shell" in (f.get("imports") or {}):
+        extra.append("calls system()/popen()")
+    sev = "high" if extra else "medium"
+    yield Finding(
+        "SUID-NONAPPLE", "Non-Apple setuid-root binary", sev, "filesystem",
+        "Setuid root binaries not shipped by Apple are prime LPE targets (env handling, file ops, shell calls). "
+        + ("; ".join(extra) if extra else ""), {"owner": f.get("owner"), "mode": f.get("mode"), "notes": extra},
+        "Review argument/env parsing, PATH usage and file operations; run with strace-like tracing (dtruss).",
+        BOUNTY["third_party"], [])
+
+
+# --------------------------------------------------------------------------
+# SIP / sandbox / platform
+# --------------------------------------------------------------------------
+@rule("SIP-HERITABLE-SPAWN", "SIP heritable entitlement on a binary that spawns children")
+def r_sip(f):
+    ents = f.get("entitlements") or {}
+    if not entitlement_truthy(ents, "com.apple.rootless.install.heritable"):
+        return
+    spawn = (f.get("imports") or {}).get("process_spawn")
+    if spawn:
+        yield Finding(
+            "SIP-HERITABLE-SPAWN", "Children inherit SIP bypass (rootless.install.heritable + spawn)", "high", "sip",
+            "Every child this binary spawns inherits the right to modify SIP-protected locations. Controlling "
+            "what it executes (scripts, env vars like PERL5OPT/PYTHONINSPECT/zshenv, plugin paths) = SIP bypass.",
+            {"spawn_imports": spawn, "strings": [s for s in f.get("interesting_strings") or []][:20]},
+            "Trace children with `sudo eslogger exec` while triggering it; look for scripts/paths you control.",
+            BOUNTY["logic"], [REFERENCES["sip"]])
+
+
+@rule("SANDBOX-EXCEPTIONS", "Sandbox temporary exceptions / custom SBPL")
+def r_sandbox(f):
+    ents = f.get("entitlements") or {}
+    ex = {k: v for k, v in ents.items() if k.startswith("com.apple.security.temporary-exception.")}
+    if not ex:
+        return
+    sev = "medium" if ("com.apple.security.temporary-exception.sbpl" in ex
+                       or "com.apple.security.temporary-exception.mach-lookup.global-name" in ex) else "low"
+    yield Finding(
+        "SANDBOX-EXCEPTIONS", "Sandbox exceptions (%d)" % len(ex), sev, "sandbox",
+        "Sandboxed process with explicit holes. Mach-lookup exceptions are reachable services from inside the "
+        "sandbox (sandbox escape attack surface); file exceptions may allow dropping files outside the container.",
+        {"exceptions": ex}, "Enumerate the listed mach services and fuzz them from a sandboxed test app.",
+        _bounty(f, "sandbox"), [REFERENCES["sandbox"]])
+
+
+@rule("PLATFORM-NO-LAUNCH-CONSTRAINTS", "High-value Apple binary without launch constraints")
+def r_lc(f):
+    if not f.get("is_apple") or f.get("has_launch_constraints") or f["ent_prize_score"] < 80:
+        return
+    yield Finding(
+        "PLATFORM-NO-LAUNCH-CONSTRAINTS", "Powerful Apple binary without launch constraints", "info", "platform",
+        "Can be copied/launched outside its expected location and by any parent. Combine with env/argument/"
+        "file-based input to abuse its entitlements.", {"prizes": f["prizes"][:6]},
+        "Check the binary's options (strings / man page), config files and env vars it reads.",
+        BOUNTY["logic"], [REFERENCES["launch_constraints"]])
+
+
+@rule("INFO-PRIVILEGED-SHELL", "Privileged process that shells out and exposes IPC")
+def r_shell(f):
+    imports = f.get("imports") or {}
+    if (f.get("run_as_root") or f["prize_score"] >= 70) and "shell" in imports and (
+            f.get("mach_services") or "xpc_server" in imports):
+        yield Finding(
+            "INFO-PRIVILEGED-SHELL", "Privileged IPC server calling system()/popen()", "medium", "ipc",
+            "Command injection candidate: privileged process reachable over IPC that builds shell commands.",
+            {"imports": imports["shell"], "mach_services": f.get("mach_services")},
+            "Find the call sites of system/popen in a disassembler and trace back to XPC message fields.",
+            _bounty(f, "logic"), [])
+
+
+@rule("INFO-DYLD-ENV-CMD", "LC_DYLD_ENVIRONMENT in a binary")
+def r_dyld_env_cmd(f):
+    if f.get("dyld_environment") and f["prize_score"] >= 30:
+        yield Finding(
+            "INFO-DYLD-ENV-CMD", "Binary embeds DYLD environment variables", "low", "injection",
+            "LC_DYLD_ENVIRONMENT sets dyld variables (e.g. DYLD_FRAMEWORK_PATH). Relative/writable paths "
+            "here turn into a hijack.", {"values": f["dyld_environment"]}, "", _bounty(f, "logic"), [])
+
+
+@rule("INFO-UNSIGNED-ROOT", "Root launchd program unsigned or ad-hoc signed (non Apple)")
+def r_unsigned(f):
+    if f.get("run_as_root") and not f.get("is_apple") and (not f.get("signed") or f.get("adhoc")):
+        yield Finding(
+            "INFO-UNSIGNED-ROOT", "Root daemon with ad-hoc/no signature", "low", "platform",
+            "Nothing ties this root program to a developer identity; if any path to it becomes writable it can be "
+            "swapped without breaking signature checks.", {"signer": f.get("signer"), "adhoc": f.get("adhoc")},
+            "", BOUNTY["third_party"], [])
+
+
+# --------------------------------------------------------------------------
+# Engine
+# --------------------------------------------------------------------------
+def evaluate_job(j: Dict[str, Any]) -> List[Finding]:
+    """Findings for a launchd job whose program was not analysed (script, missing binary...)."""
+    f = {"path": j["plist_path"], "launchd_jobs": [j],
+         "is_apple": j["plist_path"].startswith("/System/") or "/System/Library/" in j["plist_path"]}
+    return sorted(r_launchd(f), key=lambda x: -x.score)
+
+
+def evaluate(f: Dict[str, Any], disabled: Iterable[str] = ()) -> List[Finding]:
+    derive(f)
+    out: List[Finding] = []
+    disabled = set(disabled)
+    for rid, _desc, fn in RULES:
+        if rid in disabled:
+            continue
+        try:
+            out.extend(fn(f) or [])
+        except Exception as exc:  # a buggy rule must not abort the scan
+            f.setdefault("errors", []).append("rule %s: %s" % (rid, exc))
+    out.sort(key=lambda x: -x.score)
+    return out
+
+
+def summarize(f: Dict[str, Any], findings: List[Finding]) -> None:
+    """Set risk / legacy-compatible privilege & injectability levels on ``f``."""
+    if findings:
+        top = findings[0].score
+        f["risk_score"] = min(100, top + 2 * (len(findings) - 1))
+        f["risk_level"] = findings[0].severity
+    else:
+        f["risk_score"], f["risk_level"] = 0, "none"
+    p = f.get("prize_score", 0)
+    f["privileged"] = "High" if p >= 70 else "Medium" if p >= 35 else "Low"
+    inj_rules = {"INJ-DYLD-INSERT", "INJ-DYLIB-HIJACK", "INJ-ELECTRON", "INJ-TASK-PORT", "INJ-RELOCATE-HIJACK"}
+    if any(x.rule in inj_rules and x.severity in ("critical", "high", "medium") for x in findings):
+        f["injectable"] = "High"
+    elif f.get("lib_validation_off") or f.get("dyld_env_allowed") or f.get("get_task_allow"):
+        f["injectable"] = "Medium"
+    else:
+        f["injectable"] = "Low"
+
+
+def rules_catalog() -> List[Dict[str, str]]:
+    return [{"id": rid, "description": desc} for rid, desc, _ in RULES]
