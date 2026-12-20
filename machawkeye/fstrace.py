@@ -227,7 +227,9 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
             continue
         why_w = attacker_writable(path, who)
         issue, sev = "", ""
-        via = next((s for s, t in links.items() if path == t or path.startswith(t.rstrip("/") + "/")
+        real = os.path.realpath(path) if path else path  # /var -> /private/var etc.
+        via = next((s for s, t in links.items() if any(x == t or x.startswith(t.rstrip("/") + "/")
+                                                       for x in (path, real))
                     or path == s or path.startswith(s + "/")), "")
         if via and op in META_OPS + ("open", "create", "rename", "link", "unlink", "truncate", "write"):
             issue = "followed attacker symlink %s -> %s and did %s on %s" % (via, links[via], op, path)
