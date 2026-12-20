@@ -39,21 +39,9 @@ jobs:
           sudo -E "$(which python)" -m machawkeye.verify --probe-task --spawn /usr/bin/true
           sudo -E "$(which python)" -m machawkeye verify -d ci.db -s high -n 15 --probe
           python -m machawkeye report -d ci.db --finding "$(sqlite3 ci.db 'SELECT finding_id FROM verifications LIMIT 1')" | sed -n '/## Verification/,/## Steps/p'
-      - name: Filesystem trace with eslogger (best effort, needs Full Disk Access on the runner)
+      - name: eslogger smoke test (hosted runners do not deliver ES events for CI processes; real tests need a Mac)
         if: runner.os == 'macOS'
         continue-on-error: true
         run: |
-          sudo -E "$(which python)" -m machawkeye fstrace /bin/zsh -t 6 --privileged --dump es.jsonl \
+          sudo -E "$(which python)" -m machawkeye fstrace /bin/zsh -t 6 --privileged \
             --trigger-cmd "/bin/zsh -c 'echo hi > /tmp/mhe_ci_probe; cat /tmp/mhe_ci_probe'"
-          grep -m2 'mhe_ci_probe' es.jsonl | cut -c1-2500 || true
-          grep -m2 'bin/zsh' es.jsonl | cut -c1-2500 || true
-          head -c 1500 es.jsonl
-      - name: eslogger diagnostics
-        if: runner.os == 'macOS'
-        continue-on-error: true
-        run: |
-          eslogger --help 2>&1 | head -40 || true
-          (sudo eslogger exec > ex.jsonl 2>ex.err &) ; sleep 3; /bin/zsh -c 'echo hi > /tmp/mhe_diag'; sleep 3; sudo pkill -INT eslogger; sleep 2
-          echo "exec-only lines: $(wc -l < ex.jsonl)"; grep -c 'zsh' ex.jsonl || true; cat ex.err
-          (sudo eslogger open create write --select /bin/zsh > sel.jsonl 2>sel.err &) ; sleep 3; /bin/zsh -c 'echo hi > /tmp/mhe_diag2'; sleep 3; sudo pkill -INT eslogger; sleep 2
-          echo "select lines: $(wc -l < sel.jsonl)"; grep -c 'mhe_diag2' sel.jsonl || true; cat sel.err
