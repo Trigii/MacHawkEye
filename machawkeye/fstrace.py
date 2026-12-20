@@ -189,6 +189,17 @@ def is_protected(path: str) -> bool:
     return path.startswith(PROTECTED_PREFIXES) and not path.startswith(UNPROTECTED_PREFIXES)
 
 
+def _attacker_link(path: str, who: system.Principal) -> bool:
+    """A symlink the (unprivileged) attacker planted or could plant: owned by them, or in a dir they can write.
+    System links such as /var -> private/var or /tmp are root-owned in root-owned dirs and never count."""
+    if who.uid == 0:
+        return False
+    st = os.lstat(path)
+    if st.st_uid == who.uid:
+        return True
+    return system.can_write_file(path, who)[0]
+
+
 def attacker_symlinks(activity: Dict[str, Any], who: system.Principal) -> Dict[str, str]:
     """Symlinks the attacker controls that appear in the trace (args, paths, log), mapped to their target.
 
@@ -208,7 +219,7 @@ def attacker_symlinks(activity: Dict[str, Any], who: system.Principal) -> Dict[s
             if cur in out:
                 continue
             try:
-                if os.path.islink(cur) and system.can_write_file(cur, who)[0]:
+                if os.path.islink(cur) and _attacker_link(cur, who):
                     out[cur] = os.path.realpath(cur)
             except OSError:
                 break

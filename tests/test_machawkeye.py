@@ -599,7 +599,11 @@ class FloroTraceTest(unittest.TestCase):
         os.makedirs(self.protected)
         self.link = os.path.join(self.apps, "Install macOS Test.app")
         os.symlink(self.protected, self.link)
-        self.who = system.Principal.for_uid(os.getuid())
+        if os.getuid() == 0:  # model the unprivileged attacker who planted the link
+            self.who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker")
+            os.lchown(self.link, fakesys.ATTACKER_UID, 20)
+        else:
+            self.who = system.Principal.for_uid(os.getuid())
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
