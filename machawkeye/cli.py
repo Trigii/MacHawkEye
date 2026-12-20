@@ -176,7 +176,9 @@ def cmd_scan(a) -> int:
                        output=a.output, as_uid=a.as_uid, include_libraries=a.include_libraries,
                        jobs=a.jobs, tcc_dbs=a.tcc_db or [], auth_db=a.auth_db, trust_cache=a.trust_cache,
                        processes=not a.no_processes, launchd=not a.no_launchd, quiet=a.quiet, limit=a.limit,
-                       excludes=DEFAULT_EXCLUDES + (a.exclude or []), disabled_rules=a.disable_rule or [])
+                       excludes=DEFAULT_EXCLUDES + [os.path.abspath(os.path.expanduser(e)) for e in a.exclude or []],
+                       disabled_rules=a.disable_rule or [], system_only=a.system_only,
+                       include_home_noise=a.include_home_noise)
     scan(opts)
     con = db.connect(a.output)
     if not a.quiet:
@@ -348,6 +350,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--trust-cache", action="store_true", help="parse trust caches (needs pyimg4 + trustcache)")
     s.add_argument("--no-processes", action="store_true")
     s.add_argument("--no-launchd", action="store_true")
+    s.add_argument("--system-only", action="store_true",
+                   help="only OS/app/daemon locations (/Applications, /System, /Library, /usr, /opt, ~/Applications...) "
+                        "plus every launchd program, running process and helper; skips user files (fast)")
+    s.add_argument("--include-home-noise", action="store_true",
+                   help="do not skip CloudStorage/iCloud/caches/containers inside home folders")
     s.add_argument("--exclude", action="append", help="extra directory to skip (repeatable)")
     s.add_argument("--disable-rule", action="append", help="rule id to skip (repeatable)")
     s.add_argument("--limit", type=int, help="stop after N Mach-O files (quick tests)")

@@ -37,12 +37,31 @@ not root. Optional: `pip3 install pyimg4` + [trustcache](https://github.com/CRKa
 
 ```bash
 machawkeye scan -o mac.db                 # full system scan (/, launchd, TCC, processes, helpers...)
+machawkeye scan --system-only -o mac.db   # faster: OS/app/daemon locations only (minutes, not hours)
 machawkeye overview -d mac.db             # summary + top targets
 machawkeye findings -d mac.db -s high -v  # best leads with "how to verify" commands
 machawkeye show -d mac.db tccd            # full dossier of a binary
 machawkeye shell -d mac.db                # interactive hunting shell
 machawkeye serve -d mac.db --open         # web dashboard on http://localhost:8765
 ```
+
+### Scope, exclusions and progress
+
+A full scan walks `/` but **prunes noise by default**: `node_modules`, `.git`, `.venv`/`venv`, `__pycache__`, caches,
+Trash, Time Machine folders, and inside every home `Library/CloudStorage` (OneDrive, Dropbox, Google Drive...),
+`Library/Mobile Documents` (iCloud), `Library/Caches`, `Library/Containers`, `Library/Group Containers`,
+`Library/Developer`, Photos/Music/Movies. Cloud-only (dataless) files are never opened, so the scan never triggers
+downloads.
+
+| Flag | Effect |
+|---|---|
+| `--system-only` | only `/Applications`, `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/opt`, `/private/etc`, `~/Applications`, plus every launchd program, running process and privileged helper |
+| `--exclude PATH` | skip an extra directory (repeatable, `~` is expanded) |
+| `--include-home-noise` | do not prune the home-folder locations listed above |
+| `--limit N` | stop after N binaries (quick smoke test) |
+
+Progress is printed per phase (`1/4 context`, `2/4 discovery`, `3/4 analysis`, `4/4 rules`) with elapsed time, and
+percentage, rate and ETA once the total is known.
 
 ### What it finds
 

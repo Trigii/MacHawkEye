@@ -41,35 +41,97 @@ class ScanOptions:
     launchd: bool = True
     quiet: bool = False
     limit: Optional[int] = None
+    system_only: bool = False      # only OS / apps / daemons locations, skip user homes
+    include_home_noise: bool = False  # do not prune CloudStorage, caches, containers... in homes
     disabled_rules: List[str] = field(default_factory=list)
+
+
+# Directory *names* pruned anywhere (huge, never hold system attack surface)
+DEFAULT_EXCLUDE_NAMES = {"node_modules", ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".tox", ".Trash",
+                         ".cache", ".npm", ".gradle", ".cargo", ".rustup", ".pyenv", ".nvm", "DerivedData",
+                         ".DocumentRevisions-V100", ".MobileBackups", "Backups.backupdb"}
+# Paths relative to every home directory that are pruned
+HOME_EXCLUDES = ["Library/CloudStorage", "Library/Mobile Documents", "Library/Caches", "Library/Group Containers",
+                 "Library/Containers", "Library/Developer", "Library/Logs", "Library/Metadata", "Library/Mail",
+                 "Library/Messages", "Library/Photos", "Pictures", "Music", "Movies", "Library/Application Support/MobileSync"]
+# --system-only roots: where the OS, apps, daemons and helpers live
+SYSTEM_ROOTS = ["/Applications", "/System/Applications", "/System/Library", "/System/Cryptexes", "/Library", "/usr",
+                "/bin", "/sbin", "/opt", "/private/etc", "/private/var/db/com.apple.xpc.roleaccountd.staging"]
+SF_DATALESS = 0x40000000   # macOS: file content lives in the cloud (reading it triggers a download)
+
+
+def home_excludes(sysroot: str = "/") -> List[str]:
+    users = system.rooted(sysroot, "/Users")
+    homes = []
+    if os.path.isdir(users):
+        homes = [os.path.join(users, u) for u in os.listdir(users)]
+    homes.append(os.path.expanduser("~"))
+    return [os.path.join(h, rel) for h in set(homes) for rel in HOME_EXCLUDES]
+
+
+def _fmt_dur(sec: float) -> str:
+    sec = int(sec)
+    return "%dm%02ds" % (sec // 60, sec % 60) if sec >= 60 else "%ds" % sec
 
 
 class Progress:
     def __init__(self, quiet: bool):
         self.quiet = quiet
         self.last = 0.0
+        self.tty = sys.stderr.isatty()
+        self.phase = ""
+        self.phase_start = time.time()
+        self.t0 = time.time()
+
+    def start(self, phase: str, msg: str = "") -> None:
+        self.phase, self.phase_start = phase, time.time()
+        self.log("[%s] %s" % (phase, msg) if msg else "[%s]" % phase)
 
     def log(self, msg: str) -> None:
         if not self.quiet:
-            sys.stderr.write("\r\033[K[machawkeye] %s\n" % msg)
+            sys.stderr.write(("\r\033[K" if self.tty else "") + "[machawkeye] %s\n" % msg)
             sys.stderr.flush()
 
-    def tick(self, msg: str, force: bool = False) -> None:
+    def tick(self, msg: str, force: bool = False, done: int = 0, total: int = 0) -> None:
         if self.quiet:
             return
         now = time.time()
-        if force or now - self.last > 0.2:
-            self.last = now
-            sys.stderr.write("\r\033[K[machawkeye] %s" % msg[:150])
-            sys.stderr.flush()
+        interval = 0.25 if self.tty else 10.0
+        if not (force or now - self.last > interval):
+            return
+        self.last = now
+        el = now - self.phase_start
+        extra = "elapsed %s" % _fmt_dur(el)
+        if total and done:
+            rate = done / max(el, 1e-6)
+            extra += ", %d/%d (%d%%), %.0f/s, ETA %s" % (done, total, 100 * done // total, rate,
+                                                         _fmt_dur((total - done) / max(rate, 1e-6)))
+        line = "[%s] %s | %s" % (self.phase, msg, extra)
+        width = 200
+        try:
+            width = os.get_terminal_size(2).columns - 2
+        except OSError:
+            pass
+        if self.tty:
+            sys.stderr.write("\r\033[K[machawkeye] " + line[: max(40, width - 14)])
+        else:
+            sys.stderr.write("[machawkeye] " + line + "\n")
+        sys.stderr.flush()
 
 
 def discover(roots: Iterable[str], excludes: Iterable[str], types: Set[int],
-             progress: Optional[Progress] = None, limit: Optional[int] = None):
-    """Yield ("macho", path, filetype) and ("script", path, interpreter)."""
+             progress: Optional[Progress] = None, limit: Optional[int] = None,
+             exclude_names: Iterable[str] = DEFAULT_EXCLUDE_NAMES, stats: Optional[Dict[str, int]] = None):
+    """Yield ("macho", path, filetype) and ("script", path, interpreter).
+
+    Iterative os.scandir walk (one stat per entry), no symlink following, prunes
+    excluded paths/names and never opens cloud-only (dataless) files.
+    """
     excl = {os.path.normpath(e) for e in excludes}
-    seen = 0
-    found = 0
+    names = set(exclude_names)
+    st_ = stats if stats is not None else {}
+    st_.update(files=0, dirs=0, candidates=0, skipped_cloud=0, pruned=0)
+    want_libs_all = types is INTERESTING_TYPES_ALL
     for root in roots:
         root = os.path.abspath(root)
         if os.path.isfile(root):
@@ -77,39 +139,59 @@ def discover(roots: Iterable[str], excludes: Iterable[str], types: Set[int],
             if ft is not None:
                 yield ("macho", root, ft)
             continue
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-            dirnames[:] = [d for d in dirnames if os.path.join(dirpath, d) not in excl]
-            in_macos_dir = dirpath.endswith("/Contents/MacOS")
-            for fn in filenames:
-                p = os.path.join(dirpath, fn)
-                seen += 1
-                if progress and seen % 2000 == 0:
-                    progress.tick("discovering: %d files seen, %d candidates (%s)" % (seen, found, dirpath))
-                try:
-                    st = os.lstat(p)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode) or st.st_size < 64:
-                    continue
-                executable = bool(st.st_mode & 0o111)
-                want_libs = types is INTERESTING_TYPES_ALL and fn.endswith((".dylib", ".so", ".bundle"))
-                if not (executable or in_macos_dir or want_libs):
-                    continue
-                ft = macho.sniff(p)
-                if ft is not None:
-                    if ft in types:
-                        found += 1
-                        yield ("macho", p, ft)
-                        if limit and found >= limit:
-                            return
-                elif executable:
+        stack = [root]
+        while stack:
+            d = stack.pop()
+            st_["dirs"] += 1
+            in_macos_dir = d.endswith("/Contents/MacOS")
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                subdirs = []
+                for e in it:
                     try:
-                        with open(p, "rb") as fh:
-                            head = fh.read(128)
+                        if e.is_dir(follow_symlinks=False):
+                            if e.name in names or e.path in excl:
+                                st_["pruned"] += 1
+                                continue
+                            subdirs.append(e.path)
+                            continue
+                        if not e.is_file(follow_symlinks=False):
+                            continue
+                        st_["files"] += 1
+                        if progress and st_["files"] % 5000 == 0:
+                            progress.tick("%d files, %d dirs, %d Mach-O candidates, in %s"
+                                          % (st_["files"], st_["dirs"], st_["candidates"], d))
+                        fst = e.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    if head.startswith(b"#!"):
-                        yield ("script", p, head[2:].split(b"\n")[0].strip().decode("utf-8", "replace"))
+                    if fst.st_size < 64:
+                        continue
+                    executable = bool(fst.st_mode & 0o111)
+                    want_libs = want_libs_all and e.name.endswith((".dylib", ".so", ".bundle"))
+                    if not (executable or in_macos_dir or want_libs):
+                        continue
+                    if getattr(fst, "st_flags", 0) & SF_DATALESS:
+                        st_["skipped_cloud"] += 1
+                        continue
+                    ft = macho.sniff(e.path)
+                    if ft is not None:
+                        if ft in types:
+                            st_["candidates"] += 1
+                            yield ("macho", e.path, ft)
+                            if limit and st_["candidates"] >= limit:
+                                return
+                    elif executable:
+                        try:
+                            with open(e.path, "rb") as fh:
+                                head = fh.read(128)
+                        except OSError:
+                            continue
+                        if head.startswith(b"#!"):
+                            yield ("script", e.path, head[2:].split(b"\n")[0].strip().decode("utf-8", "replace"))
+                stack.extend(reversed(sorted(subdirs)))
 
 
 def _worker(args):
@@ -123,6 +205,7 @@ def _worker(args):
 def collect_context(opts: ScanOptions, progress: Progress) -> system.SystemContext:
     who = system.Principal.for_uid(opts.as_uid) if opts.as_uid is not None else system.Principal.current()
     ctx = system.SystemContext(principal=who)
+    progress.start("1/4 context", "processes, TCC, auth.db, launchd")
     progress.log("modelling attacker as user '%s' (uid %d)" % (ctx.principal.name, ctx.principal.uid))
     live = opts.sysroot in ("", "/")
     ctx.os = system.os_info() if live else _offline_os(opts.sysroot)
@@ -208,13 +291,27 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
         progress.log("WARNING: " + w)
 
     types = INTERESTING_TYPES_ALL if opts.include_libraries else INTERESTING_TYPES_DEFAULT
-    if opts.sysroot not in ("", "/"):
+    offline = opts.sysroot not in ("", "/")
+    full = opts.roots == ["/"] or opts.system_only
+    if offline:
         opts.excludes = [system.rooted(opts.sysroot, e) for e in opts.excludes]
-        if opts.roots == ["/"]:
-            opts.roots = [opts.sysroot]
+    if opts.system_only and opts.roots == ["/"]:
+        roots = [system.rooted(opts.sysroot, r) for r in SYSTEM_ROOTS]
+        users = system.rooted(opts.sysroot, "/Users")
+        if os.path.isdir(users):
+            roots += [os.path.join(users, u, "Applications") for u in os.listdir(users)]
+        opts.roots = [r for r in roots if os.path.isdir(r)]
+    elif offline and opts.roots == ["/"]:
+        opts.roots = [opts.sysroot]
+    excludes = list(opts.excludes)
+    if not opts.include_home_noise:
+        excludes += home_excludes(opts.sysroot)
     targets: Dict[str, int] = {}
     scripts: Dict[str, str] = {}
-    for kind, p, extra in discover(opts.roots, opts.excludes, types, progress, opts.limit):
+    dstats: Dict[str, int] = {}
+    progress.start("2/4 discovery", "walking %s (skipping caches, cloud storage, venvs, node_modules...)"
+                   % ", ".join(opts.roots[:6]) + (" +%d more" % (len(opts.roots) - 6) if len(opts.roots) > 6 else ""))
+    for kind, p, extra in discover(opts.roots, excludes, types, progress, opts.limit, stats=dstats):
         if kind == "macho":
             targets[p] = extra
         else:
@@ -223,7 +320,7 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
     extra_paths = [j["program"] for j in ctx.launchd if j.get("program", "").startswith("/")]
     extra_paths += list(ctx.processes.keys())
     helper_dir = system.rooted(opts.sysroot, HELPER_DIR)
-    full = opts.roots == ["/"] or [os.path.abspath(r) for r in opts.roots] == [os.path.abspath(opts.sysroot)]
+    full = full or [os.path.abspath(r) for r in opts.roots] == [os.path.abspath(opts.sysroot)]
     if os.path.isdir(helper_dir):
         extra_paths += [os.path.join(helper_dir, x) for x in os.listdir(helper_dir)]
     if full:
@@ -232,8 +329,11 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
                 ft = macho.sniff(p)
                 if ft is not None:
                     targets[p] = ft
-    progress.tick("discovery done: %d Mach-O targets, %d scripts" % (len(targets), len(scripts)), True)
-    progress.log("")
+    progress.log("discovery done in %s: %d files, %d Mach-O targets, %d scripts, %d dirs pruned%s"
+                 % (_fmt_dur(time.time() - progress.phase_start), dstats.get("files", 0), len(targets), len(scripts),
+                    dstats.get("pruned", 0), (", %d cloud-only files not downloaded" % dstats["skipped_cloud"])
+                    if dstats.get("skipped_cloud") else ""))
+    progress.start("3/4 analysis", "%d binaries with %d workers" % (len(targets), opts.jobs))
 
     results: List[Dict[str, Any]] = _analyze_all(list(targets), ctx.principal, opts, progress)
 
@@ -270,6 +370,8 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
                 uniq.append(j)
         jobs_by_prog[k] = uniq
 
+    progress.log("analysis done in %s" % _fmt_dur(time.time() - progress.phase_start))
+    progress.start("4/4 rules", "joining context, evaluating %d rules, writing %s" % (len(rules.RULES), opts.output))
     con = db.init(opts.output)
     counts = {s: 0 for s in rules.SEVERITY_ORDER}
     id_by_real: Dict[str, int] = {}
@@ -285,7 +387,7 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
         id_by_real[f.get("realpath") or f["path"]] = bid
         id_by_real.setdefault(f["path"], bid)
         if i % 200 == 0:
-            progress.tick("rules + storage: %d/%d" % (i, len(results)))
+            progress.tick("rules + storage", done=i + 1, total=len(results))
     for b in bundles.values():
         db.insert_bundle(con, b)
     for j in ctx.launchd:
@@ -327,8 +429,6 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
         db.set_meta(con, k, v)
     con.commit()
     con.close()
-    progress.tick("done", True)
-    progress.log("")
     progress.log("scan finished in %.1fs: %d binaries, findings %s -> %s"
                  % (elapsed, meta["binaries"], counts, opts.output))
     return meta
@@ -340,7 +440,7 @@ def _analyze_all(paths: List[str], principal, opts: ScanOptions, progress: Progr
     if opts.jobs <= 1 or total < 50:
         for i, p in enumerate(paths):
             results.append(_worker((p, principal, opts.sysroot)))
-            progress.tick("analyzing %d/%d %s" % (i + 1, total, p))
+            progress.tick(os.path.basename(p), done=i + 1, total=total)
         return results
     with ProcessPoolExecutor(max_workers=opts.jobs) as ex:
         futs = [ex.submit(_worker, (p, principal, opts.sysroot)) for p in paths]
@@ -350,5 +450,5 @@ def _analyze_all(paths: List[str], principal, opts: ScanOptions, progress: Progr
             except Exception:
                 continue
             results.append(r)
-            progress.tick("analyzing %d/%d %s" % (i + 1, total, r.get("path", "")))
+            progress.tick(os.path.basename(r.get("path", "")), done=i + 1, total=total)
     return results

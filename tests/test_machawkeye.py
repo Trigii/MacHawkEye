@@ -275,6 +275,28 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.req("/api/triage", {"id": 1, "status": "<script>"})[0], 400)
 
 
+class DiscoveryTest(unittest.TestCase):
+    def test_prunes_noise_dirs(self):
+        from machawkeye.scanner import discover
+        root = tempfile.mkdtemp()
+        try:
+            exe = mb.build(filetype=2)
+            for rel in ("keep/tool", "node_modules/x/tool", ".venv/bin/tool",
+                        "Users/u/Library/CloudStorage/OneDrive/tool"):
+                fp = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, "wb") as fh:
+                    fh.write(exe)
+                os.chmod(fp, 0o755)
+            stats = {}
+            found = [p for kind, p, _ in discover([root], [os.path.join(root, "Users/u/Library/CloudStorage")],
+                                                  {2}, stats=stats) if kind == "macho"]
+            self.assertEqual(found, [os.path.join(root, "keep/tool")])
+            self.assertGreaterEqual(stats.get("pruned", 0), 3)
+        finally:
+            shutil.rmtree(root)
+
+
 class RulesUnitTest(unittest.TestCase):
     def test_derive_prizes(self):
         f = {"path": "/x", "entitlements": {"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"],
