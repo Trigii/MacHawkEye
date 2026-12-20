@@ -329,6 +329,12 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
             lines.append(line.decode("utf-8", "replace"))
     t = threading.Thread(target=reader, daemon=True)
     t.start()
+    # the ES client takes a moment to subscribe: wait for the first events before triggering
+    ready = time.time() + 10
+    while not lines and time.time() < ready and proc.poll() is None:
+        time.sleep(0.1)
+    time.sleep(1.0)
+    first_seen = len(lines)
     state = plant(probe_paths, who) if probe_paths else None
     trig: Dict[str, Any] = {}
     t0 = time.time()
@@ -361,6 +367,7 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
     res = parse(lines, target, seed)
     res["trigger"] = trig
     res["events_subscribed"] = events
+    res["events_before_trigger"] = first_seen
     if state:
         res["probe_tmp"] = check_and_cleanup(state, res, who)
     res["eslogger_stderr"] = err.decode("utf-8", "replace")[-400:]
