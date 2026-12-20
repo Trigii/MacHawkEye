@@ -31,7 +31,7 @@ HELP = """
   queries                       list saved queries
   sql <SELECT ...>              raw SQL against the scan DB
   triage <finding id> <status> [notes]   mark a finding (new|investigating|confirmed|false-positive|reported)
-  verify <id|path> [--probe] [--trace N] [--trigger-cmd CMD]
+  verify <id|path> [--probe] [--trace N] [--trigger-cmd CMD] [--probe-tmp]
                                 re-check a finding live, checklist + adjusted severity
   draft <finding id> [file]     generate a bug bounty report draft for a finding
   report <md|html|sarif|json> <file>    export a report
@@ -222,13 +222,15 @@ class Shell(cmd.Cmd):
     def do_verify(self, arg):
         from . import verify
         parts = shlex.split(arg)
-        opts = {"probe": "--probe" in parts, "trace": 0, "trigger_cmd": None}
+        opts = {"probe": "--probe" in parts, "trace": 0, "trigger_cmd": None, "probe_tmp": "--probe-tmp" in parts}
         if "--trace" in parts:
             i = parts.index("--trace")
             opts["trace"] = int(parts[i + 1]) if i + 1 < len(parts) and parts[i + 1].isdigit() else 30
         if "--trigger-cmd" in parts:
             i = parts.index("--trigger-cmd")
             opts["trigger_cmd"] = parts[i + 1] if i + 1 < len(parts) else None
+        if opts["probe_tmp"] and not opts["trace"]:
+            opts["trace"] = 30
         keys = [p for p in parts if not p.startswith("--") and p != str(opts["trace"]) and p != opts["trigger_cmd"]]
         if not keys:
             print("usage: verify <finding id|path> [--probe] [--trace N] [--trigger-cmd CMD]")

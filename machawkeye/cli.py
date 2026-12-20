@@ -333,7 +333,9 @@ def cmd_verify(a) -> int:
         for f in targets[:40]:
             print("  #%-5d %-22s %-8s %s" % (f["id"], f["rule"], f["severity"], f["path"]))
         return 1
-    opts = {"probe": a.probe, "trace": a.trace, "trigger_cmd": a.trigger_cmd}
+    if a.probe_tmp and not a.trace:
+        a.trace = 30
+    opts = {"probe": a.probe, "trace": a.trace, "trigger_cmd": a.trigger_cmd, "probe_tmp": a.probe_tmp}
     out = []
     for f in targets:
         v = verify.verify_finding(con, f, opts)
@@ -349,6 +351,50 @@ def cmd_verify(a) -> int:
         print(json.dumps(out, indent=2, default=str))
     elif not a.no_save:
         print(ui.dim("saved: severities updated, `machawkeye report --finding <id>` includes the checklist"))
+    return 0
+
+
+def cmd_fstrace(a) -> int:
+    from . import fstrace, macho, system
+    from .verify import _principal_ids, _run_as
+    who = system.Principal.for_uid(a.as_uid) if a.as_uid is not None else system.Principal.current()
+    gid, gids = _principal_ids(who)
+    probe = None
+    if a.probe_tmp:
+        try:
+            probe = macho.parse(a.path).preferred.interesting_strings
+        except Exception as exc:
+            print("cannot read strings for --probe-tmp: %s" % exc, file=sys.stderr)
+            probe = []
+    print("[machawkeye] tracing %s for %ds as uid %d%s..." % (a.path, a.seconds, who.uid,
+                                                             " with canary symlinks" if probe else ""),
+          file=sys.stderr)
+    res = fstrace.run_trace(a.path, a.seconds, a.trigger_cmd, who, _run_as(who.uid, gid, gids), probe)
+    if res.get("error"):
+        print("error: " + res["error"], file=sys.stderr)
+        return 1
+    flagged = fstrace.assess(res, who, a.privileged)
+    if a.json:
+        print(json.dumps({"flagged": flagged, "activity": fstrace.summarize_paths(res, 1000),
+                          "children": res["children"], "probe_tmp": res.get("probe_tmp"),
+                          "target_pids": res["target_pids"], "trigger": res.get("trigger")}, indent=2, default=str))
+        return 0
+    print(ui.bold("target pids: ") + (", ".join(map(str, res["target_pids"])) or "none (did it run?)"))
+    if res["children"]:
+        print(ui.bold("children:"))
+        for c in res["children"][:40]:
+            print("  euid %-4s %s" % (c.get("euid"), " ".join(map(str, c["args"][:10])) or c["path"]))
+    rows = [(r["op"], r.get("euid"), ",".join(r.get("flags") or []), r.get("path"), r.get("source") or "")
+            for r in fstrace.summarize_paths(res, 200)]
+    print(ui.bold("file activity (%d unique):" % len(rows)))
+    print(ui.table(["op", "euid", "flags", "path", "source"], rows))
+    print(ui.bold("flagged (%d):" % len(flagged)))
+    for fl in flagged:
+        print("  %s %-8s %s  %s" % (ui.sev(fl["severity"]), fl["op"], fl.get("path"), fl["issue"]))
+    for r in res.get("probe_tmp") or []:
+        print("  canary %s: planted=%s touched=%s followed=%s decoy-writes=%s" % (
+            r["path"], r["planted"], r.get("process_touched_path"), r.get("followed_symlink"),
+            r.get("wrote_into_decoy_dir")))
     return 0
 
 
@@ -474,9 +520,23 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--trace", type=int, default=0, metavar="SECONDS",
                    help="watch child processes with eslogger for N seconds (sudo + Full Disk Access)")
     s.add_argument("--trigger-cmd", help="command run as the attacker user during --trace to make the target run")
+    s.add_argument("--probe-tmp", action="store_true",
+                   help="during --trace, plant canary symlinks / decoy dirs on predictable non-existing temp paths "
+                        "and check whether the target follows them (cleaned up after; use a VM snapshot)")
     s.add_argument("--no-save", action="store_true", help="do not store results / adjust severities")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("fstrace", help="filesystem activity of any binary (eslogger), flags attacker-abusable ops")
+    s.add_argument("path", help="executable to watch (its children are followed too)")
+    s.add_argument("-t", "--seconds", type=int, default=30)
+    s.add_argument("--trigger-cmd", help="command run as the attacker user to make the target run")
+    s.add_argument("--probe-tmp", action="store_true", help="plant canary symlinks on predictable temp paths")
+    s.add_argument("--as-uid", type=int, help="attacker uid (default: the sudo invoking user)")
+    s.add_argument("--privileged", action="store_true",
+                   help="treat the target as privileged even if its euid is not 0 (SIP-heritable / entitled)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_fstrace)
 
     s = sub.add_parser("serve", help="local web dashboard")
     add_db(s)

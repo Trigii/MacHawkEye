@@ -218,8 +218,20 @@ function renderVerification(v) {
     h("table", null, v.checks.map(c => h("tr", null,
       h("td", {class: "vc-" + c.status, style: "width:2em;text-align:center"}, VICON[c.status] || ""),
       h("td", {style: "width:32%"}, c.title),
-      h("td", null, c.detail || "", (c.commands || []).map(x => h("pre", {class: "cmd"}, x)),
+      h("td", null, c.detail || "", (c.commands || []).map(x => h("pre", {class: "cmd"}, x)), fsTable(c.evidence),
         c.evidence && Object.keys(c.evidence).length ? h("details", null, h("summary", {class: "muted"}, "evidence"), h("pre", null, json(c.evidence))) : "")))));
+}
+function fsTable(ev) {
+  const fl = (ev && ev.flagged) || [], pr = (ev && ev.results) || [];
+  if (!fl.length && !pr.length) return "";
+  return h("div", null,
+    fl.length ? h("table", {class: "fs"}, h("tr", null, ["sev", "op", "path", "euid", "flags", "why"].map(x => h("th", null, x))),
+      fl.map(r => h("tr", null, h("td", null, pill(r.severity)), h("td", {class: "mono"}, r.op),
+        h("td", {class: "path"}, r.path, r.source ? "  ← " + r.source : ""), h("td", null, String(r.euid ?? "")),
+        h("td", {class: "mono"}, (r.flags || []).join(",")), h("td", null, r.issue)))) : "",
+    pr.filter(r => r.planted).map(r => h("div", {class: r.followed_symlink || (r.wrote_into_decoy_dir || []).length ? "vc-confirmed" : "muted"},
+      "canary " + r.path + ": touched=" + r.process_touched_path + " followed=" + r.followed_symlink +
+      " decoy-writes=" + ((r.wrote_into_decoy_dir || []).join(", ") || "-"))));
 }
 async function draft(id) {
   const d = await api("/api/draft?id=" + id);

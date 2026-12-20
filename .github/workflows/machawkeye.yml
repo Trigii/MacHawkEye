@@ -39,3 +39,9 @@ jobs:
           sudo -E "$(which python)" -m machawkeye.verify --probe-task --spawn /usr/bin/true
           sudo -E "$(which python)" -m machawkeye verify -d ci.db -s high -n 15 --probe
           python -m machawkeye report -d ci.db --finding "$(sqlite3 ci.db 'SELECT finding_id FROM verifications LIMIT 1')" | sed -n '/## Verification/,/## Steps/p'
+      - name: Filesystem trace with eslogger (best effort, needs Full Disk Access on the runner)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          sudo -E "$(which python)" -m machawkeye fstrace /bin/zsh -t 6 --privileged \
+            --trigger-cmd "/bin/zsh -c 'echo hi > /tmp/mhe_ci_probe; cat /tmp/mhe_ci_probe'"

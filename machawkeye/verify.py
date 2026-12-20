@@ -28,16 +28,14 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import rules, system, views
+from . import fstrace, rules, system, views
 from .analyzer import analyze_file
 from .bundles import bundle_info
 from .knowledge import entitlement_truthy
@@ -286,88 +284,11 @@ def task_port_probe(path: str, who: system.Principal, pid: Optional[int] = None,
 
 
 # --------------------------------------------------------------------------
-# eslogger trace
+# eslogger trace (see fstrace.py)
 # --------------------------------------------------------------------------
-def eslogger_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal) -> Dict[str, Any]:
-    es = _which("eslogger")
-    if not (system.IS_MACOS and es):
-        return {"error": "eslogger not available (macOS 13+)"}
-    if os.getuid() != 0:
-        return {"error": "eslogger needs root (sudo) and Full Disk Access for the terminal"}
-    proc = subprocess.Popen([es, "exec", "fork"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    lines: List[str] = []
-
-    def reader():
-        for line in proc.stdout:
-            lines.append(line.decode("utf-8", "replace"))
-    t = threading.Thread(target=reader, daemon=True)
-    t.start()
-    time.sleep(1.0)
-    trig = {}
-    if trigger:
-        gid, gids = _principal_ids(who)
-        try:
-            tp = subprocess.run(shlex.split(trigger), capture_output=True, text=True, timeout=max(5, seconds),
-                                **_run_as(who.uid, gid, gids))
-            trig = {"cmd": trigger, "rc": tp.returncode, "stdout": tp.stdout[-500:], "stderr": tp.stderr[-500:]}
-        except (OSError, subprocess.SubprocessError) as exc:
-            trig = {"cmd": trigger, "error": str(exc)}
-    deadline = time.time() + seconds
-    while time.time() < deadline and proc.poll() is None:
-        time.sleep(0.2)
-    err = b""
-    if proc.poll() is not None:
-        err = proc.stderr.read() or b""
-    proc.terminate()
-    try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    t.join(2)
-    res = parse_eslogger(lines, target)
-    res["trigger"] = trig
-    if err and not lines:
-        res["error"] = err.decode("utf-8", "replace")[-400:]
-    return res
-
-
-def _g(d, *keys, default=None):
-    for k in keys:
-        if not isinstance(d, dict):
-            return default
-        d = d.get(k)
-    return d if d is not None else default
-
-
 def parse_eslogger(lines: List[str], target: str) -> Dict[str, Any]:
-    """Children of ``target`` from eslogger exec/fork JSON lines."""
-    target_real = os.path.realpath(target)
-    pids = set()
-    children = []
-    for line in lines:
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        proc = ev.get("process") or {}
-        ppath = _g(proc, "executable", "path", default="")
-        pid = _g(proc, "audit_token", "pid")
-        ppid = proc.get("ppid")
-        exec_ev = _g(ev, "event", "exec")
-        fork_ev = _g(ev, "event", "fork")
-        if exec_ev:
-            tpath = _g(exec_ev, "target", "executable", "path", default="")
-            if tpath in (target, target_real):
-                pids.add(_g(exec_ev, "target", "audit_token", "pid"))
-                continue
-            if ppath in (target, target_real) or ppid in pids or pid in pids:
-                children.append({"path": tpath, "args": exec_ev.get("args") or [],
-                                 "env": exec_ev.get("env") or [], "cwd": _g(exec_ev, "cwd", "path", default=""),
-                                 "pid": _g(exec_ev, "target", "audit_token", "pid")})
-        elif fork_ev and (ppath in (target, target_real) or pid in pids):
-            pids.add(_g(fork_ev, "child", "audit_token", "pid"))
-    pids.discard(None)
-    return {"target_pids": sorted(pids), "children": children, "events": len(lines)}
+    """Children of ``target`` from eslogger JSON lines (kept for API compatibility)."""
+    return fstrace.parse(lines, target)
 
 
 # --------------------------------------------------------------------------
@@ -383,6 +304,21 @@ class Ctx:
         self.checks: List[Check] = []
         self.no_impact = False
         self.platform_block = False
+        self._trace: Optional[Dict[str, Any]] = None
+
+    def trace(self) -> Optional[Dict[str, Any]]:
+        """eslogger trace of the target, run at most once per verification (None if not requested)."""
+        secs = int(self.opts.get("trace") or 0)
+        if not secs or self.offline or not self.finding.get("binary_id"):
+            return None
+        if self._trace is None:
+            gid, gids = _principal_ids(self.who)
+            probe = None
+            if self.opts.get("probe_tmp"):
+                probe = list((self.live or {}).get("interesting_strings") or [])
+            self._trace = fstrace.run_trace(self.path, secs, self.opts.get("trigger_cmd"), self.who,
+                                            _run_as(self.who.uid, gid, gids), probe)
+        return self._trace
 
     def add(self, *a, **kw) -> Check:
         c = Check(*a, **kw)
@@ -572,8 +508,12 @@ def _reachability(ctx: Ctx) -> None:
     notes = []
     if "/XPCServices/" in ctx.path:
         host = ctx.path.split("/XPCServices/")[0]
+        parts = host.split("/")
+        container = next((p for p in reversed(parts) if p.endswith((".framework", ".app", ".bundle"))),
+                         os.path.basename(host))
+        host = "/".join(parts[:parts.index(container) + 1]) if container in parts else host
         ev["xpc_service_of"] = host
-        name = os.path.basename(host).split(".")[0]
+        name = container.rsplit(".", 1)[0]
         try:
             rows = ctx.con.execute("SELECT DISTINCT b.path FROM dylibs d JOIN binaries b ON b.id=d.binary_id "
                                    "WHERE d.raw LIKE ? LIMIT 15", ("%/" + name + ".framework/%",)).fetchall()
@@ -634,16 +574,15 @@ def check_sip_heritable(ctx: Ctx) -> None:
         ctx.add("paths", "References paths the attacker controls", INFO,
                 "none of the %d interesting strings is attacker-writable" % len(strings))
     _reachability(ctx)
-    secs = int(ctx.opts.get("trace") or 0)
-    if not secs or ctx.offline or not system.IS_MACOS:
+    res = ctx.trace()
+    if res is None:
         ctx.add("trace", "Children observed with eslogger", MANUAL,
                 "not run (add --trace SECONDS [--trigger-cmd '...'] with sudo)",
                 commands=["sudo machawkeye verify %d --trace 30 --trigger-cmd '<how to make it run>'"
                           % ctx.finding["id"]])
         return
-    res = eslogger_trace(ctx.path, secs, ctx.opts.get("trigger_cmd"), ctx.who)
     if res.get("error"):
-        ctx.add("trace", "Children observed with eslogger", MANUAL, res["error"], res)
+        ctx.add("trace", "Children observed with eslogger", MANUAL, res["error"])
         return
     hits = []
     for ch in res["children"]:
@@ -658,17 +597,80 @@ def check_sip_heritable(ctx: Ctx) -> None:
                     why.append("arg %s: %s" % (a, w))
         if why:
             hits.append({"child": ch["path"], "args": ch["args"][:12], "why": why})
+    kids = [{"path": c["path"], "args": c["args"][:12], "euid": c.get("euid")} for c in res["children"][:40]]
     if hits:
         ctx.add("trace", "Children observed with eslogger", CONFIRMED,
-                "%d child process(es) the attacker can influence" % len(hits), {"hits": hits, **res})
+                "%d child process(es) the attacker can influence" % len(hits), {"hits": hits, "children": kids})
     elif res["children"]:
         ctx.add("trace", "Children observed with eslogger", INFO,
-                "%d children, none obviously attacker-controlled" % len(res["children"]), res)
+                "%d children, none obviously attacker-controlled" % len(res["children"]), {"children": kids})
     elif res["target_pids"]:
-        ctx.add("trace", "Children observed with eslogger", INFO, "target ran but spawned nothing in %ds" % secs, res)
+        ctx.add("trace", "Children observed with eslogger", INFO, "target ran but spawned nothing")
     else:
-        ctx.add("trace", "Children observed with eslogger", MANUAL,
-                "target did not run during the trace: find a trigger", res)
+        ctx.add("trace", "Children observed with eslogger", MANUAL, "target did not run during the trace: find a trigger",
+                {"trigger": res.get("trigger")})
+
+
+def _privileged_process(f: Dict[str, Any]) -> bool:
+    ents = f.get("entitlements") or {}
+    return bool(entitlement_truthy(ents, "com.apple.rootless.install.heritable")
+                or entitlement_truthy(ents, "com.apple.rootless.install")
+                or f.get("run_as_root") or f.get("prize_score", 0) >= 60)
+
+
+def check_fs_activity(ctx: Ctx) -> None:
+    """Filesystem activity of the target (eslogger) + optional canary symlink probe."""
+    f = ctx.live
+    if not f or not ctx.finding.get("binary_id"):
+        return
+    res = ctx.trace()
+    if res is None:
+        if ctx.finding["rule"] in ("FS-TMP-RACE", "SIP-HERITABLE-SPAWN") or f.get("run_as_root"):
+            ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL,
+                    "not traced (add --trace SECONDS --trigger-cmd '...'; --probe-tmp plants canary symlinks)",
+                    commands=["sudo machawkeye verify %d --trace 30 --trigger-cmd '<trigger>' --probe-tmp"
+                              % ctx.finding["id"]])
+        return
+    if res.get("error"):
+        ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL, res["error"])
+        return
+    flagged = fstrace.assess(res, ctx.who, _privileged_process(f))
+    ev = {"flagged": flagged[:40], "activity": fstrace.summarize_paths(res), "events": res.get("events"),
+          "target_pids": res.get("target_pids"), "trigger": res.get("trigger")}
+    worst = flagged[0]["severity"] if flagged else ""
+    if flagged and worst in ("critical", "high"):
+        ctx.add("fs", "Filesystem activity in attacker-writable locations", CONFIRMED,
+                "%d risky operation(s), e.g. %s %s: %s" % (len(flagged), flagged[0]["op"], flagged[0]["path"],
+                                                           flagged[0]["issue"]), ev)
+    elif flagged:
+        ctx.add("fs", "Filesystem activity in attacker-writable locations", INFO,
+                "%d low/medium operation(s) in attacker-writable locations" % len(flagged), ev)
+    elif res.get("fs"):
+        ctx.add("fs", "Filesystem activity in attacker-writable locations", INFO,
+                "%d file operations, none in attacker-writable locations" % len(res["fs"]), ev)
+    else:
+        ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL,
+                "no file activity from the target during the trace: find a trigger", ev)
+    probe = res.get("probe_tmp")
+    if probe is not None:
+        followed = [p for p in probe if p.get("followed_symlink")]
+        decoy = [p for p in probe if p.get("wrote_into_decoy_dir")]
+        touched = [p for p in probe if p.get("process_touched_path")]
+        pev = {"results": probe}
+        if followed or decoy:
+            ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", CONFIRMED,
+                    "followed: %s; wrote into decoy dirs: %s" % (
+                        ", ".join(p["path"] for p in followed) or "-",
+                        ", ".join(x for p in decoy for x in p["wrote_into_decoy_dir"]) or "-"), pev)
+        elif touched:
+            ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", REFUTED,
+                    "touched the planted paths but did not follow them (safe handling)", pev)
+        elif probe:
+            ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", MANUAL,
+                    "planted %d path(s) but the target never touched them" % len(probe), pev)
+        else:
+            ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", INFO,
+                    "no predictable, non-existing temp path to plant")
 
 
 def check_launchd_job(ctx: Ctx) -> None:
@@ -726,6 +728,7 @@ def verify_finding(con, finding: Dict[str, Any], opts: Optional[Dict[str, Any]] 
             fn(ctx)
         elif finding.get("hint"):
             ctx.add("exploit", "Exploitation steps", MANUAL, finding["hint"])
+        check_fs_activity(ctx)
     check_environment(ctx)
 
     sev = original_severity(con, finding)
@@ -735,7 +738,8 @@ def verify_finding(con, finding: Dict[str, Any], opts: Optional[Dict[str, Any]] 
     v.os_build = (system.os_info().get("build", "") if not ctx.offline and system.IS_MACOS
                   else (meta.get("os") or {}).get("build", ""))
     blocking = [c for c in ctx.checks if c.blocking and c.status == REFUTED]
-    dynamic_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "writable") for c in ctx.checks) or \
+    dynamic_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "writable", "probe_tmp")
+                     for c in ctx.checks) or \
         any(c.id == "repro" and c.status == CONFIRMED for c in ctx.checks)
     if blocking:
         v.verdict, v.severity_after = REFUTED, "info"
@@ -767,6 +771,16 @@ def checklist_md(v: Dict[str, Any]) -> List[str]:
         out.append("- %s %s (%s)%s" % (mark, title, c["status"], (": " + c["detail"]) if c.get("detail") else ""))
         for cmd in c.get("commands") or []:
             out.append("  - `%s`" % cmd)
+        for fl in (c.get("evidence") or {}).get("flagged") or []:
+            out.append("  - %s `%s %s`%s (euid %s, flags %s)" % (
+                fl["severity"].upper(), fl["op"], fl.get("path"),
+                (" <- `%s`" % fl["source"]) if fl.get("source") else "", fl.get("euid"),
+                ",".join(fl.get("flags") or []) or "-") + ": " + fl["issue"])
+        for r in (c.get("evidence") or {}).get("results") or []:
+            if r.get("planted"):
+                out.append("  - planted `%s`: touched=%s followed=%s decoy-writes=%s" % (
+                    r["path"], r.get("process_touched_path"), r.get("followed_symlink"),
+                    ", ".join(r.get("wrote_into_decoy_dir") or []) or "-"))
     return out
 
 

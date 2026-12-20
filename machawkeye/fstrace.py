@@ -1,0 +1,373 @@
+"""Filesystem activity of a binary (and its children) with Endpoint Security.
+
+``eslogger`` (macOS 13+, root + Full Disk Access) streams exec / fork / open /
+create / rename / link / unlink / truncate / write / mmap / readlink events as
+JSON. We keep the ones issued by the target process tree, then flag what a
+local attacker can abuse:
+
+* a privileged process (euid 0, SIP-heritable, entitled) creating, opening for
+  write, renaming or linking in a directory the attacker can write
+  (``/tmp``, ``/var/tmp``, ``/Users/Shared``...) without ``O_EXCL`` /
+  ``O_NOFOLLOW``: symlink / pre-creation / TOCTOU candidates;
+* code (exec, mmap) loaded from attacker-writable locations;
+* renames / links whose source the attacker controls.
+
+``--probe-tmp`` turns "candidate" into "confirmed" safely: before the trace it
+plants, *only on paths that do not exist and only inside world-writable temp
+directories*, a symlink pointing to a canary file the tool owns (or a decoy
+directory owned by the attacker). After the trigger it checks whether the
+privileged process followed the link (canary touched) or wrote into the decoy
+directory, then removes everything it created. Use it in a VM snapshot.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Dict, List, Optional, Set
+
+from . import system
+
+EVENTS = ["exec", "fork", "open", "create", "rename", "link", "unlink", "truncate", "write", "mmap", "readlink"]
+CORE_EVENTS = ["exec", "fork", "open", "create", "rename", "unlink"]
+WORLD_WRITABLE = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
+
+# kernel FFLAGS as reported in es_event_open_t.fflag
+FREAD, FWRITE, O_APPEND, O_NOFOLLOW, O_CREAT, O_TRUNC, O_EXCL = 0x1, 0x2, 0x8, 0x100, 0x200, 0x400, 0x800
+O_SYMLINK, O_NOFOLLOW_ANY = 0x200000, 0x20000000
+FLAG_NAMES = [(FREAD, "READ"), (FWRITE, "WRITE"), (O_APPEND, "APPEND"), (O_NOFOLLOW, "NOFOLLOW"),
+              (O_CREAT, "CREAT"), (O_TRUNC, "TRUNC"), (O_EXCL, "EXCL"), (O_SYMLINK, "SYMLINK"),
+              (O_NOFOLLOW_ANY, "NOFOLLOW_ANY")]
+
+
+def flag_names(fflag: int) -> List[str]:
+    return [n for b, n in FLAG_NAMES if fflag & b]
+
+
+def _g(d, *keys, default=None):
+    for k in keys:
+        if not isinstance(d, dict):
+            return default
+        d = d.get(k)
+    return d if d is not None else default
+
+
+def _file_path(f) -> str:
+    return _g(f, "path", default="") if isinstance(f, dict) else ""
+
+
+def _dest(ev: Dict[str, Any]) -> str:
+    """create / rename destination: existing file or new_path {dir, filename}."""
+    ex = _g(ev, "destination", "existing_file")
+    if ex:
+        return _file_path(ex)
+    np_ = _g(ev, "destination", "new_path")
+    if np_:
+        return os.path.join(_g(np_, "dir", "path", default=""), np_.get("filename", ""))
+    return ""
+
+
+# --------------------------------------------------------------------------
+# Parsing
+# --------------------------------------------------------------------------
+def parse(lines: List[str], target: str, seed_pids: Optional[Set[int]] = None) -> Dict[str, Any]:
+    target_real = os.path.realpath(target)
+    names = {target, target_real}
+    pids: Set[int] = set(seed_pids or ())
+    children: List[Dict[str, Any]] = []
+    fs: List[Dict[str, Any]] = []
+    n = 0
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        n += 1
+        proc = ev.get("process") or {}
+        exe = _g(proc, "executable", "path", default="")
+        tok = proc.get("audit_token") or {}
+        pid = tok.get("pid")
+        ppid = proc.get("ppid")
+        e = ev.get("event") or {}
+        kind = next(iter(e), "")
+        body = e.get(kind) or {}
+        if kind == "exec":
+            tpath = _g(body, "target", "executable", "path", default="")
+            tpid = _g(body, "target", "audit_token", "pid")
+            if tpath in names:
+                pids.add(tpid if tpid is not None else pid)
+                continue
+            if exe in names or pid in pids or ppid in pids:
+                if tpid is not None:
+                    pids.add(tpid)
+                children.append({"path": tpath, "args": body.get("args") or [], "env": body.get("env") or [],
+                                 "cwd": _g(body, "cwd", "path", default=""), "pid": tpid,
+                                 "euid": _g(body, "target", "audit_token", "euid", default=tok.get("euid"))})
+                fs.append({"op": "exec", "path": tpath, "pid": tpid, "euid": tok.get("euid"), "exe": exe})
+            continue
+        if kind == "fork":
+            if exe in names or pid in pids:
+                pids.add(_g(body, "child", "audit_token", "pid"))
+            continue
+        if not (exe in names or pid in pids):
+            continue
+        rec: Dict[str, Any] = {"op": kind, "pid": pid, "euid": tok.get("euid"), "ruid": tok.get("ruid"), "exe": exe}
+        if kind == "open":
+            rec["path"] = _file_path(body.get("file"))
+            rec["flags"] = flag_names(int(body.get("fflag") or 0))
+        elif kind == "create":
+            rec["path"] = _dest(body)
+            rec["new"] = body.get("destination_type") == 1
+        elif kind == "rename":
+            rec["source"] = _file_path(body.get("source"))
+            rec["path"] = _dest(body)
+        elif kind == "link":
+            rec["source"] = _file_path(body.get("source"))
+            rec["path"] = os.path.join(_g(body, "target_dir", "path", default=""), body.get("target_filename", ""))
+        elif kind in ("unlink", "truncate", "write"):
+            rec["path"] = _file_path(body.get("target"))
+        elif kind in ("mmap", "readlink"):
+            rec["path"] = _file_path(body.get("source"))
+        else:
+            continue
+        if rec.get("path"):
+            fs.append(rec)
+    pids.discard(None)
+    return {"target_pids": sorted(pids), "children": children, "fs": fs, "events": n}
+
+
+# --------------------------------------------------------------------------
+# Assessment
+# --------------------------------------------------------------------------
+def attacker_writable(path: str, who: system.Principal) -> str:
+    """Why the attacker can create / replace ``path`` (or its parent), '' if not."""
+    if not path or not path.startswith("/"):
+        return ""
+    if os.path.lexists(path):
+        ok, why = system.can_write_file(path, who)
+    else:
+        ok, why = system.can_create(path, who)
+    if ok:
+        return why
+    if path.startswith(WORLD_WRITABLE):
+        return "world-writable temp directory"
+    return ""
+
+
+def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: bool) -> List[Dict[str, Any]]:
+    """Flag events an unprivileged ``who`` can abuse. ``privileged_process``: SIP-heritable / entitled target."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for r in activity.get("fs", []):
+        op, path = r["op"], r.get("path", "")
+        priv = r.get("euid") == 0 or privileged_process
+        if not priv:
+            continue
+        why_w = attacker_writable(path, who)
+        issue, sev = "", ""
+        if op in ("exec", "mmap") and why_w:
+            issue, sev = "loads code from an attacker-writable path", "critical"
+        elif op == "open" and why_w and ("WRITE" in r.get("flags", []) or "CREAT" in r.get("flags", [])):
+            fl = r.get("flags", [])
+            if "NOFOLLOW" in fl or "NOFOLLOW_ANY" in fl:
+                issue, sev = "writes in attacker-writable dir (O_NOFOLLOW set: check parent dirs / hard links)", "low"
+            elif "EXCL" in fl and "CREAT" in fl:
+                issue, sev = "creates with O_EXCL in attacker-writable dir (pre-create = DoS only)", "low"
+            else:
+                issue, sev = "opens for write without O_NOFOLLOW/O_EXCL in attacker-writable dir: symlink target", "high"
+        elif op == "open" and why_w:
+            issue, sev = "reads a file the attacker can plant (config / input injection)", "medium"
+        elif op == "create" and why_w:
+            issue, sev = "creates a file in an attacker-writable dir (pre-create / symlink race)", "high"
+        elif op in ("rename", "link"):
+            src_w = attacker_writable(r.get("source", ""), who)
+            if src_w:
+                issue, sev = "%s from an attacker-controllable source to %s" % (op, path), "high"
+            elif why_w:
+                issue, sev = "%s into an attacker-writable dir" % op, "medium"
+        elif op in ("unlink", "truncate", "write") and why_w:
+            issue, sev = "%s on an attacker-replaceable path (redirect via symlink)" % op, "medium"
+        elif op == "readlink" and why_w:
+            issue, sev = "resolves a symlink in an attacker-writable dir", "medium"
+        if issue:
+            key = (op, path, issue)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(dict(r, issue=issue, severity=sev, attacker_writable=why_w))
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    return sorted(out, key=lambda x: order.get(x["severity"], 9))
+
+
+# --------------------------------------------------------------------------
+# --probe-tmp: canary symlinks / decoy dirs
+# --------------------------------------------------------------------------
+def probe_candidates(paths: List[str]) -> List[str]:
+    """Predictable, non-existing paths inside world-writable temp dirs."""
+    out = []
+    for p in paths:
+        p = p.split()[0].rstrip("/")
+        if not p.startswith(WORLD_WRITABLE) or "XXX" in p or "%" in p or "*" in p:
+            continue
+        if p.count("/") < 2 or os.path.lexists(p):
+            continue
+        if p not in out:
+            out.append(p)
+    return out[:20]
+
+
+def plant(paths: List[str], who: system.Principal) -> Dict[str, Any]:
+    """Plant one canary symlink per candidate path (plus attacker-owned decoy parent dirs)."""
+    canary_dir = tempfile.mkdtemp(prefix="mhe-canary-", dir="/tmp" if os.path.isdir("/tmp") else None)
+    owned = os.getuid() == 0 and who.uid != 0
+    planted: List[Dict[str, Any]] = []
+    for i, p in enumerate(probe_candidates(paths)):
+        canary = os.path.join(canary_dir, "canary-%d" % i)
+        with open(canary, "w") as fh:
+            fh.write("machawkeye canary for %s\n" % p)
+        st = os.stat(canary)
+        entry: Dict[str, Any] = {"path": p, "canary": canary, "canary_stat": [st.st_size, st.st_mtime],
+                                 "decoy_dirs": []}
+        if owned:
+            os.chown(canary, who.uid, -1)
+        root = next(w for w in WORLD_WRITABLE if p.startswith(w)).rstrip("/")
+        cur = root
+        try:
+            for part in p[len(root) + 1:].split("/")[:-1]:  # decoy directories, owned by the attacker
+                cur = os.path.join(cur, part)
+                if not os.path.lexists(cur):
+                    os.mkdir(cur, 0o755)
+                    entry["decoy_dirs"].append(cur)
+                    if owned:
+                        os.lchown(cur, who.uid, -1)
+            os.symlink(canary, p)
+            if owned:
+                os.lchown(p, who.uid, -1)
+        except OSError as exc:
+            entry["error"] = str(exc)
+        planted.append(entry)
+    if owned:
+        os.chown(canary_dir, who.uid, -1)
+    return {"canary_dir": canary_dir, "planted": planted}
+
+
+def check_and_cleanup(state: Dict[str, Any], activity: Dict[str, Any], who: system.Principal) -> List[Dict[str, Any]]:
+    touched = {r.get("path") for r in activity.get("fs", [])} | {r.get("source") for r in activity.get("fs", [])}
+    results = []
+    for pl in state["planted"]:
+        res: Dict[str, Any] = {"path": pl["path"], "planted": "error" not in pl, "error": pl.get("error", "")}
+        if "error" not in pl:
+            try:
+                st = os.stat(pl["canary"])
+                modified = [st.st_size, st.st_mtime] != pl["canary_stat"]
+            except OSError:
+                modified = True  # replaced / removed through the link
+            res["canary_modified"] = modified
+            res["process_touched_path"] = pl["path"] in touched or pl["canary"] in touched
+            res["followed_symlink"] = pl["canary"] in touched or modified
+            foreign = []
+            for d in pl["decoy_dirs"][:1]:  # the outermost decoy dir contains the others
+                for dirpath, dirnames, filenames in os.walk(d):
+                    for name in dirnames + filenames:
+                        fp = os.path.join(dirpath, name)
+                        try:
+                            if fp != pl["path"] and os.lstat(fp).st_uid != who.uid:
+                                foreign.append(fp)
+                        except OSError:
+                            pass
+            res["wrote_into_decoy_dir"] = foreign
+        results.append(res)
+    # cleanup: everything we created (and whatever the target wrote inside our decoy dirs)
+    for pl in reversed(state["planted"]):
+        try:
+            if os.path.islink(pl["path"]):
+                os.unlink(pl["path"])
+        except OSError:
+            pass
+        for d in reversed(pl["decoy_dirs"]):
+            shutil.rmtree(d, ignore_errors=True)
+    shutil.rmtree(state["canary_dir"], ignore_errors=True)
+    return results
+
+
+# --------------------------------------------------------------------------
+# Running eslogger
+# --------------------------------------------------------------------------
+def _which(name: str) -> Optional[str]:
+    return shutil.which(name) or ("/usr/bin/" + name if os.path.exists("/usr/bin/" + name) else None)
+
+
+def _start(es: str, events: List[str]) -> subprocess.Popen:
+    return subprocess.Popen([es] + events, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal,
+              run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None) -> Dict[str, Any]:
+    es = _which("eslogger")
+    if not (system.IS_MACOS and es):
+        return {"error": "eslogger not available (macOS 13+)"}
+    if os.getuid() != 0:
+        return {"error": "eslogger needs root (sudo) and Full Disk Access for the terminal"}
+    seed = {p["pid"] for p in system.running_processes().get(os.path.realpath(target), [])}
+    events = EVENTS
+    proc = _start(es, events)
+    time.sleep(0.8)
+    if proc.poll() is not None:  # older eslogger without some event names
+        events = CORE_EVENTS
+        proc = _start(es, events)
+        time.sleep(0.8)
+    lines: List[str] = []
+
+    def reader():
+        for line in proc.stdout:
+            lines.append(line.decode("utf-8", "replace"))
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    state = plant(probe_paths, who) if probe_paths else None
+    trig: Dict[str, Any] = {}
+    t0 = time.time()
+    if trigger:
+        import shlex
+        try:
+            tp = subprocess.run(shlex.split(trigger), capture_output=True, text=True, timeout=max(5, seconds),
+                                **run_as_kwargs)
+            trig = {"cmd": trigger, "rc": tp.returncode, "stdout": tp.stdout[-500:], "stderr": tp.stderr[-500:]}
+        except (OSError, subprocess.SubprocessError) as exc:
+            trig = {"cmd": trigger, "error": str(exc)}
+    while time.time() - t0 < seconds and proc.poll() is None:
+        time.sleep(0.2)
+    err = b""
+    if proc.poll() is not None:
+        err = proc.stderr.read() or b""
+    proc.terminate()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    t.join(2)
+    res = parse(lines, target, seed)
+    res["trigger"] = trig
+    res["events_subscribed"] = events
+    if state:
+        res["probe_tmp"] = check_and_cleanup(state, res, who)
+    if err and not lines:
+        res["error"] = err.decode("utf-8", "replace")[-400:]
+    return res
+
+
+def summarize_paths(activity: Dict[str, Any], limit: int = 60) -> List[Dict[str, Any]]:
+    """Unique (op, path) with flags / euid, for display."""
+    seen, out = set(), []
+    for r in activity.get("fs", []):
+        key = (r["op"], r.get("path"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({k: r.get(k) for k in ("op", "path", "source", "flags", "euid") if r.get(k) not in (None, [], "")})
+        if len(out) >= limit:
+            break
+    return out

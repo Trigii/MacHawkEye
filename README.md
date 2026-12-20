@@ -149,6 +149,7 @@ Rule-specific checks:
 |---|---|
 | `INJ-TASK-PORT` | get-task-allow still present, Developer Tools access (`DevToolsSecurity`, `_developer`), platform-binary task-port restriction. `--probe` spawns the target **suspended** (no code runs), calls `task_for_pid` + `thread_create` as the attacker uid, then kills it |
 | `SIP-HERITABLE-SPAWN` | heritable entitlement, spawn APIs, interpreters whose environment carries code (zsh `.zshenv`, `PERL5OPT`, `PYTHONPATH`, `NODE_OPTIONS`...), referenced paths the attacker can write or squat, who can reach it (launchd job, mach services, host framework of an XPC service, client-check markers). `--trace N` runs `eslogger exec fork` (root + Full Disk Access) while `--trigger-cmd` runs as the attacker, lists the children and flags attacker-controlled interpreters and arguments |
+| `FS-TMP-RACE` and any root / SIP-heritable target | with `--trace`: filesystem activity of the target and its children (see below); with `--probe-tmp`: canary symlinks on its predictable temp paths |
 | `FS-LAUNCHD-WRITABLE`, `INJ-DYLIB-HIJACK`, `FS-WRITABLE-PRIV-BINARY` | the writable/creatable path is re-checked live: reproducing it confirms the finding |
 | others | common checks + the rule's exploitation steps as a manual item |
 
@@ -161,6 +162,38 @@ Verdicts:
 
 In the dashboard, open a finding and click **Verify** or **Verify + probes**. Probes need the dashboard to be started
 with `sudo`. In the shell, use `verify <id> [--probe] [--trace N]`.
+
+### Filesystem activity (`--trace`, `fstrace`)
+
+With `--trace N`, `verify` runs `eslogger` for N seconds. It subscribes to exec, fork, open, create, rename, link,
+unlink, truncate, write, mmap and readlink, and keeps only the events of the target and its children while
+`--trigger-cmd` runs as the attacker. It then flags what an unprivileged user can abuse:
+
+| Flag | Meaning |
+|---|---|
+| critical | a privileged process execs / mmaps code from an attacker-writable path |
+| high | it opens for write without `O_NOFOLLOW`/`O_EXCL`, or creates a file, in `/tmp`, `/var/tmp`, `/Users/Shared` or another attacker-writable dir; or it renames / links from an attacker-controlled source |
+| medium | it reads a file the attacker can plant, or unlinks / truncates / writes / resolves an attacker-replaceable path |
+| low | it is protected by `O_NOFOLLOW` or `O_EXCL` (pre-creating the path is a DoS at most) |
+
+Each event records the euid and the open flags.
+
+`--probe-tmp` turns a candidate into proof, safely:
+1. For each **predictable path that does not exist** inside a world-writable temp dir, it plants a symlink to a
+   canary file the tool owns. Missing parent directories are created as attacker-owned decoy dirs.
+2. It runs the trace and the trigger.
+3. It reports whether the target followed a link (canary touched) or wrote into a decoy dir.
+4. It removes everything it created.
+
+Existing files are never touched, but run it in a VM snapshot anyway.
+
+`fstrace` does the same for any binary without a scan database:
+
+```bash
+sudo machawkeye fstrace /usr/libexec/somed -t 30 --trigger-cmd '<trigger>' --probe-tmp --privileged
+```
+
+The flagged operations appear in the dashboard's verification panel and in the bounty draft.
 
 ## Interactive shell
 

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import cli, db, diff, macho, queries, report, rules, verify, views  # noqa: E402
+from machawkeye import cli, db, diff, fstrace, macho, queries, report, rules, system, verify, views  # noqa: E402
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -393,6 +393,112 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         out = json.loads(buf.getvalue())
         self.assertTrue(out and out[0]["rule"] == "INJ-TASK-PORT")
+
+
+class FsTraceTest(unittest.TestCase):
+    TGT = "/System/Library/PrivateFrameworks/X.framework/XPCServices/S.xpc/Contents/MacOS/S"
+
+    @staticmethod
+    def ev(exe, pid, kind, body, euid=0, ppid=1):
+        return json.dumps({"process": {"executable": {"path": exe}, "ppid": ppid,
+                                       "audit_token": {"pid": pid, "euid": euid, "ruid": euid}},
+                           "event": {kind: body}})
+
+    def lines(self):
+        T, ev = self.TGT, self.ev
+        return [
+            ev("/sbin/launchd", 1, "exec", {"target": {"executable": {"path": T}, "audit_token": {"pid": 70}}, "args": [T]}),
+            ev(T, 70, "open", {"file": {"path": "/tmp/.reserved"}, "fflag": 0x2 | 0x200}),            # write+creat
+            ev(T, 70, "open", {"file": {"path": "/tmp/safe"}, "fflag": 0x2 | 0x200 | 0x100}),         # +NOFOLLOW
+            ev(T, 70, "create", {"destination_type": 1,
+                                 "destination": {"new_path": {"dir": {"path": "/private/var/tmp"}, "filename": "m.log"}}}),
+            ev(T, 70, "rename", {"source": {"path": "/tmp/UpdateMetrics/Events/e1"}, "destination_type": 0,
+                                 "destination": {"existing_file": {"path": "/private/var/db/x"}}}),
+            ev(T, 70, "mmap", {"source": {"path": "/Users/Shared/plugin.dylib"}}),
+            ev(T, 70, "open", {"file": {"path": "/System/Library/foo"}, "fflag": 0x1}),
+            ev(T, 70, "fork", {"child": {"audit_token": {"pid": 71}}}),
+            ev(T, 71, "exec", {"target": {"executable": {"path": "/bin/zsh"}, "audit_token": {"pid": 71}},
+                               "args": ["/bin/zsh", "-c", "true"]}, ppid=70),
+            ev("/bin/zsh", 71, "open", {"file": {"path": "/tmp/child.txt"}, "fflag": 0x2}),
+            ev("/usr/bin/other", 99, "open", {"file": {"path": "/tmp/unrelated"}, "fflag": 0x2}),
+            "garbage",
+        ]
+
+    def test_parse_follows_tree(self):
+        res = fstrace.parse(self.lines(), self.TGT)
+        paths = {(r["op"], r["path"]) for r in res["fs"]}
+        self.assertIn(("open", "/tmp/.reserved"), paths)
+        self.assertIn(("create", "/private/var/tmp/m.log"), paths)
+        self.assertIn(("open", "/tmp/child.txt"), paths)          # child of the target
+        self.assertNotIn(("open", "/tmp/unrelated"), paths)       # other process
+        self.assertEqual([c["path"] for c in res["children"]], ["/bin/zsh"])
+        self.assertEqual(sorted(res["target_pids"]), [70, 71])
+        op = [r for r in res["fs"] if r.get("path") == "/tmp/safe"][0]
+        self.assertEqual(op["flags"], ["WRITE", "NOFOLLOW", "CREAT"])
+
+    def test_assess(self):
+        who = system.Principal(501, {20}, "attacker")
+        flagged = {r["path"]: r for r in fstrace.assess(fstrace.parse(self.lines(), self.TGT), who, True)}
+        self.assertEqual(flagged["/Users/Shared/plugin.dylib"]["severity"], "critical")
+        self.assertEqual(flagged["/tmp/.reserved"]["severity"], "high")
+        self.assertEqual(flagged["/tmp/safe"]["severity"], "low")
+        self.assertEqual(flagged["/private/var/db/x"]["severity"], "high")   # rename from attacker-controlled source
+        self.assertNotIn("/System/Library/foo", flagged)
+        unpriv = fstrace.parse([self.ev(self.TGT, 5, "open", {"file": {"path": "/tmp/a"}, "fflag": 2}, euid=501)],
+                               self.TGT, {5})
+        self.assertEqual(fstrace.assess(unpriv, who, False), [])
+
+    def test_probe_tmp_plant_detect_cleanup(self):
+        if not os.path.isdir("/tmp") or not os.access("/tmp", os.W_OK):
+            self.skipTest("/tmp not writable")
+        base = "/tmp/mhe-test-%d" % os.getpid()
+        who = system.Principal.for_uid(os.getuid())
+        targets = [base + "/sub/followed", base + "/untouched", "/tmp/a/XXXXXX", "/etc/notmp"]
+        self.assertEqual(fstrace.probe_candidates(targets), targets[:2])
+        state = fstrace.plant(targets, who)
+        try:
+            self.assertTrue(os.path.islink(targets[0]))
+            with open(targets[0], "a") as fh:  # "privileged process" writes through the link
+                fh.write("pwned\n")
+            activity = {"fs": [{"op": "open", "path": targets[0]}]}
+            res = {r["path"]: r for r in fstrace.check_and_cleanup(state, activity, who)}
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertTrue(res[targets[0]]["followed_symlink"])
+        self.assertFalse(res[targets[1]]["process_touched_path"])
+        self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
+        self.assertFalse(os.path.exists(state["canary_dir"]))
+
+    def test_probe_tmp_decoy_dir_written_by_root(self):
+        if os.getuid() != 0:
+            self.skipTest("needs root to model a root process writing into an attacker-owned dir")
+        base = "/tmp/mhe-decoy-%d" % os.getpid()
+        who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker")
+        state = fstrace.plant([base + "/metrics/events"], who)
+        try:
+            self.assertEqual(os.lstat(base).st_uid, fakesys.ATTACKER_UID)
+            with open(base + "/metrics/rootfile", "w") as fh:  # root trusts the attacker-owned directory
+                fh.write("x")
+            res = fstrace.check_and_cleanup(state, {"fs": []}, who)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertEqual(res[0]["wrote_into_decoy_dir"], [base + "/metrics/rootfile"])
+        self.assertFalse(os.path.lexists(base))
+
+    def test_static_rules(self):
+        f = {"path": "/usr/libexec/x", "entitlements": {"com.apple.rootless.install.heritable": True},
+             "interesting_strings": ["/tmp/.reserved", "/tmp/ticket-XXXXXX", "/tmp/"], "imports": {},
+             "signed": True, "hardened_runtime": True, "platform_binary": True}
+        tmp = [x for x in rules.evaluate(f) if x.rule == "FS-TMP-RACE"]
+        self.assertEqual(tmp[0].severity, "high")
+        self.assertEqual(tmp[0].evidence["predictable"], ["/tmp/.reserved"])
+        g = {"path": "/usr/bin/q", "entitlements": {"com.apple.security.get-task-allow": True,
+                                                    "com.apple.private.tcc.allow": ["kTCCServiceAccessibility"]},
+             "signed": True, "hardened_runtime": True, "platform_binary": True}
+        tp = [x for x in rules.evaluate(g) if x.rule == "INJ-TASK-PORT"]
+        self.assertEqual(tp[0].severity, "low")
+        g["platform_binary"] = False
+        self.assertNotEqual([x for x in rules.evaluate(g) if x.rule == "INJ-TASK-PORT"][0].severity, "low")
 
 
 class RulesUnitTest(unittest.TestCase):

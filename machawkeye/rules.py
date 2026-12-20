@@ -235,9 +235,12 @@ def r_dlopen(f):
 @rule("INJ-TASK-PORT", "get-task-allow on a valuable binary")
 def r_task_port(f):
     if f["get_task_allow"] and f["prize_score"] >= 30:
+        # platform binaries: XNU hands non-platform callers only a restricted task port (verified on macOS 26/27)
+        sev = "low" if f.get("platform_binary") else _sev_from_prize(f["prize_score"], "critical")
         yield Finding(
-            "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f),
-            _sev_from_prize(f["prize_score"], "critical"), "injection",
+            "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f)
+            + (" (platform binary: likely restricted port)" if f.get("platform_binary") else ""),
+            sev, "injection",
             "Signed with get-task-allow: its task port can be taken (root, or the user with Developer Tools "
             "access) to write memory / create threads and act with its entitlements. On platform binaries XNU "
             "may only hand non-platform callers a restricted port: run `machawkeye verify <id> --probe`.",
@@ -431,18 +434,40 @@ def r_writable_binary(f):
             BOUNTY["third_party"] if not f.get("is_apple") else BOUNTY["logic"], [])
 
 
-@rule("FS-TMP-RACE", "Privileged binary references world-writable temp locations")
+@rule("FS-TMP-RACE", "Privileged binary uses predictable paths in world-writable directories")
 def r_tmp(f):
-    if not (f.get("run_as_root") or (f.get("suid") and f.get("uid") == 0)):
+    ents = f.get("entitlements") or {}
+    heritable = entitlement_truthy(ents, "com.apple.rootless.install.heritable") or \
+        entitlement_truthy(ents, "com.apple.rootless.install")
+    root = f.get("run_as_root") or (f.get("suid") and f.get("uid") == 0)
+    if not (root or heritable or f.get("prize_score", 0) >= 60):
         return
-    tmp = [s for s in f.get("interesting_strings") or [] if "/tmp/" in s or "/Users/Shared/" in s]
-    if tmp:
-        yield Finding(
-            "FS-TMP-RACE", "Root process uses shared temp paths (symlink / race candidates)", "medium", "filesystem",
-            "Hardcoded paths in world-writable directories inside a root process are classic symlink, "
-            "TOCTOU and file-clobber primitives.", {"paths": tmp[:25]},
-            "Pre-create the path as a symlink to a protected file (or a dir you own) and trigger the code path; "
-            "watch with `sudo fs_usage -w -f filesys`.", _bounty(f, "logic"), [])
+    shared = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
+    paths = [s for s in f.get("interesting_strings") or [] if s.startswith(shared)]
+    if not paths:
+        return
+    predictable = [p for p in paths if "XXX" not in p and "%" not in p and p.rstrip("/") not in
+                   ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users/Shared")]
+    templates = [p for p in paths if "XXX" in p]
+    unsafe_tmp = [s for s in (f.get("imports") or {}).get("tempfile", []) if s in ("_mktemp", "_tmpnam", "_tempnam")]
+    who = "SIP-heritable" if heritable else ("root" if root else "entitled")
+    if predictable and (heritable or root):
+        sev = "high"
+    elif predictable or unsafe_tmp:
+        sev = "medium"
+    else:
+        sev = "low"
+    yield Finding(
+        "FS-TMP-RACE", "%s process uses %s paths in world-writable dirs (symlink / pre-create race)"
+        % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable else "temp"),
+        sev, "filesystem",
+        "Fixed paths in /tmp, /var/tmp or /Users/Shared used by a %s process are symlink, pre-creation and TOCTOU "
+        "primitives: a planted symlink or attacker-owned directory can redirect its writes%s."
+        % (who, " into SIP-protected locations" if heritable else ""),
+        {"predictable": predictable[:25], "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
+        "sudo machawkeye verify <id> --trace 30 --trigger-cmd '<trigger>' --probe-tmp   "
+        "(plants canary symlinks on the predictable paths and checks if they are followed; use a VM snapshot)",
+        _bounty(f, "logic"), [REFERENCES["sip"]] if heritable else [])
 
 
 @rule("SUID-NONAPPLE", "Third-party / unusual setuid binary")

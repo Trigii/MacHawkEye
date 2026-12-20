@@ -149,6 +149,8 @@ IMPORT_GROUPS: Dict[str, List[str]] = {
                       "_AuthorizationRightGet", "_AuthorizationCreate"],
     "smjobbless": ["_SMJobBless", "_OBJC_CLASS_$_SMAppService", "_SMJobSubmit"],
     "task_ports": ["_task_for_pid", "_processor_set_tasks", "_task_read_for_pid", "_task_name_for_pid"],
+    "tempfile": ["_mktemp", "_mkstemp", "_mkstemps", "_mkdtemp", "_tmpnam", "_tempnam", "_tmpfile",
+                 "_NSTemporaryDirectory"],
     "file_ops": ["_chmod", "_chown", "_rename", "_symlink", "_link", "_copyfile", "_unlink", "_mkdir"],
     "privileged_ids": ["_setuid", "_seteuid", "_setgid", "_setreuid"],
     "tcc_spi": ["_TCCAccessSetForBundle", "_TCCAccessPreflight", "_TCCAccessRequest", "_TCCAccessCopyInformation"],
