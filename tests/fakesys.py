@@ -22,7 +22,8 @@ def w(root, rel, data, mode=0o755, uid=0, gid=0):
     try:
         os.chown(p, uid, gid)  # chown first: it clears setuid bits
     except PermissionError:
-        pass
+        if uid == ATTACKER_UID:  # not root: emulate attacker ownership with world-writable bits
+            mode |= 0o666
     os.chmod(p, mode)
     return p
 
@@ -34,11 +35,12 @@ def plist(root, rel, obj, mode=0o644, uid=0):
 def mkdir(root, rel, mode=0o755, uid=0, gid=0):
     p = os.path.join(root, rel.lstrip("/"))
     os.makedirs(p, exist_ok=True)
-    os.chmod(p, mode)
     try:
         os.chown(p, uid, gid)
     except PermissionError:
-        pass
+        if uid == ATTACKER_UID:
+            mode |= 0o777
+    os.chmod(p, mode)
     return p
 
 

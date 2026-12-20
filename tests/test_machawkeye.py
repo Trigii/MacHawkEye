@@ -132,7 +132,8 @@ class EndToEndTest(unittest.TestCase):
         self.assertFinding("FS-LAUNCHD-WRITABLE", "/Library/LaunchDaemons/com.vendor.updater.plist")
         self.assertFinding("INJ-ELECTRON", "/Applications/Chat.app/Contents/MacOS/Chat")
         self.assertFinding("INJ-DYLD-INSERT", "/Applications/Notes2.app/Contents/MacOS/Notes2")
-        self.assertFinding("SUID-NONAPPLE", "/usr/local/bin/suidtool")
+        if os.geteuid() == 0:  # creating a root-owned setuid file needs root
+            self.assertFinding("SUID-NONAPPLE", "/usr/local/bin/suidtool")
         self.assertFinding("SANDBOX-EXCEPTIONS", "/Applications/Box.app/Contents/MacOS/Box")
 
     def test_no_false_positives_on_hardened(self):
