@@ -150,7 +150,8 @@ def build(root, variant=1):
                                       cms_cns=APPLE_CHAIN))
     # heritable daemon living in its framework's Resources with an unnamed sibling helper (sibling edge, low)
     sk = "/System/Library/PrivateFrameworks/StorageKitX.framework/Versions/A/Resources/"
-    w(root, sk + "skxd", mb.build(imports=["_posix_spawn"], identifier="com.apple.skxd", platform=0x0e,
+    # like the real system_installd: no spawn import of its own (it goes through its framework / shared cache)
+    w(root, sk + "skxd", mb.build(imports=["_xpc_main"], identifier="com.apple.skxd", platform=0x0e,
                                   cs_flags=RUNTIME, cms_cns=APPLE_CHAIN,
                                   entitlements={"com.apple.rootless.install.heritable": True}))
     w(root, sk + "flagtool", mb.build(imports=["_chflags"], identifier="com.apple.flagtool", platform=0x0e,

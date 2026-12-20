@@ -87,6 +87,7 @@ class Graph:
         self.by_container: Dict[str, List[str]] = {}    # framework/bundle -> helper executables inside
         self.scripts: Dict[str, Dict[str, Any]] = {}
         self.observed: Dict[str, List[Tuple[str, str]]] = {}
+        self.heritable: Set[str] = set(roots(con))
         self._load()
 
     def _load(self):
@@ -160,33 +161,38 @@ class Graph:
                     add(tgt, "path", {"string": s})
                 elif s0 in self.scripts:
                     add(s0, "path", {"string": s}, "script")
-            containers = set()
-            own = _container(path)
-            if own:
-                containers.add(own)
-            for d in f.get("dylibs") or []:
-                for cand in (d.get("resolved") or "", d.get("raw") or ""):
-                    if cand.startswith("/") and self.sysroot not in ("", "/") and not cand.startswith(self.sysroot):
-                        cand = os.path.join(self.sysroot, cand.lstrip("/"))
-                    c = _container(cand)
-                    if c.endswith(".framework"):
-                        containers.add(c)
-            cands = []
-            for c in containers:
-                cands += [p for p in self.by_container.get(c, []) if p != path]
-            if cands:
-                names = {os.path.basename(p).encode(): p for p in cands
-                         if len(os.path.basename(p)) >= 4 and os.path.basename(p).lower() not in GENERIC_NAMES}
-                hits = _contains(path, list(names))
-                for n, p in names.items():
-                    if n in hits:
-                        add(p, "name", {"string": n.decode(), "container": _container(p)})
-                    elif own and _container(p) == own and "/Resources/" in p and "/Resources/" in path:
-                        # helper next to the parent in its own framework's Resources (system_installd / shove):
-                        # the spawn code often lives in the framework (shared cache), so the name is not here
-                        add(p, "sibling", {"container": own})
-                    else:
-                        add(p, "bundle", {"container": _container(p)})
+        # a heritable root needs no spawn import of its own: daemons often spawn through their framework,
+        # which lives in the dyld shared cache (system_installd -> PackageKit -> shove). A plain helper
+        # without spawn imports does not fan out to its neighbours.
+        if not spawns and path not in self.heritable:
+            return sorted(out.values(), key=lambda e: (CONF_ORDER[e["kind"]], e["child"]))
+        containers = set()
+        own = _container(path)
+        if own:
+            containers.add(own)
+        for d in f.get("dylibs") or []:
+            for cand in (d.get("resolved") or "", d.get("raw") or ""):
+                if cand.startswith("/") and self.sysroot not in ("", "/") and not cand.startswith(self.sysroot):
+                    cand = os.path.join(self.sysroot, cand.lstrip("/"))
+                c = _container(cand)
+                if c.endswith(".framework"):
+                    containers.add(c)
+        cands = []
+        for c in containers:
+            cands += [p for p in self.by_container.get(c, []) if p != path]
+        if cands:
+            names = {os.path.basename(p).encode(): p for p in cands
+                     if len(os.path.basename(p)) >= 4 and os.path.basename(p).lower() not in GENERIC_NAMES}
+            hits = _contains(path, list(names))
+            for n, p in names.items():
+                if n in hits:
+                    add(p, "name", {"string": n.decode(), "container": _container(p)})
+                elif own and _container(p) == own and "/Resources/" in p and "/Resources/" in path:
+                    # helper next to the parent in its own framework's Resources (system_installd / shove):
+                    # the spawn code often lives in the framework (shared cache), so the name is not here
+                    add(p, "sibling", {"container": own})
+                else:
+                    add(p, "bundle", {"container": _container(p)})
         return sorted(out.values(), key=lambda e: (CONF_ORDER[e["kind"]], e["child"]))
 
 
