@@ -33,8 +33,15 @@ from typing import Any, Dict, List, Optional, Set
 
 from . import system
 
-EVENTS = ["exec", "fork", "open", "create", "rename", "link", "unlink", "truncate", "write", "mmap", "readlink"]
+EVENTS = ["exec", "fork", "open", "create", "rename", "link", "unlink", "truncate", "write", "mmap", "readlink",
+          "setflags", "setextattr", "deleteextattr", "setmode", "setowner", "setacl"]
 CORE_EVENTS = ["exec", "fork", "open", "create", "rename", "unlink"]
+META_OPS = ("setflags", "setextattr", "deleteextattr", "setmode", "setowner", "setacl")
+SF_RESTRICTED = 0x80000
+# SIP-protected roots (see /System/Library/Sandbox/rootless.conf); /usr/local and friends are excluded
+PROTECTED_PREFIXES = ("/System/", "/usr/", "/bin/", "/sbin/", "/private/var/db/", "/var/db/", "/Library/Apple/",
+                      "/Library/Application Support/com.apple.TCC", "/Applications/Safari.app")
+UNPROTECTED_PREFIXES = ("/usr/local/", "/System/Volumes/Data/", "/private/var/db/receipts/")
 WORLD_WRITABLE = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
 
 # kernel FFLAGS as reported in es_event_open_t.fflag
@@ -80,6 +87,7 @@ def parse(lines: List[str], target: str, seed_pids: Optional[Set[int]] = None) -
     names = {target, target_real}
     pids: Set[int] = set(seed_pids or ())
     children: List[Dict[str, Any]] = []
+    parents: List[Dict[str, Any]] = []
     fs: List[Dict[str, Any]] = []
     n = 0
     for line in lines:
@@ -101,6 +109,8 @@ def parse(lines: List[str], target: str, seed_pids: Optional[Set[int]] = None) -
             tpid = _g(body, "target", "audit_token", "pid")
             if tpath in names:
                 pids.add(tpid if tpid is not None else pid)
+                parents.append({"parent": exe, "parent_pid": pid, "euid": _g(body, "target", "audit_token", "euid"),
+                                "args": (body.get("args") or [])[:20], "ppid": ppid})
                 continue
             if exe in names or pid in pids or ppid in pids:
                 if tpid is not None:
@@ -133,12 +143,22 @@ def parse(lines: List[str], target: str, seed_pids: Optional[Set[int]] = None) -
             rec["path"] = _file_path(body.get("target"))
         elif kind in ("mmap", "readlink"):
             rec["path"] = _file_path(body.get("source"))
+        elif kind in META_OPS:
+            rec["path"] = _file_path(body.get("target"))
+            if kind == "setflags":
+                rec["value"] = body.get("flags")
+            elif kind in ("setextattr", "deleteextattr"):
+                rec["value"] = body.get("extattr")
+            elif kind == "setmode":
+                rec["value"] = oct(int(body.get("mode") or 0))
+            elif kind == "setowner":
+                rec["value"] = "%s:%s" % (body.get("uid"), body.get("gid"))
         else:
             continue
         if rec.get("path"):
             fs.append(rec)
     pids.discard(None)
-    return {"target_pids": sorted(pids), "children": children, "fs": fs, "events": n}
+    return {"target_pids": sorted(pids), "children": children, "parents": parents, "fs": fs, "events": n}
 
 
 # --------------------------------------------------------------------------
@@ -159,10 +179,47 @@ def attacker_writable(path: str, who: system.Principal) -> str:
     return ""
 
 
+def is_protected(path: str) -> bool:
+    """SIP-protected (restricted flag, or a protected root)."""
+    try:
+        if os.lstat(path).st_flags & SF_RESTRICTED:
+            return True
+    except (OSError, AttributeError):
+        pass
+    return path.startswith(PROTECTED_PREFIXES) and not path.startswith(UNPROTECTED_PREFIXES)
+
+
+def attacker_symlinks(activity: Dict[str, Any], who: system.Principal) -> Dict[str, str]:
+    """Symlinks the attacker controls that appear in the trace (args, paths, log), mapped to their target.
+
+    A path component counts when it is a symlink whose parent directory the attacker can write
+    (``/Applications/Install macOS X.app -> /Library/...`` in Floro)."""
+    cands = set()
+    for r in activity.get("fs", []):
+        cands.update(x for x in (r.get("path"), r.get("source")) if x)
+    for c in activity.get("children", []) + activity.get("parents", []):
+        cands.update(a for a in c.get("args", []) if isinstance(a, str) and a.startswith("/"))
+    cands.update(activity.get("log_paths", []))
+    out: Dict[str, str] = {}
+    for p in cands:
+        cur = ""
+        for part in p.strip("/").split("/"):
+            cur += "/" + part
+            if cur in out:
+                continue
+            try:
+                if os.path.islink(cur) and system.can_write_file(cur, who)[0]:
+                    out[cur] = os.path.realpath(cur)
+            except OSError:
+                break
+    return out
+
+
 def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: bool) -> List[Dict[str, Any]]:
     """Flag events an unprivileged ``who`` can abuse. ``privileged_process``: SIP-heritable / entitled target."""
     out: List[Dict[str, Any]] = []
     seen = set()
+    links = attacker_symlinks(activity, who)
     for r in activity.get("fs", []):
         op, path = r["op"], r.get("path", "")
         priv = r.get("euid") == 0 or privileged_process
@@ -170,7 +227,17 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
             continue
         why_w = attacker_writable(path, who)
         issue, sev = "", ""
-        if op in ("exec", "mmap") and why_w:
+        via = next((s for s, t in links.items() if path == t or path.startswith(t.rstrip("/") + "/")
+                    or path == s or path.startswith(s + "/")), "")
+        if via and op in META_OPS + ("open", "create", "rename", "link", "unlink", "truncate", "write"):
+            issue = "followed attacker symlink %s -> %s and did %s on %s" % (via, links[via], op, path)
+            sev = "critical" if (op in META_OPS or is_protected(links[via])) else "high"
+        elif op in META_OPS and is_protected(path):
+            issue = "%s on SIP-protected %s%s" % (op, path, " (%s)" % r.get("value") if r.get("value") else "")
+            sev = "high" if privileged_process else "medium"
+        elif op in META_OPS and why_w:
+            issue, sev = "%s on an attacker-replaceable path: plant a symlink to redirect it" % op, "high"
+        elif op in ("exec", "mmap") and why_w:
             issue, sev = "loads code from an attacker-writable path", "critical"
         elif op == "open" and why_w and ("WRITE" in r.get("flags", []) or "CREAT" in r.get("flags", [])):
             fl = r.get("flags", [])
@@ -199,7 +266,14 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
             if key in seen:
                 continue
             seen.add(key)
-            out.append(dict(r, issue=issue, severity=sev, attacker_writable=why_w))
+            out.append(dict(r, issue=issue, severity=sev, attacker_writable=why_w, via_symlink=via))
+    if privileged_process or any(r.get("euid") == 0 for r in activity.get("fs", [])):
+        for lp in activity.get("log_paths", []):
+            w = attacker_writable(lp, who)
+            if w and ("log", lp) not in seen:
+                seen.add(("log", lp))
+                out.append({"op": "log", "path": lp, "issue": "unified log mentions an attacker-writable path "
+                            "(input the process consumes?)", "severity": "medium", "attacker_writable": w})
     order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
     return sorted(out, key=lambda x: order.get(x["severity"], 9))
 
@@ -306,16 +380,56 @@ def _start(es: str, events: List[str]) -> subprocess.Popen:
     return subprocess.Popen([es] + events, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
+def supported_events(es: str) -> List[str]:
+    out = subprocess.run([es, "--list-events"], capture_output=True, text=True, timeout=15).stdout.split()
+    return [e for e in EVENTS if e in out] if out else CORE_EVENTS
+
+
+def _log_stream(process_name: str) -> Optional[subprocess.Popen]:
+    log = _which("log")
+    if not log:
+        return None
+    pred = 'process == "%s"' % process_name.replace('"', "")
+    try:
+        return subprocess.Popen([log, "stream", "--style", "ndjson", "--level", "debug", "--predicate", pred],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
+def log_paths(messages: List[str]) -> List[str]:
+    """Absolute paths mentioned in unified log messages (quoted paths keep their spaces)."""
+    import re
+    roots = r"/(?:Applications|Library|System|Users|private|tmp|var|usr|Volumes)/"
+    quoted = re.compile(r"[\'\"`]((?:%s)[^\'\"`\n]+)[\'\"`]" % roots)
+    bare = re.compile(r"(?<![\w/])(%s[^\s\'\",;:)\]}>`]+)" % roots)
+    out: List[str] = []
+    for m in messages:
+        found = quoted.findall(m)
+        rest = quoted.sub(" ", m)
+        found += bare.findall(rest)
+        for p in found:
+            p = p.rstrip(".")
+            if p not in out:
+                out.append(p)
+    return out[:200]
+
+
 def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal,
               run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None,
-              dump: Optional[str] = None) -> Dict[str, Any]:
+              dump: Optional[str] = None, events: Optional[List[str]] = None,
+              with_log: bool = True) -> Dict[str, Any]:
     es = _which("eslogger")
     if not (system.IS_MACOS and es):
         return {"error": "eslogger not available (macOS 13+)"}
     if os.getuid() != 0:
         return {"error": "eslogger needs root (sudo) and Full Disk Access for the terminal"}
     seed = {p["pid"] for p in system.running_processes().get(os.path.realpath(target), [])}
-    events = EVENTS
+    if events is None:
+        try:
+            events = supported_events(es)
+        except (OSError, subprocess.SubprocessError):
+            events = CORE_EVENTS
     proc = _start(es, events)
     time.sleep(0.8)
     if proc.poll() is not None:  # older eslogger without some event names
@@ -323,6 +437,13 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
         proc = _start(es, events)
         time.sleep(0.8)
     lines: List[str] = []
+    logp = _log_stream(os.path.basename(target)) if with_log else None
+    log_lines: List[str] = []
+    if logp:
+        def log_reader():
+            for line in logp.stdout:
+                log_lines.append(line.decode("utf-8", "replace"))
+        threading.Thread(target=log_reader, daemon=True).start()
 
     def reader():
         for line in proc.stdout:
@@ -361,10 +482,24 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
                 proc.kill()
     t.join(3)
     err = proc.stderr.read() or b"" if proc.stderr else b""
+    if logp:
+        logp.terminate()
+        try:
+            logp.wait(3)
+        except subprocess.TimeoutExpired:
+            logp.kill()
     if dump:
         with open(dump, "w") as fh:
             fh.writelines(lines)
     res = parse(lines, target, seed)
+    msgs = []
+    for ll in log_lines:
+        try:
+            msgs.append(json.loads(ll).get("eventMessage", ""))
+        except ValueError:
+            continue
+    res["log_messages"] = [m for m in msgs if m][:300]
+    res["log_paths"] = log_paths(res["log_messages"])
     res["trigger"] = trig
     res["events_subscribed"] = events
     res["events_before_trigger"] = first_seen
@@ -388,3 +523,108 @@ def summarize_paths(activity: Dict[str, Any], limit: int = 60) -> List[Dict[str,
         if len(out) >= limit:
             break
     return out
+
+
+# --------------------------------------------------------------------------
+# Global watch: who starts what
+# --------------------------------------------------------------------------
+def parse_exec_tree(lines: List[str]) -> List[Dict[str, Any]]:
+    """(parent image -> child image, args, euid, chain) for every exec in the stream."""
+    pid_exe: Dict[int, str] = {}
+    pid_parent: Dict[int, int] = {}
+    obs: Dict[tuple, Dict[str, Any]] = {}
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        proc = ev.get("process") or {}
+        exe = _g(proc, "executable", "path", default="")
+        pid = _g(proc, "audit_token", "pid")
+        ppid = proc.get("ppid")
+        if pid is not None:
+            pid_exe.setdefault(pid, exe)
+            if ppid is not None:
+                pid_parent.setdefault(pid, ppid)
+        e = ev.get("event") or {}
+        if "fork" in e:
+            cpid = _g(e["fork"], "child", "audit_token", "pid")
+            if cpid is not None:
+                pid_exe[cpid] = exe
+                pid_parent[cpid] = pid
+            continue
+        if "exec" not in e:
+            continue
+        body = e["exec"]
+        child = _g(body, "target", "executable", "path", default="")
+        cpid = _g(body, "target", "audit_token", "pid", default=pid)
+        # the exec'ing process image is the *previous* image of this pid (fork child = parent image)
+        parent = exe
+        if parent == child and ppid in pid_exe:
+            parent = pid_exe[ppid]
+        chain, cur, hops = [], ppid, 0
+        while cur in pid_exe and hops < 6:
+            chain.append(pid_exe[cur])
+            cur, hops = pid_parent.get(cur), hops + 1
+        args = " ".join(str(a) for a in (body.get("args") or [])[:12])[:400]
+        key = (parent, child, args)
+        o = obs.setdefault(key, {"parent": parent, "child": child, "args": args,
+                                 "euid": _g(body, "target", "audit_token", "euid"), "chain": chain[:6], "count": 0})
+        o["count"] += 1
+        if cpid is not None:
+            pid_exe[cpid] = child
+    return list(obs.values())
+
+
+def run_watch(seconds: int, dump: Optional[str] = None) -> Dict[str, Any]:
+    es = _which("eslogger")
+    if not (system.IS_MACOS and es):
+        return {"error": "eslogger not available (macOS 13+)"}
+    if os.getuid() != 0:
+        return {"error": "eslogger needs root (sudo) and Full Disk Access for the terminal"}
+    proc = _start(es, ["exec", "fork"])
+    lines: List[str] = []
+
+    def reader():
+        for line in proc.stdout:
+            lines.append(line.decode("utf-8", "replace"))
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    t0 = time.time()
+    try:
+        while time.time() - t0 < seconds and proc.poll() is None:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    t.join(3)
+    err = (proc.stderr.read() or b"").decode("utf-8", "replace") if proc.stderr else ""
+    if dump:
+        with open(dump, "w") as fh:
+            fh.writelines(lines)
+    obs = parse_exec_tree(lines)
+    res = {"events": len(lines), "observations": obs, "seconds": round(time.time() - t0)}
+    if not lines and err.strip():
+        res["error"] = "eslogger: " + err.strip()[-300:]
+    return res
+
+
+def store_observations(con, obs: List[Dict[str, Any]]) -> int:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    n = 0
+    for o in obs:
+        if not o["parent"] or not o["child"]:
+            continue
+        cur = con.execute("UPDATE exec_observations SET count = count + ? WHERE parent_path=? AND child_path=? "
+                          "AND args=?", (o["count"], o["parent"], o["child"], o["args"]))
+        if cur.rowcount == 0:
+            con.execute("INSERT INTO exec_observations VALUES (?,?,?,?,?,?,?)",
+                        (o["parent"], o["child"], o["args"], o.get("euid"), json.dumps(o["chain"]), o["count"], ts))
+        n += 1
+    con.commit()
+    return n

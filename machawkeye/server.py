@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict
+from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, db, queries, report, rules, views
@@ -114,6 +114,20 @@ def make_handler(app: App, allowed_hosts):
                         return self._json(views.entitlement_holders(con, g("pattern", "*")))
                     if u.path == "/api/mach":
                         return self._json(views.mach_service(con, g("pattern", "")))
+                    if u.path == "/api/sipgraph":
+                        from . import sipgraph
+                        edges = [dict(r) for r in con.execute("SELECT parent_path, parent_id, child_path, child_id, "
+                                                              "kind, confidence FROM spawn_edges")]
+                        flagged: Dict[str, List[Dict[str, Any]]] = {}
+                        for r in con.execute("SELECT path, rule, severity FROM findings WHERE category='sip' "
+                                             "OR rule='FS-TMP-RACE'"):
+                            flagged.setdefault(r[0], []).append({"rule": r[1], "severity": r[2]})
+                        n = con.execute("SELECT COUNT(DISTINCT path) FROM sip_inheritors").fetchone()[0]
+                        return self._json({"roots": sipgraph.roots(con), "edges": edges, "flagged": flagged,
+                                           "inheritors": n})
+                    if u.path == "/api/triggers":
+                        from . import triggers
+                        return self._json(triggers.discover(con, g("id", "")))
                     if u.path == "/api/verification":
                         from . import verify
                         return self._json(verify.latest(con, _int(qs, "id", -1)) or {})

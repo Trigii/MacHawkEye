@@ -33,6 +33,8 @@ HELP = """
   triage <finding id> <status> [notes]   mark a finding (new|investigating|confirmed|false-positive|reported)
   verify <id|path> [--probe] [--trace N] [--trigger-cmd CMD] [--probe-tmp]
                                 re-check a finding live, checklist + adjusted severity
+  sipgraph [root]               SIP inheritance graph (what heritable binaries spawn, recursively)
+  triggers <path|id> [--auto]   how a binary gets started (launchd, parents, XPC hosts, references)
   draft <finding id> [file]     generate a bug bounty report draft for a finding
   report <md|html|sarif|json> <file>    export a report
   diff <other.db>               compare this scan against another one
@@ -244,6 +246,23 @@ class Shell(cmd.Cmd):
             verify.save(self.con, v, opts)
             verify.print_verification(v, ui)
             print()
+
+    def do_sipgraph(self, arg):
+        from . import cli
+        import argparse
+        cli.cmd_sipgraph(argparse.Namespace(db=self.dbpath, root=arg.strip() or None, rebuild=False, low=False,
+                                            all=False, json=False))
+
+    def do_triggers(self, arg):
+        from . import cli
+        import argparse
+        parts = shlex.split(arg)
+        keys = [p for p in parts if not p.startswith("--")]
+        if not keys:
+            print("usage: triggers <path|id> [--auto]")
+            return
+        cli.cmd_triggers(argparse.Namespace(db=self.dbpath, target=keys[0], auto="--auto" in parts, per=12,
+                                            fast="--fast" in parts, json=False))
 
     def do_draft(self, arg):
         parts = shlex.split(arg)

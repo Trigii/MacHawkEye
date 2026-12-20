@@ -94,6 +94,18 @@ CREATE TABLE IF NOT EXISTS verifications (
     id INTEGER PRIMARY KEY, finding_id INTEGER, ts TEXT, verdict TEXT, severity_before TEXT,
     severity_after TEXT, os_build TEXT, summary TEXT, checks TEXT, options TEXT);
 
+CREATE TABLE IF NOT EXISTS spawn_edges (
+    parent_id INTEGER, parent_path TEXT, child_id INTEGER, child_path TEXT, kind TEXT, confidence TEXT,
+    evidence TEXT);
+CREATE TABLE IF NOT EXISTS sip_inheritors (
+    path TEXT, binary_id INTEGER, root_path TEXT, root_id INTEGER, depth INTEGER, via TEXT, confidence TEXT,
+    node_kind TEXT);
+CREATE TABLE IF NOT EXISTS exec_observations (
+    parent_path TEXT, child_path TEXT, args TEXT, euid INTEGER, chain TEXT, count INTEGER, first_seen TEXT,
+    PRIMARY KEY (parent_path, child_path, args));
+CREATE TABLE IF NOT EXISTS triggers (
+    path TEXT, cmd TEXT, source TEXT, verified INTEGER, ts TEXT, PRIMARY KEY (path, cmd));
+
 DROP VIEW IF EXISTS executables;
 CREATE VIEW executables AS SELECT
     path, archs AS Architectures, identifier, is_apple AS isAppleBin, team_id AS teamid,
@@ -109,15 +121,14 @@ FROM binaries;
 """
 
 
-VERIFICATIONS_DDL = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS verifications"):SCHEMA.index("DROP VIEW")].strip()
+LATE_DDL = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS verifications"):SCHEMA.index("DROP VIEW")].strip()
 
 
 def connect(path: str) -> sqlite3.Connection:
     con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
     try:  # databases from before `verify` existed
-        con.execute(VERIFICATIONS_DDL)
-        con.commit()
+        con.executescript(LATE_DDL)
     except sqlite3.Error:
         pass
     return con

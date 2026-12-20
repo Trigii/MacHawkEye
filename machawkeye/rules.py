@@ -13,6 +13,7 @@ by writing a function decorated with ``@rule`` that yields ``Finding``s.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Tuple
 
@@ -112,6 +113,10 @@ def derive(f: Dict[str, Any]) -> Dict[str, Any]:
         w, cap = TCC_SERVICES.get(g["service"], (30, g["service"]))
         prizes.append({"weight": w, "cap": "TCC " + cap, "source": "tcc-db(%s)" % g.get("db", ""),
                        "key": g["service"]})
+    if f.get("sip_inherited_from"):
+        prizes.append({"weight": 85, "cap": "SIP bypass (inherited from %s)"
+                       % os.path.basename(f["sip_inherited_from"].get("root", "")), "source": "sip-graph",
+                       "key": "sip_inherited"})
     launchable = [p for p in prizes]  # prizes you get when YOU launch it (env injection)
     if f.get("run_as_root"):
         prizes.append({"weight": 80, "cap": "root", "source": f.get("root_reason", "runs as root"), "key": "root"})
@@ -434,11 +439,62 @@ def r_writable_binary(f):
             BOUNTY["third_party"] if not f.get("is_apple") else BOUNTY["logic"], [])
 
 
+def sip_power(f) -> str:
+    """How this process can write SIP-protected locations: '', 'own', 'heritable' or 'inherited'."""
+    ents = f.get("entitlements") or {}
+    if entitlement_truthy(ents, "com.apple.rootless.install.heritable"):
+        return "heritable"
+    if f.get("sip_inherited_from"):
+        return "inherited"
+    if entitlement_truthy(ents, "com.apple.rootless.install"):
+        return "own"
+    return ""
+
+
+FOLLOWING_META_OPS = {"_chflags", "_setattrlist", "_removexattr", "_setxattr", "_chmod", "_chown",
+                      "_acl_set_file", "_copyfile", "_rename", "_renamex_np", "_clonefile", "_removefile"}
+
+
+@rule("SIP-FLAG-OPS", "SIP-capable process changes file flags / xattrs / ownership (Floro pattern)")
+def r_sip_flag_ops(f):
+    power = sip_power(f)
+    if not power:
+        return
+    imp = f.get("imports") or {}
+    flags, xattrs = imp.get("flag_ops") or [], imp.get("xattr_ops") or []
+    rootless_str = [x for x in f.get("interesting_strings") or [] if x.startswith("com.apple.rootless")]
+    if not (flags or xattrs or (rootless_str and (imp.get("perm_ops") or imp.get("path_move")))):
+        return
+    ops = sorted(set(flags + xattrs + (imp.get("perm_ops") or []) + (imp.get("path_move") or [])))
+    following = sorted(set(ops) & FOLLOWING_META_OPS)
+    if following and (flags or rootless_str):
+        sev = "high"
+    elif following:
+        sev = "medium"
+    else:
+        sev = "low"
+    src = f.get("sip_inherited_from") or {}
+    via = (" (inherits SIP from %s)" % src.get("root")) if src else ""
+    yield Finding(
+        "SIP-FLAG-OPS", "SIP-%s process changes file flags/xattrs/ownership%s" % (power, via), sev, "sip",
+        "A process that can write SIP-protected locations calls %s. If any target path is derived from something "
+        "the attacker controls (a name in /Applications, /tmp, /Users/Shared, an argument, a plist) and the call "
+        "follows symlinks, a planted symlink redirects it onto a protected path, e.g. clearing the `restricted` "
+        "flag or the com.apple.rootless xattr (the Floro bug: system_installd removing `restricted` through a "
+        "symlinked 'Install macOS ….app')." % ", ".join(ops[:8]),
+        {"sip_power": power, "inherited_from": src, "flag_ops": flags, "xattr_ops": xattrs,
+         "symlink_following_calls": following, "rootless_strings": rootless_str[:5],
+         "path_strings": [p for p in f.get("path_strings") or [] if p.startswith(("/Applications", "/tmp",
+                                                                                  "/private/tmp", "/Users"))][:15]},
+        "sudo machawkeye verify <id> --trace 120 --trigger-cmd '<trigger>' (records setflags/deleteextattr/"
+        "setmode/setowner and flags attacker symlinks it followed); `machawkeye triggers <id>` finds triggers.",
+        BOUNTY["logic"] if f.get("is_apple") else BOUNTY["third_party"], [REFERENCES["sip"]])
+
+
 @rule("FS-TMP-RACE", "Privileged binary uses predictable paths in world-writable directories")
 def r_tmp(f):
     ents = f.get("entitlements") or {}
-    heritable = entitlement_truthy(ents, "com.apple.rootless.install.heritable") or \
-        entitlement_truthy(ents, "com.apple.rootless.install")
+    heritable = bool(sip_power(f)) or entitlement_truthy(ents, "com.apple.rootless.install")
     root = f.get("run_as_root") or (f.get("suid") and f.get("uid") == 0)
     if not (root or heritable or f.get("prize_score", 0) >= 60):
         return
@@ -613,5 +669,12 @@ def summarize(f: Dict[str, Any], findings: List[Finding]) -> None:
         f["injectable"] = "Low"
 
 
+GRAPH_RULES = [
+    ("SIP-INHERITOR-WRITABLE", "Attacker-writable binary / script spawned by a SIP-heritable process (SIP graph)"),
+    ("SIP-INHERITOR-INTERPRETER", "Interpreter spawned by a SIP-heritable process (SIP graph)"),
+]
+
+
 def rules_catalog() -> List[Dict[str, str]]:
-    return [{"id": rid, "description": desc} for rid, desc, _ in RULES]
+    return [{"id": rid, "description": desc} for rid, desc, _ in RULES] + \
+        [{"id": rid, "description": desc} for rid, desc in GRAPH_RULES]

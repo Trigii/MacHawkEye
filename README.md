@@ -195,6 +195,66 @@ sudo machawkeye fstrace /usr/libexec/somed -t 30 --trigger-cmd '<trigger>' --pro
 
 The flagged operations appear in the dashboard's verification panel and in the bounty draft.
 
+## SIP inheritance graph
+
+`com.apple.rootless.install.heritable` passes the right to modify SIP-protected locations to **every process the
+binary spawns, recursively**. Those children hold no entitlement themselves, so an entitlement scan misses them.
+In the Floro bug, `system_installd` spawns `shove`, and `shove` removes the `restricted` flag from a path the attacker
+redirected with a symlink.
+
+During each scan MacHawkEye builds the graph from every heritable root. Each edge has a kind and a confidence:
+
+| Edge | Evidence | Confidence |
+|---|---|---|
+| `observed` | seen at runtime (`machawkeye watch`, traces) | confirmed |
+| `path` | the parent contains the child's absolute path (or bundle path) and imports a spawn API | high |
+| `name` | the child is a helper (Resources/Helpers/Support...) of a framework or bundle the parent links or lives in, and the parent contains its file name (`pathForResource:@"shove"`) | medium |
+| `bundle` | same location, name not found (only with `--low`) | low |
+
+Every inheritor is evaluated as SIP-capable attack surface:
+- `SIP-FLAG-OPS` (the Floro pattern): it calls chflags / setattrlist / removexattr / setxattr / chmod / chown /
+  rename / copyfile. It is rated high when symlink-following variants are used together with flag ops or
+  `com.apple.rootless` strings.
+- `FS-TMP-RACE`: it uses predictable temp paths.
+- `SIP-INHERITOR-WRITABLE`: the attacker can replace the binary or script.
+- `SIP-INHERITOR-INTERPRETER`: it is sh/zsh/perl/python..., whose env and startup files are the Shrootless pattern.
+
+Findings that come from a medium or low edge are capped until a trace confirms the edge.
+
+```bash
+machawkeye sipgraph -d mac.db                    # tree of every heritable root and what it spawns
+machawkeye sipgraph -d mac.db --root system_installd
+sudo machawkeye watch -d mac.db -t 600           # record who starts what (eslogger exec/fork) while you use the Mac
+```
+
+The dashboard has a **SIP graph** tab.
+
+## Trigger discovery
+
+`machawkeye triggers <binary>` answers "how do I make it run?" without knowing the binary. It looks at:
+- **its launchd job:** RunAtLoad/KeepAlive, StartInterval, calendar, WatchPaths/QueueDirectories (and whether you
+  can touch them), LaunchEvents (notifyd → `notifyutil -p`), MachServices / sockets (on demand);
+- **its parents:** the SIP graph and observed exec edges;
+- **XPC services:** the app or framework that hosts it, and the binaries linking that framework;
+- **references:** every scanned binary that contains its path, file name, bundle id or mach service names, plus how
+  *that* binary is started (CLI tool → run it, app → `open -a`).
+
+`--auto` tries the safe candidates one by one under an `eslogger exec` watch. It stores the first one that starts the
+target, and `verify --trace` reuses it (or the trigger of the SIP root that spawns it) when no `--trigger-cmd` is
+given. If nothing static works, run `machawkeye watch` while you use the Mac normally.
+
+The dashboard's binary dossier has a **Find triggers** button.
+
+### Runtime evidence for SIP bugs
+
+`verify --trace` and `fstrace` also record setflags, setextattr, deleteextattr, setmode, setowner and setacl, and
+they follow the unified log of the process (`log stream`). A privileged process gets flagged in three cases:
+- **critical:** it changes metadata or writes **through a symlink the attacker controls**. The tool finds those
+  links among the process arguments, the touched paths and paths mentioned in the logs (e.g.
+  `/Applications/Install macOS X.app -> /Library/Application Support/com.apple.TCC`).
+- **high:** it changes metadata of SIP-protected paths.
+- **high:** it changes metadata of paths the attacker can replace.
+
 ## Interactive shell
 
 ```

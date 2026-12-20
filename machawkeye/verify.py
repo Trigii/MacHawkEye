@@ -305,6 +305,7 @@ class Ctx:
         self.no_impact = False
         self.platform_block = False
         self._trace: Optional[Dict[str, Any]] = None
+        self.used_trigger: Optional[str] = None
 
     def trace(self) -> Optional[Dict[str, Any]]:
         """eslogger trace of the target, run at most once per verification (None if not requested)."""
@@ -315,10 +316,32 @@ class Ctx:
             gid, gids = _principal_ids(self.who)
             probe = None
             if self.opts.get("probe_tmp"):
-                probe = list((self.live or {}).get("interesting_strings") or [])
-            self._trace = fstrace.run_trace(self.path, secs, self.opts.get("trigger_cmd"), self.who,
-                                            _run_as(self.who.uid, gid, gids), probe)
+                live = self.live or {}
+                probe = list(live.get("interesting_strings") or []) + list(live.get("path_strings") or [])
+            trig = self.opts.get("trigger_cmd")
+            if not trig:  # reuse a verified trigger of the target or of the SIP root that spawns it
+                from . import triggers
+                trig = triggers.best(self.con, self.path)
+                inh = self.inheritance()
+                if not trig and inh:
+                    trig = triggers.best(self.con, inh["root_path"])
+                self.used_trigger = trig
+            self._trace = fstrace.run_trace(self.path, secs, trig, self.who, _run_as(self.who.uid, gid, gids), probe)
         return self._trace
+
+    def inheritance(self) -> Optional[Dict[str, Any]]:
+        try:
+            r = self.con.execute("SELECT * FROM sip_inheritors WHERE path=? ORDER BY "
+                             "CASE confidence WHEN 'confirmed' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 "
+                             "ELSE 3 END, depth LIMIT 1",
+                                 (self.path,)).fetchone()
+        except Exception:
+            return None
+        if not r:
+            return None
+        d = dict(r)
+        d["via"] = json.loads(d["via"] or "[]")
+        return d
 
     def add(self, *a, **kw) -> Check:
         c = Check(*a, **kw)
@@ -339,6 +362,10 @@ def _live_facts(ctx: Ctx) -> Dict[str, Any]:
         f["running"] = procs.get(os.path.realpath(ctx.path), [])
     b = f.get("bundle") or ""
     f["bundle_info"] = bundle_info(b) if b else {}
+    inh = ctx.inheritance()
+    if inh:
+        f["sip_inherited_from"] = {"root": inh["root_path"], "depth": inh["depth"], "via": inh["via"],
+                                   "confidence": inh["confidence"]}
     rules.derive(f)
     return f
 
@@ -379,6 +406,8 @@ def check_common(ctx: Ctx) -> None:
 
     rule_id = ctx.finding["rule"]
     live_rules = {x.rule for x in rules.evaluate(f)}
+    if rule_id.startswith("SIP-INHERITOR-") and ctx.inheritance():
+        live_rules.add(rule_id)  # derived from the SIP graph, not from the binary alone
     if rule_id in live_rules:
         ctx.add("repro", "Rule still fires on the live binary", CONFIRMED if rule_id in CONFIRM_ON_REPRO else INFO,
                 "%s reproduces with the current file and permissions" % rule_id)
@@ -611,9 +640,9 @@ def check_sip_heritable(ctx: Ctx) -> None:
                 {"trigger": res.get("trigger")})
 
 
-def _privileged_process(f: Dict[str, Any]) -> bool:
+def _privileged_process(f: Dict[str, Any], inherited: bool = False) -> bool:
     ents = f.get("entitlements") or {}
-    return bool(entitlement_truthy(ents, "com.apple.rootless.install.heritable")
+    return bool(inherited or entitlement_truthy(ents, "com.apple.rootless.install.heritable")
                 or entitlement_truthy(ents, "com.apple.rootless.install")
                 or f.get("run_as_root") or f.get("prize_score", 0) >= 60)
 
@@ -625,7 +654,8 @@ def check_fs_activity(ctx: Ctx) -> None:
         return
     res = ctx.trace()
     if res is None:
-        if ctx.finding["rule"] in ("FS-TMP-RACE", "SIP-HERITABLE-SPAWN") or f.get("run_as_root"):
+        if ctx.finding["rule"] in ("FS-TMP-RACE", "SIP-HERITABLE-SPAWN", "SIP-FLAG-OPS",
+                                   "SIP-INHERITOR-INTERPRETER") or f.get("run_as_root") or ctx.inheritance():
             ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL,
                     "not traced (add --trace SECONDS --trigger-cmd '...'; --probe-tmp plants canary symlinks)",
                     commands=["sudo machawkeye verify %d --trace 30 --trigger-cmd '<trigger>' --probe-tmp"
@@ -634,9 +664,10 @@ def check_fs_activity(ctx: Ctx) -> None:
     if res.get("error"):
         ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL, res["error"])
         return
-    flagged = fstrace.assess(res, ctx.who, _privileged_process(f))
+    flagged = fstrace.assess(res, ctx.who, _privileged_process(f, bool(ctx.inheritance())))
     ev = {"flagged": flagged[:40], "activity": fstrace.summarize_paths(res), "events": res.get("events"),
-          "target_pids": res.get("target_pids"), "trigger": res.get("trigger")}
+          "target_pids": res.get("target_pids"), "trigger": res.get("trigger"), "parents": res.get("parents"),
+          "log_paths": res.get("log_paths", [])[:40], "log_messages": res.get("log_messages", [])[:30]}
     worst = flagged[0]["severity"] if flagged else ""
     if flagged and worst in ("critical", "high"):
         ctx.add("fs", "Filesystem activity in attacker-writable locations", CONFIRMED,
@@ -650,7 +681,9 @@ def check_fs_activity(ctx: Ctx) -> None:
                 "%d file operations, none in attacker-writable locations" % len(res["fs"]), ev)
     else:
         ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL,
-                "no file activity from the target during the trace: find a trigger", ev)
+                "the target did not run during the trace: find a trigger", ev,
+                commands=["sudo machawkeye triggers %s --auto" % ctx.path,
+                          "sudo machawkeye watch -t 600   # then use the Mac normally"])
     probe = res.get("probe_tmp")
     if probe is not None:
         followed = [p for p in probe if p.get("followed_symlink")]
@@ -699,6 +732,26 @@ def check_launchd_job(ctx: Ctx) -> None:
                 "nothing in the job is writable any more", blocking=True)
 
 
+def check_inheritance(ctx: Ctx) -> None:
+    """Who passes SIP rights to this binary, and what it passes them on to."""
+    inh = ctx.inheritance()
+    if inh:
+        weak = inh["confidence"] in ("medium", "low")
+        ctx.add("inherits", "Inherits SIP rights from a heritable parent", INFO if weak else CONFIRMED,
+                "%s (depth %d, %s-confidence edge%s)" % (" -> ".join(inh["via"]), inh["depth"], inh["confidence"],
+                                                        ": confirm with a trace" if weak else ""), inh)
+    try:
+        kids = [dict(r) for r in ctx.con.execute(
+            "SELECT path, depth, confidence, node_kind FROM sip_inheritors WHERE root_path=? ORDER BY depth, path",
+            (ctx.path,))]
+    except Exception:
+        kids = []
+    if kids:
+        ctx.add("inheritors", "Processes that inherit its SIP rights", INFO,
+                "%d descendant(s): %s" % (len(kids), ", ".join(os.path.basename(k["path"]) for k in kids[:12])),
+                {"inheritors": kids[:100]}, commands=["machawkeye sipgraph --root '%s'" % ctx.path])
+
+
 RULE_CHECKS = {
     "INJ-TASK-PORT": check_task_port,
     "SIP-HERITABLE-SPAWN": check_sip_heritable,
@@ -728,6 +781,8 @@ def verify_finding(con, finding: Dict[str, Any], opts: Optional[Dict[str, Any]] 
             fn(ctx)
         elif finding.get("hint"):
             ctx.add("exploit", "Exploitation steps", MANUAL, finding["hint"])
+        if ctx.finding.get("binary_id"):
+            check_inheritance(ctx)
         check_fs_activity(ctx)
     check_environment(ctx)
 

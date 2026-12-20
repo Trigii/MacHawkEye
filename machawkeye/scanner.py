@@ -418,6 +418,16 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
         w, why = system.can_write_file(p, ctx.principal)
         con.execute("INSERT OR REPLACE INTO scripts VALUES (?,?,?,?,?,?)",
                     (p, scripts.get(p, ""), system.owner_name(st.st_uid), oct(stat.S_IMODE(st.st_mode)), int(w), why))
+    try:
+        from . import sipgraph
+        g = sipgraph.build(con, sysroot=opts.sysroot)
+        progress.log("SIP inheritance graph: %d heritable roots, %d inheritors, %d inherited findings"
+                     % (len(g["roots"]), len(g["inheritors"]), len(g["findings"])))
+        counts = {k: 0 for k in counts}
+        for sev, n in con.execute("SELECT severity, COUNT(*) FROM findings GROUP BY severity"):
+            counts[sev] = n
+    except Exception as exc:  # never lose a scan because of the graph
+        ctx.warnings.append("sip graph: %s" % exc)
     elapsed = time.time() - t0
     meta = {"tool_version": __version__, "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
             "elapsed_seconds": round(elapsed, 1), "roots": opts.roots, "principal": ctx.principal.name,

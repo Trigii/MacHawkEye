@@ -160,7 +160,10 @@ INTERESTING_STRING_RE = re.compile(
     rb"|/usr/bin/osascript|/usr/bin/python3?|/usr/bin/perl|/usr/bin/ruby"
     rb"|DYLD_[A-Z_]+"
     rb"|/Library/PrivilegedHelperTools/[\x21-\x7e]*"
+    rb"|com\.apple\.rootless[\w.]*"
 )
+PATH_STRING_RE = re.compile(rb"(?<![\x21-\x7e])/(?:System|usr|bin|sbin|Library|Applications|private|opt|var|etc|tmp|Users)"
+                            rb"/[\x20-\x7e]{1,250}?(?=\x00)")
 
 
 class MachOError(Exception):
@@ -258,6 +261,7 @@ class Slice:
     xpc_selectors: List[str] = field(default_factory=list)
     objc_markers: List[str] = field(default_factory=list)
     interesting_strings: List[str] = field(default_factory=list)
+    path_strings: List[str] = field(default_factory=list)
     signature: Optional[CodeSignature] = None
     errors: List[str] = field(default_factory=list)
 
@@ -621,6 +625,7 @@ def _parse_slice(buf, sl: Slice, deep: bool = True) -> None:
         sl.xpc_selectors, sl.objc_markers = _xpc_selectors(buf, base, sec["__TEXT,__objc_methname"])
     if "__TEXT,__cstring" in sec:
         sl.interesting_strings = _interesting_strings(buf, base, sec["__TEXT,__cstring"])
+        sl.path_strings = _path_strings(buf, base, sec["__TEXT,__cstring"])
 
 
 def _ver(v: int) -> str:
@@ -712,6 +717,27 @@ def _interesting_strings(buf, base, sect, limit=100) -> List[str]:
     for m in INTERESTING_STRING_RE.finditer(data):
         s = m.group(0).decode("utf-8", "replace")
         if s not in seen:
+            seen.add(s)
+            out.append(s)
+            if len(out) >= limit:
+                break
+    return out
+
+
+SOURCE_EXT = (".rs", ".c", ".cc", ".cpp", ".m", ".mm", ".h", ".hpp", ".swift", ".go", ".s")
+
+
+def _path_strings(buf, base, sect, limit=400) -> List[str]:
+    """Absolute paths in __cstring (spawn targets, config files, scripts...)."""
+    off, size = sect
+    data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
+    out: List[str] = []
+    seen = set()
+    for m in PATH_STRING_RE.finditer(data):
+        s = m.group(0).decode("utf-8", "replace")
+        if s.endswith(SOURCE_EXT) or "/.cargo/" in s or "/BuildRoot/" in s or "/Volumes/" in s[:9]:
+            continue
+        if s not in seen and "%" not in s[:2]:
             seen.add(s)
             out.append(s)
             if len(out) >= limit:

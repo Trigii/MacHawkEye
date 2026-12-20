@@ -125,7 +125,7 @@ function setMain(...kids) { const m = main(); m.replaceChildren(...kids.flat().f
 function err(e) { setMain(h("div", {class: "panel warn"}, "Error: " + e.message)); }
 
 // ---------- navigation
-const TABS = [["overview","Overview"],["findings","Findings"],["binaries","Binaries"],["hunt","Hunt (SQL)"],
+const TABS = [["overview","Overview"],["findings","Findings"],["binaries","Binaries"],["sipgraph","SIP graph"],["hunt","Hunt (SQL)"],
               ["ents","Entitlements"],["mach","Mach services"],["reports","Reports"]];
 function renderNav() {
   const nav = document.getElementById("nav");
@@ -139,7 +139,7 @@ function route() {
   const i = raw.indexOf("/");
   const tab = i < 0 ? raw : raw.slice(0, i), arg = i < 0 ? "" : raw.slice(i + 1);
   state.tab = tab; renderNav();
-  const views = {overview, findings, binaries, hunt, ents, mach, reports, binary: () => binaryView(decodeURIComponent(arg || ""))};
+  const views = {overview, findings, binaries, sipgraph, hunt, ents, mach, reports, binary: () => binaryView(decodeURIComponent(arg || ""))};
   (views[tab] || overview)().catch(err);
 }
 
@@ -233,6 +233,42 @@ function fsTable(ev) {
       "canary " + r.path + ": touched=" + r.process_touched_path + " followed=" + r.followed_symlink +
       " decoy-writes=" + ((r.wrote_into_decoy_dir || []).join(", ") || "-"))));
 }
+async function showTriggers(id) {
+  showModal(h("div", {class: "muted"}, "looking for triggers (launchd, parents, XPC hosts, binaries that reference it)…"));
+  const t = await api("/api/triggers?id=" + id);
+  if (t.error) return showModal(h("div", {class: "warn"}, t.error));
+  showModal(h("div", null, h("div", {class: "toolbar"}, h("b", {style: "flex:1"}, "How does it get started?"),
+      h("button", {class: "btn ghost", onclick: hideModal}, "Close")),
+    h("div", {class: "muted mono"}, t.path),
+    t.candidates.length ? h("table", null, h("tr", null, ["source", "confidence", "safety", "detail / command"].map(x => h("th", null, x))),
+      t.candidates.map(c => h("tr", null, h("td", null, c.source), h("td", null, c.confidence), h("td", null, c.safety),
+        h("td", null, c.detail, c.cmd ? h("pre", {class: "cmd"}, c.cmd) : "")))) :
+      h("p", null, "Nothing found statically. Run `sudo machawkeye watch -t 600` while using the Mac, then look again."),
+    h("p", {class: "muted"}, "Try the safe ones automatically: sudo machawkeye triggers " + id + " --auto")));
+}
+async function sipgraph() {
+  const g = await api("/api/sipgraph");
+  const kids = {};
+  g.edges.forEach(e => (kids[e.parent_path] = kids[e.parent_path] || []).push(e));
+  const flagged = g.flagged || {};
+  function node(e, depth, seen) {
+    const c = e.child_path;
+    const row = h("div", {style: "margin-left:" + (depth * 22) + "px", class: "mono"}, "└─ ",
+      e.child_id ? h("a", {href: "#binary/" + e.child_id}, c) : c, " ", tag(e.kind + "/" + e.confidence),
+      (flagged[c] || []).map(f => h("span", null, " ", pill(f.severity), " " + f.rule)));
+    const sub = (kids[c] && !seen.has(c) && depth < 5) ? kids[c].flatMap(k => node(k, depth + 1, new Set([...seen, c]))) : [];
+    return [row, ...sub];
+  }
+  const roots = g.roots.filter(r => kids[r]);
+  setMain(
+    h("div", {class: "panel"}, h("h3", null, "SIP inheritance"),
+      h("p", {class: "muted"}, "Binaries with com.apple.rootless.install.heritable pass their right to modify SIP-protected locations to every process they spawn. " +
+        "Children below are SIP-capable attack surface (Floro: system_installd → shove). Edge kinds: observed (seen running, `machawkeye watch`), path (full path string + spawn API), name (helper of a linked framework referenced by name), bundle (weak)."),
+      h("p", null, g.roots.length + " heritable roots, " + roots.length + " with resolved children, " + g.inheritors + " inheritors.")),
+    roots.length ? roots.map(r => h("div", {class: "panel"},
+      h("div", {class: "mono"}, h("b", null, r), " ", (flagged[r] || []).map(f => h("span", null, " ", pill(f.severity), " " + f.rule))),
+      kids[r].flatMap(e => node(e, 0, new Set([r]))))) : h("div", {class: "panel muted"}, "No resolved children. Run `sudo machawkeye watch -t 600` to add observed edges."));
+}
 async function draft(id) {
   const d = await api("/api/draft?id=" + id);
   const pre = h("pre", {style: "max-height:65vh"}, d.markdown);
@@ -301,7 +337,8 @@ async function binaryView(id) {
   const bi = b.bundle_info || {};
   setMain(
     h("div", {class: "toolbar"}, h("button", {class: "btn ghost", onclick: () => history.back()}, "← back"),
-      h("h2", {style: "margin:0;font-size:16px", class: "mono"}, b.path), pill(b.risk_level)),
+      h("h2", {style: "margin:0;font-size:16px", class: "mono"}, b.path), pill(b.risk_level),
+      h("button", {class: "btn", onclick: () => showTriggers(b.id)}, "Find triggers")),
     h("div", {class: "grid two"},
       h("div", {class: "panel"}, h("h3", null, "Identity & hardening"), kv([
         ["signer", b.signer || (b.adhoc ? "ad-hoc" : b.signed ? "?" : "unsigned")], ["identifier", b.identifier], ["team id", b.team_id],

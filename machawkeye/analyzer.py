@@ -119,6 +119,7 @@ def analyze_file(path: str, who: Principal, sysroot: str = "/") -> Dict[str, Any
         restrict_segment=any(s.has_restrict_segment for s in mo.slices),
         dyld_environment=sl.dyld_environment, rpaths=sl.rpaths, uuid=sl.uuid,
         xpc_selectors=sl.xpc_selectors, objc_markers=sl.objc_markers, interesting_strings=sl.interesting_strings,
+        path_strings=sl.path_strings,
         embedded_info_plist=_jsonable(sl.info_plist), embedded_launchd_plist=_jsonable(sl.launchd_plist),
     )
     f["errors"].extend(sl.errors)

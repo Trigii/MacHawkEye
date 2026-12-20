@@ -278,6 +278,9 @@ class ServerTest(unittest.TestCase):
         v = json.loads(body)
         self.assertIn(v["verdict"], ("confirmed", "refuted", "manual"))
         self.assertTrue(v["checks"])
+        for p in ("/api/sipgraph", "/api/triggers?id=1"):
+            code, body = self.req(p)
+            self.assertEqual(code, 200, p + str(body))
         code, body = self.req("/api/verification?id=1")
         self.assertEqual(json.loads(body)["finding_id"], 1)
         self.assertEqual(self.req("/api/verify", {"id": 999999})[0], 404)
@@ -499,6 +502,156 @@ class FsTraceTest(unittest.TestCase):
         self.assertEqual(tp[0].severity, "low")
         g["platform_binary"] = False
         self.assertNotEqual([x for x in rules.evaluate(g) if x.rule == "INJ-TASK-PORT"][0].severity, "low")
+
+
+class SipGraphTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_sip_")
+        cls.root = os.path.join(cls.tmp, "fs")
+        os.makedirs(cls.root)
+        fakesys.build(cls.root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=cls.root, output=cls.db, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        cls.con = db.connect(cls.db)
+        cls.r = lambda self, p: p.replace(self.root, "")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    PK = "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A/Resources/"
+
+    def edges(self):
+        return {(self.r(a), self.r(b), k) for a, b, k in
+                self.con.execute("SELECT parent_path, child_path, kind FROM spawn_edges")}
+
+    def findings(self, rule):
+        return {(self.r(p), sev) for p, sev in self.con.execute("SELECT path, severity FROM findings WHERE rule=?",
+                                                                 (rule,))}
+
+    def test_edges_and_negatives(self):
+        e = self.edges()
+        self.assertIn(("/usr/libexec/system_installd", self.PK + "shove", "name"), e)    # Floro parent -> helper
+        self.assertIn(("/usr/bin/sipper", "/usr/bin/perl", "path"), e)
+        self.assertFalse(any(c.endswith("unreferenced_tool") for _, c, _ in e))         # same framework, not named
+        inh = {self.r(p) for (p,) in self.con.execute("SELECT path FROM sip_inheritors")}
+        self.assertEqual(inh, {self.PK + "shove", "/usr/bin/perl"})
+
+    def test_inherited_findings(self):
+        flag = self.findings("SIP-FLAG-OPS")
+        self.assertIn((self.PK + "shove", "high"), flag)
+        self.assertFalse(any(p == "/usr/bin/chflagger" for p, _ in flag))              # no SIP power
+        self.assertFalse(any(p.endswith("unreferenced_tool") for p, _ in flag))
+        self.assertIn(("/usr/bin/perl", "high"), self.findings("SIP-INHERITOR-INTERPRETER"))
+        ev = json.loads(self.con.execute("SELECT evidence FROM findings WHERE rule='SIP-FLAG-OPS'").fetchone()[0])
+        self.assertTrue(ev["inherited_from"]["root"].endswith("system_installd"))
+        self.assertIn("_chflags", ev["symlink_following_calls"])
+
+    def test_observed_edge_confirms(self):
+        from machawkeye import sipgraph
+        root = self.root + "/usr/libexec/system_installd"
+        tool = self.root + self.PK + "unreferenced_tool"
+        fstrace.store_observations(self.con, [{"parent": root, "child": tool, "args": tool + " --go", "euid": 0,
+                                               "chain": ["/sbin/launchd"], "count": 1}])
+        try:
+            g = sipgraph.build(self.con)
+            got = {(self.r(i["path"]), i["confidence"]) for i in g["inheritors"]}
+            self.assertIn((self.PK + "unreferenced_tool", "confirmed"), got)
+            self.assertIn((self.PK + "unreferenced_tool", "high"), self.findings("SIP-FLAG-OPS"))
+        finally:
+            self.con.execute("DELETE FROM exec_observations")
+            sipgraph.build(self.con)
+        self.assertFalse(any(p.endswith("unreferenced_tool") for p, _ in self.findings("SIP-FLAG-OPS")))
+
+    def test_triggers(self):
+        from machawkeye import triggers
+        t = triggers.discover(self.con, "system_installd")
+        refs = [c for c in t["candidates"] if c["source"] == "reference"]
+        self.assertTrue(any("/usr/sbin/installer" in c["detail"] and c["cmd"] == "/usr/sbin/installer -h"
+                            for c in refs), refs)
+        self.assertTrue(any(c["source"] == "launchd" and "com.apple.system_installd" in c["detail"]
+                            for c in t["candidates"]))
+        t2 = triggers.discover(self.con, "shove")
+        self.assertTrue(any(c["source"] == "parent" and "system_installd" in c["detail"] for c in t2["candidates"]))
+        nothing = triggers.discover(self.con, "chflagger")
+        self.assertFalse([c for c in nothing["candidates"] if c["source"] in ("parent", "launchd")])
+
+    def test_cli(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["sipgraph", "-d", self.db]), 0)
+            self.assertEqual(cli.main(["triggers", "-d", self.db, "shove"]), 0)
+        out = buf.getvalue()
+        self.assertIn("shove", out)
+        self.assertIn("SIP-FLAG-OPS", out)
+
+
+class FloroTraceTest(unittest.TestCase):
+    """Runtime side of the Floro pattern, from synthetic eslogger events + real symlinks on disk."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mhe_floro_")
+        self.apps = os.path.join(self.tmp, "Applications")            # attacker-writable (admin group in reality)
+        self.protected = os.path.join(self.tmp, "Library", "Application Support", "com.apple.TCC")
+        os.makedirs(self.apps)
+        os.makedirs(self.protected)
+        self.link = os.path.join(self.apps, "Install macOS Test.app")
+        os.symlink(self.protected, self.link)
+        self.who = system.Principal.for_uid(os.getuid())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def ev(self, exe, pid, kind, body, euid=0, ppid=1):
+        return json.dumps({"process": {"executable": {"path": exe}, "ppid": ppid,
+                                       "audit_token": {"pid": pid, "euid": euid}}, "event": {kind: body}})
+
+    def test_followed_symlink_setflags_is_critical(self):
+        shove = "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A/Resources/shove"
+        lines = [
+            self.ev("/usr/libexec/system_installd", 40, "exec",
+                    {"target": {"executable": {"path": shove}, "audit_token": {"pid": 41, "euid": 0}},
+                     "args": [shove, "--remove-restricted", self.link]}),
+            self.ev(shove, 41, "setflags", {"target": {"path": self.protected}, "flags": 0}),
+            self.ev(shove, 41, "setflags", {"target": {"path": "/System/Library/Foo"}, "flags": 0}),
+        ]
+        res = fstrace.parse(lines, shove)
+        self.assertEqual(res["parents"][0]["parent"], "/usr/libexec/system_installd")
+        flagged = fstrace.assess(res, self.who, True)
+        top = flagged[0]
+        self.assertEqual(top["severity"], "critical")
+        self.assertEqual(top["via_symlink"], self.link)
+        self.assertIn("followed attacker symlink", top["issue"])
+        sysf = [f for f in flagged if f["path"] == "/System/Library/Foo"][0]
+        self.assertEqual(sysf["severity"], "high")                       # SIP path, no attacker link involved
+
+    def test_no_symlink_no_critical(self):
+        os.unlink(self.link)
+        os.makedirs(self.link)                                            # a real dir, not a link
+        lines = [self.ev("/x/shove", 41, "setflags", {"target": {"path": self.protected}, "flags": 0})]
+        flagged = fstrace.assess(fstrace.parse(lines, "/x/shove"), self.who, True)
+        self.assertFalse([f for f in flagged if f["severity"] == "critical"])
+
+    def test_unprivileged_process_ignored(self):
+        lines = [self.ev("/x/tool", 9, "setflags", {"target": {"path": self.link}, "flags": 0}, euid=501)]
+        self.assertEqual(fstrace.assess(fstrace.parse(lines, "/x/tool", {9}), self.who, False), [])
+
+    def test_log_paths_and_exec_tree(self):
+        self.assertEqual(fstrace.log_paths(["moving '/Applications/Install macOS X.app' to /Library/Foo."]),
+                         ["/Applications/Install macOS X.app", "/Library/Foo"])
+        lines = [
+            self.ev("/sbin/launchd", 1, "exec", {"target": {"executable": {"path": "/usr/libexec/system_installd"},
+                                                            "audit_token": {"pid": 40, "euid": 0}}, "args": ["sid"]}),
+            self.ev("/usr/libexec/system_installd", 40, "fork", {"child": {"audit_token": {"pid": 41}}}),
+            self.ev("/usr/libexec/system_installd", 41, "exec", {"target": {"executable": {"path": "/x/shove"},
+                                                                            "audit_token": {"pid": 41, "euid": 0}},
+                                                                 "args": ["shove", "/a"]}, ppid=40),
+        ]
+        obs = {(o["parent"], o["child"]) for o in fstrace.parse_exec_tree(lines)}
+        self.assertIn(("/usr/libexec/system_installd", "/x/shove"), obs)
+        self.assertIn(("/sbin/launchd", "/usr/libexec/system_installd"), obs)
 
 
 class RulesUnitTest(unittest.TestCase):

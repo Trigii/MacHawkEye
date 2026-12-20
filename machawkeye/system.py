@@ -399,6 +399,12 @@ def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = ""
         "env": pl.get("EnvironmentVariables") or {},
         "sockets": list((pl.get("Sockets") or {}).keys()) if isinstance(pl.get("Sockets"), dict) else [],
         "watch_paths": [str(x) for x in (pl.get("WatchPaths") or [])],
+        "start_interval": int(pl["StartInterval"]) if isinstance(pl.get("StartInterval"), int) else 0,
+        "start_calendar": bool(pl.get("StartCalendarInterval")),
+        "launch_events": {str(k): sorted(str(n) for n in v) if isinstance(v, dict) else []
+                          for k, v in (pl.get("LaunchEvents") or {}).items()} if isinstance(pl.get("LaunchEvents"), dict)
+        else {},
+        "start_on_mount": bool(pl.get("StartOnMount")),
         "queue_dirs": [str(x) for x in (pl.get("QueueDirectories") or [])],
     }
 

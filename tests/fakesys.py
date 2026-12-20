@@ -128,6 +128,34 @@ def build(root, variant=1):
     w(root, app3 + "/MacOS/Box", mb.build(identifier="com.box.app", team="BOX1234567", cs_flags=RUNTIME,
                                           cms_cns=DEVID("Box", "BOX1234567"), entitlements=ents))
 
+    # 11) Floro-style SIP inheritance: heritable installer daemon -> framework helper that clears flags
+    pk = "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A"
+    w(root, pk + "/PackageKit", mb.build(filetype=6, identifier="com.apple.PackageKit", platform=0x0e,
+                                         cms_cns=APPLE_CHAIN), 0o644)
+    w(root, "/usr/libexec/system_installd", mb.build(
+        dylibs=[(pk + "/PackageKit", "load"), ("/usr/lib/libSystem.B.dylib", "load")],
+        imports=["_posix_spawn", "_xpc_connection_create_mach_service"], cstrings=["shove", "/usr/bin/perl"],
+        identifier="com.apple.system_installd", platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN,
+        entitlements={"com.apple.rootless.install.heritable": True}))
+    w(root, pk + "/Resources/shove", mb.build(
+        imports=["_chflags", "_removexattr", "_lchown", "_rename"], cstrings=["com.apple.rootless", "restricted"],
+        identifier="com.apple.shove", platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN))
+    # same framework, never referenced by name: must NOT become an inheritor
+    w(root, pk + "/Resources/unreferenced_tool", mb.build(
+        imports=["_chflags"], identifier="com.apple.unref", platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN))
+    # flag ops but no SIP power at all: must NOT raise SIP-FLAG-OPS
+    w(root, "/usr/bin/chflagger", mb.build(imports=["_chflags", "_removexattr"], identifier="com.apple.chflagger",
+                                           platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN))
+    w(root, "/usr/bin/perl", mb.build(identifier="com.apple.perl", platform=0x0e, cs_flags=RUNTIME,
+                                      cms_cns=APPLE_CHAIN))
+    # a CLI client that talks to the daemon (trigger discovery must find it)
+    w(root, "/usr/sbin/installer", mb.build(imports=["_xpc_connection_create_mach_service"],
+                                            cstrings=["com.apple.system_installd"], identifier="com.apple.installer",
+                                            platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN))
+    plist(root, "/System/Library/LaunchDaemons/com.apple.system_installd.plist",
+          {"Label": "com.apple.system_installd", "Program": "/usr/libexec/system_installd",
+           "MachServices": {"com.apple.system_installd": True}})
+
     # 10) user agent + TCC databases
     home = mkdir(root, "/Users/alice", 0o755, ATTACKER_UID, 20)
     plist(root, "/Users/alice/Library/LaunchAgents/com.alice.agent.plist",

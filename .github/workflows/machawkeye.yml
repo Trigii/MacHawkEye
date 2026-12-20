@@ -27,9 +27,22 @@ jobs:
       - name: Real scan of macOS system binaries
         if: runner.os == 'macOS'
         run: |
-          python -m machawkeye scan /usr/libexec /usr/bin /System/Applications -o ci.db -q -j 3
+          python -m machawkeye scan /usr/libexec /usr/bin /usr/sbin /System/Applications /System/Library/PrivateFrameworks/PackageKit.framework -o ci.db -q -j 3
           python -m machawkeye overview -d ci.db
           python -m machawkeye findings -d ci.db -s high -n 30
+      - name: SIP inheritance graph and trigger discovery on real macOS
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye sipgraph -d ci.db | head -60
+          python -m machawkeye sipgraph -d ci.db --root system_installd
+          python -m machawkeye triggers -d ci.db system_installd | head -30
+          python -m machawkeye findings -d ci.db -r 'SIP-*' -n 20 || true
+      - name: Global exec watch (system processes are visible to ES on hosted runners)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          sudo -E "$(which python)" -m machawkeye watch -d ci.db -t 20
+          sqlite3 ci.db "SELECT parent_path, child_path, count FROM exec_observations ORDER BY count DESC LIMIT 15"
       - name: Cross-check signature parser against codesign
         if: runner.os == 'macOS'
         run: python tests/verify_codesign.py ci.db 60

@@ -403,6 +403,102 @@ def cmd_fstrace(a) -> int:
     return 0
 
 
+def _short(p: str, n: int = 100) -> str:
+    return p if len(p) <= n else "…" + p[-(n - 1):]
+
+
+def cmd_sipgraph(a) -> int:
+    from . import sipgraph
+    con = _open(a.db)
+    if a.rebuild or not con.execute("SELECT COUNT(*) FROM spawn_edges").fetchone()[0]:
+        g = sipgraph.build(con, include_low=a.low)
+        print(ui.dim("graph rebuilt: %d roots, %d edges, %d inheritors, %d inherited findings"
+                     % (len(g["roots"]), len(g["edges"]), len(g["inheritors"]), len(g["findings"]))))
+    edges = {}
+    for r in con.execute("SELECT parent_path, child_path, kind, confidence FROM spawn_edges"):
+        edges.setdefault(r[0], []).append(dict(r))
+    roots = [a.root] if a.root else sipgraph.roots(con)
+    if a.root:
+        b = views.binary(con, a.root)
+        roots = [b["path"]] if b else roots
+    if a.json:
+        print(json.dumps({"roots": roots, "edges": [e for v in edges.values() for e in v],
+                          "inheritors": [dict(r) for r in con.execute("SELECT * FROM sip_inheritors")]}, indent=2))
+        return 0
+    flagged = {r[0]: r[1] for r in con.execute(
+        "SELECT path, GROUP_CONCAT(rule || ':' || severity) FROM findings WHERE rule IN ('SIP-FLAG-OPS', "
+        "'FS-TMP-RACE', 'SIP-INHERITOR-WRITABLE', 'SIP-INHERITOR-INTERPRETER') GROUP BY path")}
+    shown = 0
+    for r in roots:
+        kids = edges.get(r, [])
+        if not kids and not a.all:
+            continue
+        shown += 1
+        print(ui.bold(_short(r)) + "  " + ui.dim("(rootless.install.heritable)"))
+
+        def walk(node, depth, seen):
+            for e in edges.get(node, []):
+                c = e["child_path"]
+                mark = ui.c(" ← " + flagged[c], "1;91") if c in flagged else ""
+                print("  " + "   " * depth + "└─ %s %s%s" % (_short(c, 90), ui.dim("[%s/%s]" % (e["kind"],
+                                                                                     e["confidence"])), mark))
+                if c not in seen and depth < 5:
+                    walk(c, depth + 1, seen | {c})
+        walk(r, 0, {r})
+    if not shown:
+        print("no heritable root spawns anything we could resolve (use --all to list roots, --low for weak edges)")
+    return 0
+
+
+def cmd_triggers(a) -> int:
+    from . import triggers
+    con = _open(a.db)
+    try:
+        info = triggers.auto(con, a.target, a.per) if a.auto else triggers.discover(con, a.target, deep=not a.fast)
+    except KeyError as exc:
+        print(exc)
+        return 1
+    if a.json:
+        print(json.dumps(info, indent=2, default=str))
+        return 0
+    print(ui.bold("triggers for ") + info["path"])
+    if not info["candidates"]:
+        print("  nothing found statically: run `sudo machawkeye watch -t 600` while using the Mac, then retry")
+    for c in info["candidates"]:
+        print("  %-10s %-9s %-6s %s" % (c["source"], c["confidence"], c["safety"], c["detail"]))
+        if c["cmd"]:
+            print("      " + ui.dim("$ " + c["cmd"]))
+    for t in info.get("tried", []):
+        print("  tried %-60s -> %s%s" % (t["cmd"], ui.c("STARTED TARGET", "1;92") if t["started_target"] else "no",
+                                         (" (" + t["error"] + ")") if t["error"] else ""))
+    return 0
+
+
+def cmd_watch(a) -> int:
+    from . import fstrace
+    con = _open(a.db)
+    print("[machawkeye] watching every exec/fork for %ds (Ctrl+C to stop early)... use the Mac normally: open apps, "
+          "install/update software, change settings" % a.seconds, file=sys.stderr)
+    res = fstrace.run_watch(a.seconds, a.dump)
+    if res.get("error"):
+        print("error: " + res["error"], file=sys.stderr)
+        return 1
+    n = fstrace.store_observations(con, res["observations"])
+    print("%d events, %d parent->child pairs stored" % (res["events"], n))
+    from . import sipgraph
+    g = sipgraph.build(con)
+    print("SIP graph rebuilt with observed edges: %d inheritors" % len(g["inheritors"]))
+    interesting = set(sipgraph.roots(con)) | {r[0] for r in con.execute("SELECT path FROM sip_inheritors")} | \
+        {r[0] for r in con.execute("SELECT path FROM findings WHERE severity IN ('critical','high')")}
+    hits = [o for o in res["observations"] if o["child"] in interesting or o["parent"] in interesting]
+    if hits:
+        print(ui.bold("observed around interesting binaries:"))
+        for o in hits[:80]:
+            print("  %s -> %s  (euid %s, %dx)  %s" % (_short(o["parent"], 60), _short(o["child"], 60), o.get("euid"),
+                                                       o["count"], ui.dim(o["args"][:120])))
+    return 0
+
+
 def cmd_serve(a) -> int:
     from .server import serve
     _open(a.db)
@@ -531,6 +627,31 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-save", action="store_true", help="do not store results / adjust severities")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("sipgraph", help="SIP inheritance graph: what SIP-heritable binaries spawn, recursively")
+    add_db(s)
+    s.add_argument("--root", help="only this heritable binary (path, substring or id)")
+    s.add_argument("--rebuild", action="store_true")
+    s.add_argument("--low", action="store_true", help="include low-confidence edges (helpers in linked frameworks)")
+    s.add_argument("--all", action="store_true", help="also list roots with no resolved children")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_sipgraph)
+
+    s = sub.add_parser("triggers", help="how a binary gets started (launchd, parents, XPC hosts, references)")
+    add_db(s)
+    s.add_argument("target", help="binary path, substring or id")
+    s.add_argument("--auto", action="store_true",
+                   help="try the safe candidates under eslogger and store the one that starts the target (sudo)")
+    s.add_argument("--per", type=int, default=12, help="seconds per candidate with --auto")
+    s.add_argument("--fast", action="store_true", help="skip scanning other binaries for references")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_triggers)
+
+    s = sub.add_parser("watch", help="record who starts what (eslogger exec/fork) for N seconds into the DB")
+    add_db(s)
+    s.add_argument("-t", "--seconds", type=int, default=300)
+    s.add_argument("--dump", help="save raw eslogger events")
+    s.set_defaults(fn=cmd_watch)
 
     s = sub.add_parser("fstrace", help="filesystem activity of any binary (eslogger), flags attacker-abusable ops")
     s.add_argument("path", help="executable to watch (its children are followed too)")
