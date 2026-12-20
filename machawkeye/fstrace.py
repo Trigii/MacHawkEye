@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -340,22 +341,27 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
             trig = {"cmd": trigger, "error": str(exc)}
     while time.time() - t0 < seconds and proc.poll() is None:
         time.sleep(0.2)
-    err = b""
-    if proc.poll() is not None:
-        err = proc.stderr.read() or b""
-    proc.terminate()
-    try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    t.join(2)
+    # SIGINT lets eslogger flush its (block-buffered, piped) stdout before exiting
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    t.join(3)
+    err = proc.stderr.read() or b"" if proc.stderr else b""
     res = parse(lines, target, seed)
     res["trigger"] = trig
     res["events_subscribed"] = events
     if state:
         res["probe_tmp"] = check_and_cleanup(state, res, who)
-    if err and not lines:
-        res["error"] = err.decode("utf-8", "replace")[-400:]
+    res["eslogger_stderr"] = err.decode("utf-8", "replace")[-400:]
+    if not lines and res["eslogger_stderr"].strip():
+        res["error"] = "eslogger: " + res["eslogger_stderr"].strip()
     return res
 
 

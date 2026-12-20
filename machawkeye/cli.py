@@ -379,6 +379,9 @@ def cmd_fstrace(a) -> int:
                           "children": res["children"], "probe_tmp": res.get("probe_tmp"),
                           "target_pids": res["target_pids"], "trigger": res.get("trigger")}, indent=2, default=str))
         return 0
+    print(ui.bold("events: ") + "%d from eslogger (%s)" % (res.get("events", 0), " ".join(res.get("events_subscribed", []))))
+    if res.get("eslogger_stderr", "").strip():
+        print(ui.dim("eslogger: " + res["eslogger_stderr"].strip()))
     print(ui.bold("target pids: ") + (", ".join(map(str, res["target_pids"])) or "none (did it run?)"))
     if res["children"]:
         print(ui.bold("children:"))
