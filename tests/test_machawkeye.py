@@ -1,0 +1,681 @@
+"""End-to-end tests on synthetic Mach-O files and a fake macOS filesystem.
+
+Run:  python3 -m unittest discover -s tests -v
+"""
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+
+import fakesys  # noqa: E402
+import machobuilder as mb  # noqa: E402
+from machawkeye import cli, db, diff, fstrace, macho, queries, report, rules, system, verify, views  # noqa: E402
+from machawkeye.scanner import ScanOptions, scan  # noqa: E402
+from machawkeye.server import make_server  # noqa: E402
+
+
+class MachOParserTest(unittest.TestCase):
+    def test_full_signature_roundtrip(self):
+        b = mb.build(dylibs=[("@rpath/Foo.dylib", "load"), ("/usr/lib/libz.dylib", "weak")],
+                     rpaths=["@executable_path/../Frameworks"],
+                     imports=["_xpc_connection_get_pid", "_system"], cstrings=["/tmp/x.log", "nothing"],
+                     selectors=["doThing:withReply:", "processIdentifier"],
+                     info_plist={"SMAuthorizedClients": ["identifier com.x"]}, team="TEAM123456",
+                     cs_flags=0x10000, entitlements={"com.apple.private.tcc.allow": ["kTCCServiceCamera"]},
+                     cms_cns=["Apple Root CA", "Developer ID Application: X (TEAM123456)"],
+                     launch_constraints=True, restrict=True, dyld_env=["DYLD_FRAMEWORK_PATH=/tmp"])
+        m = macho.parse_bytes(mb.fat(b, b))
+        self.assertTrue(m.is_fat)
+        self.assertEqual(len(m.slices), 2)
+        s = m.preferred
+        self.assertEqual(s.arch, "arm64")
+        self.assertEqual(s.filetype, macho.MH_EXECUTE)
+        self.assertEqual([(d.name, d.kind) for d in s.dylibs],
+                         [("@rpath/Foo.dylib", "load"), ("/usr/lib/libz.dylib", "weak")])
+        self.assertEqual(s.rpaths, ["@executable_path/../Frameworks"])
+        self.assertIn("_xpc_connection_get_pid", s.imports)
+        self.assertEqual(s.interesting_strings, ["/tmp/x.log"])
+        self.assertEqual(s.xpc_selectors, ["doThing:withReply:"])
+        self.assertEqual(s.objc_markers, ["processIdentifier"])
+        self.assertEqual(s.info_plist["SMAuthorizedClients"], ["identifier com.x"])
+        self.assertTrue(s.has_restrict_segment)
+        self.assertEqual(s.dyld_environment, ["DYLD_FRAMEWORK_PATH=/tmp"])
+        sig = s.signature
+        cd = sig.primary
+        self.assertEqual(cd.identifier, "com.test.bin")
+        self.assertEqual(cd.team_id, "TEAM123456")
+        self.assertIn("runtime", cd.flag_names)
+        self.assertEqual(len(cd.cdhash), 40)
+        self.assertEqual(sig.entitlements, {"com.apple.private.tcc.allow": ["kTCCServiceCamera"]})
+        self.assertEqual(sig.launch_constraints, {"self": {"ccat": 1}})
+        self.assertFalse(sig.is_adhoc)
+        self.assertIn("Developer ID Application: X (TEAM123456)", sig.certificates)
+
+    def test_sniff_and_garbage(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "bin")
+            with open(p, "wb") as fh:
+                fh.write(mb.build())
+            self.assertEqual(macho.sniff(p), macho.MH_EXECUTE)
+            q = os.path.join(d, "java.class")
+            with open(q, "wb") as fh:
+                fh.write(b"\xca\xfe\xba\xbe\x00\x00\x00\x34" + b"\x00" * 64)  # Java class, not fat
+            self.assertIsNone(macho.sniff(q))
+            with self.assertRaises(macho.MachOError):
+                macho.parse(q)
+            # truncated / corrupt files must not raise anything but MachOError
+            t = os.path.join(d, "trunc")
+            with open(t, "wb") as fh:
+                fh.write(mb.build()[:200])
+            try:
+                macho.parse(t)
+            except macho.MachOError:
+                pass
+        finally:
+            shutil.rmtree(d)
+
+    def test_der_entitlements(self):
+        inner = b"\x30\x0b\x0c\x06key.ab\x01\x01\xff"
+        dct = b"\xb0" + bytes([len(inner)]) + inner
+        der = b"\x70" + bytes([3 + len(dct)]) + b"\x02\x01\x01" + dct
+        self.assertEqual(macho.der_decode(der), {"key.ab": True})
+
+    def test_real_samples_if_present(self):
+        # Optional: real Developer ID signed binaries downloaded by CI/dev (not shipped in the repo)
+        p = os.environ.get("MHE_REAL_SAMPLE")
+        if not p or not os.path.exists(p):
+            self.skipTest("set MHE_REAL_SAMPLE to a real Mach-O to run")
+        m = macho.parse(p)
+        self.assertTrue(m.slices)
+
+
+class EndToEndTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_test_")
+        cls.root = os.path.join(cls.tmp, "fs")
+        os.makedirs(cls.root)
+        fakesys.build(cls.root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        cls.meta = scan(ScanOptions(roots=["/"], sysroot=cls.root, output=cls.db, as_uid=fakesys.ATTACKER_UID,
+                                    jobs=1, quiet=True))
+        cls.con = db.connect(cls.db)
+        rows = cls.con.execute("SELECT rule, path FROM findings").fetchall()
+        cls.found = {(r[0], r[1].replace(cls.root, "")) for r in rows}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def assertFinding(self, rule, path):
+        self.assertIn((rule, path), self.found, "missing %s on %s; have %s" % (rule, path, sorted(self.found)))
+
+    def test_expected_findings(self):
+        self.assertFinding("INJ-DYLIB-HIJACK", "/usr/libexec/tccdeputyd")
+        self.assertFinding("INJ-TASK-PORT", "/usr/bin/legacytool")
+        self.assertFinding("SIP-HERITABLE-SPAWN", "/usr/bin/sipper")
+        self.assertFinding("XPC-CLIENT-CHECK", "/Library/PrivilegedHelperTools/com.vendor.helper")
+        self.assertFinding("FS-LAUNCHD-WRITABLE", "/Library/PrivilegedHelperTools/com.vendor.helper")
+        self.assertFinding("FS-TMP-RACE", "/Library/PrivilegedHelperTools/com.vendor.helper")
+        self.assertFinding("FS-LAUNCHD-WRITABLE", "/Library/LaunchDaemons/com.vendor.updater.plist")
+        self.assertFinding("INJ-ELECTRON", "/Applications/Chat.app/Contents/MacOS/Chat")
+        self.assertFinding("INJ-DYLD-INSERT", "/Applications/Notes2.app/Contents/MacOS/Notes2")
+        if os.geteuid() == 0:  # creating a root-owned setuid file needs root
+            self.assertFinding("SUID-NONAPPLE", "/usr/local/bin/suidtool")
+        self.assertFinding("SANDBOX-EXCEPTIONS", "/Applications/Box.app/Contents/MacOS/Box")
+
+    def test_no_false_positives_on_hardened(self):
+        # legacytool has launch constraints: no relocation / no-LC finding
+        self.assertNotIn(("PLATFORM-NO-LAUNCH-CONSTRAINTS", "/usr/bin/legacytool"), self.found)
+        # absolute rpaths are not "relative" imports
+        self.assertNotIn(("INJ-RELOCATE-HIJACK", "/usr/libexec/tccdeputyd"), self.found)
+        # Chat has hardened runtime: no DYLD_INSERT finding
+        self.assertNotIn(("INJ-DYLD-INSERT", "/Applications/Chat.app/Contents/MacOS/Chat"), self.found)
+
+    def test_severities_and_context(self):
+        sev = dict(self.con.execute("SELECT rule || path, severity FROM findings").fetchall())
+        self.assertEqual(sev["XPC-CLIENT-CHECK" + self.root + "/Library/PrivilegedHelperTools/com.vendor.helper"],
+                         "critical")
+        b = views.binary(self.con, "Notes2")
+        self.assertIn("kTCCServiceSystemPolicyAllFiles", b["tcc_services"])
+        b = views.binary(self.con, "tccdeputyd")
+        self.assertTrue(b["run_as_root"])
+        self.assertEqual(b["mach_services"], "com.apple.tccdeputyd.xpc")
+        self.assertTrue(b["is_apple"])
+        chat = views.binary(self.con, "Chat.app")
+        self.assertEqual(chat["bundle_info"]["electron_fuses"]["RunAsNode"], "enabled")
+        self.assertEqual(chat["bundle_info"]["url_schemes"], ["chat"])
+
+    def test_all_saved_queries_run(self):
+        for q in queries.QUERIES:
+            with self.subTest(q=q["id"]):
+                db.query(self.con, q["sql"])
+        legacy = db.query(self.con, "SELECT path FROM executables WHERE privileged='High' AND injectable='High'")
+        self.assertTrue(legacy["rows"])
+
+    def test_reports(self):
+        for fmt in ("md", "html", "json", "sarif"):
+            out = report.render(self.con, fmt)
+            self.assertTrue(len(out) > 100, fmt)
+        sarif = json.loads(report.render(self.con, "sarif"))
+        self.assertTrue(sarif["runs"][0]["results"])
+        fid = self.con.execute("SELECT id FROM findings WHERE rule='XPC-CLIENT-CHECK'").fetchone()[0]
+        draft = report.bounty_draft(self.con, fid)
+        self.assertIn("Steps to reproduce", draft)
+        jid = self.con.execute("SELECT id FROM findings WHERE binary_id IS NULL").fetchone()[0]
+        self.assertIn("Writable launchd job", report.bounty_draft(self.con, jid))
+
+    def test_cli_commands(self):
+        for argv in (["overview", "-d", self.db], ["findings", "-d", self.db, "-v"], ["show", "-d", self.db, "helper"],
+                     ["ent", "-d", self.db, "*tcc*"], ["mach", "-d", self.db, "vendor"],
+                     ["query", "-d", self.db, "top-findings"], ["queries"], ["rules"]):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(argv), 0, argv)
+            self.assertTrue(buf.getvalue(), argv)
+
+    def test_shell(self):
+        from machawkeye.shell import Shell
+        sh = Shell(self.db)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            for line in ("overview", "findings high", "top 5", "use tccdeputyd", "dylibs", "ents", "back",
+                         "ents *rootless*", "q helpers", "filter root", "search Chat", "mach tcc",
+                         "SELECT COUNT(*) FROM binaries", "triage 1 investigating looks real"):
+                sh.onecmd(line)
+        out = buf.getvalue()
+        self.assertIn("Plugin.dylib", out)
+        self.assertNotIn("error:", out)
+        self.assertEqual(self.con.execute("SELECT status FROM findings WHERE id=1").fetchone()[0], "investigating")
+
+    def test_diff(self):
+        root2 = os.path.join(self.tmp, "fs2")
+        os.makedirs(root2)
+        fakesys.build(root2, variant=2)
+        db2 = os.path.join(self.tmp, "scan2.db")
+        scan(ScanOptions(roots=["/"], sysroot=root2, output=db2, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        # paths differ by sysroot prefix: compare root-relative by rewriting old paths
+        tmpdb = os.path.join(self.tmp, "scan1_rebased.db")
+        shutil.copy(self.db, tmpdb)
+        c = db.connect(tmpdb)
+        for t in ("binaries", "findings"):
+            c.execute("UPDATE %s SET path=replace(path, ?, ?)" % t, (self.root, root2))
+        c.commit()
+        c.close()
+        d = diff.diff(tmpdb, db2)
+        changed = [x for x in d["entitlement_changes"] if x["path"].endswith("Box")]
+        self.assertTrue(changed and "com.apple.private.tcc.manager" in changed[0]["added"])
+        self.assertEqual(changed[0]["weight"], 95)
+
+
+class ServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_srv_")
+        root = os.path.join(cls.tmp, "fs")
+        os.makedirs(root)
+        fakesys.build(root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=root, output=cls.db, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        cls.httpd, cls.app = make_server(cls.db, "127.0.0.1", 0)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def req(self, path, body=None, token=True, host=None):
+        r = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path),
+                                   data=json.dumps(body).encode() if body is not None else None)
+        if token:
+            r.add_header("X-MHE-Token", self.app.token)
+        if host:
+            r.add_header("Host", host)
+        try:
+            with urllib.request.urlopen(r) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def test_security_controls(self):
+        self.assertEqual(self.req("/api/overview", token=False)[0], 403)
+        self.assertEqual(self.req("/", host="attacker.example")[0], 403)
+        code, body = self.req("/api/query", {"sql": "DELETE FROM findings"})
+        self.assertEqual(code, 400)
+        self.assertIn(b"readonly", body)
+
+    def test_api(self):
+        code, body = self.req("/")
+        self.assertEqual(code, 200)
+        self.assertIn(self.app.token.encode(), body)
+        for p in ("/api/overview", "/api/findings?severity=critical,high", "/api/binaries?filter=root",
+                  "/api/binary?id=1", "/api/queries", "/api/rules", "/api/ent?pattern=*tcc*", "/api/mach?pattern=vendor",
+                  "/api/draft?id=1", "/api/report?format=html"):
+            code, _ = self.req(p)
+            self.assertEqual(code, 200, p)
+        code, body = self.req("/api/query", {"id": "top-findings"})
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(body)["rows"])
+        self.assertEqual(self.req("/api/triage", {"id": 1, "status": "confirmed"})[0], 200)
+        self.assertEqual(self.req("/api/triage", {"id": 1, "status": "<script>"})[0], 400)
+        code, body = self.req("/api/verify", {"id": 1})
+        self.assertEqual(code, 200, body)
+        v = json.loads(body)
+        self.assertIn(v["verdict"], ("confirmed", "refuted", "manual"))
+        self.assertTrue(v["checks"])
+        for p in ("/api/sipgraph", "/api/triggers?id=1"):
+            code, body = self.req(p)
+            self.assertEqual(code, 200, p + str(body))
+        code, body = self.req("/api/verification?id=1")
+        self.assertEqual(json.loads(body)["finding_id"], 1)
+        self.assertEqual(self.req("/api/verify", {"id": 999999})[0], 404)
+
+
+class DiscoveryTest(unittest.TestCase):
+    def test_prunes_noise_dirs(self):
+        from machawkeye.scanner import discover
+        root = tempfile.mkdtemp()
+        try:
+            exe = mb.build(filetype=2)
+            for rel in ("keep/tool", "node_modules/x/tool", ".venv/bin/tool",
+                        "Users/u/Library/CloudStorage/OneDrive/tool"):
+                fp = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
+                with open(fp, "wb") as fh:
+                    fh.write(exe)
+                os.chmod(fp, 0o755)
+            stats = {}
+            found = [p for kind, p, _ in discover([root], [os.path.join(root, "Users/u/Library/CloudStorage")],
+                                                  {2}, stats=stats) if kind == "macho"]
+            self.assertEqual(found, [os.path.join(root, "keep/tool")])
+            self.assertGreaterEqual(stats.get("pruned", 0), 3)
+        finally:
+            shutil.rmtree(root)
+
+
+class VerifyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_ver_")
+        cls.root = os.path.join(cls.tmp, "fs")
+        os.makedirs(cls.root)
+        fakesys.build(cls.root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=cls.root, output=cls.db, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        cls.con = db.connect(cls.db)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _one(self, rule, path_part=""):
+        rows = [f for f in verify.resolve_finding(self.con, rule) if path_part in f["path"]]
+        self.assertTrue(rows, "no %s finding" % rule)
+        return rows[0]
+
+    def test_task_port_platform_binary_needs_probe(self):
+        f = self._one("INJ-TASK-PORT", "legacytool")
+        v = verify.verify_finding(self.con, f)
+        st = {c.id: c.status for c in v.checks}
+        self.assertEqual(st["gta"], verify.CONFIRMED)
+        self.assertEqual(st["impact"], verify.CONFIRMED)
+        self.assertEqual(st["platform"], verify.WARN)
+        self.assertEqual(st["probe"], verify.MANUAL)
+        self.assertEqual(v.verdict, verify.MANUAL)
+        self.assertEqual(v.severity_after, rules.SEVERITY_ORDER[rules.SEVERITY_ORDER.index(v.severity_before) + 1])
+
+    def test_sip_heritable_checks(self):
+        f = self._one("SIP-HERITABLE-SPAWN", "sipper")
+        v = verify.verify_finding(self.con, f)
+        st = {c.id: c for c in v.checks}
+        self.assertEqual(st["spawn"].status, verify.CONFIRMED)
+        self.assertEqual(st["interpreters"].status, verify.CONFIRMED)
+        self.assertIn("PERL5OPT", st["interpreters"].detail)
+        self.assertEqual(st["paths"].status, verify.CONFIRMED)  # /tmp/sipper.pl can be squatted
+        self.assertEqual(st["trace"].status, verify.MANUAL)
+
+    def test_live_permission_rule_confirms_and_saves(self):
+        f = self._one("INJ-DYLIB-HIJACK", "tccdeputyd")
+        v = verify.verify_finding(self.con, f)
+        self.assertEqual(v.verdict, verify.CONFIRMED)
+        verify.save(self.con, v, {})
+        self.assertEqual(verify.latest(self.con, f["id"])["verdict"], verify.CONFIRMED)
+        self.assertIn("## Verification", report.bounty_draft(self.con, f["id"]))
+        self.assertEqual([x for x in views.findings(self.con) if x["id"] == f["id"]][0]["verdict"], "confirmed")
+
+    def test_removed_binary_is_refuted_and_severity_drops(self):
+        f = self._one("SIP-HERITABLE-SPAWN", "sipper")
+        src = f["path"]
+        os.rename(src, src + ".bak")
+        try:
+            v = verify.verify_finding(self.con, f)
+        finally:
+            os.rename(src + ".bak", src)
+        self.assertEqual(v.verdict, verify.REFUTED)
+        self.assertEqual(v.severity_after, "info")
+
+    def test_parse_eslogger_children(self):
+        tgt = "/usr/libexec/target"
+        lines = [
+            json.dumps({"process": {"executable": {"path": "/usr/libexec/launchd"}, "audit_token": {"pid": 1}},
+                        "event": {"exec": {"target": {"executable": {"path": tgt}, "audit_token": {"pid": 50}},
+                                           "args": [tgt]}}}),
+            json.dumps({"process": {"executable": {"path": tgt}, "audit_token": {"pid": 50}},
+                        "event": {"fork": {"child": {"audit_token": {"pid": 51}}}}}),
+            json.dumps({"process": {"executable": {"path": tgt}, "audit_token": {"pid": 51}, "ppid": 50},
+                        "event": {"exec": {"target": {"executable": {"path": "/bin/zsh"}, "audit_token": {"pid": 51}},
+                                           "args": ["/bin/zsh", "/tmp/x.sh"]}}}),
+            json.dumps({"process": {"executable": {"path": "/bin/ls"}, "audit_token": {"pid": 9}},
+                        "event": {"exec": {"target": {"executable": {"path": "/bin/ls"}}, "args": ["ls"]}}}),
+            "not json",
+        ]
+        res = verify.parse_eslogger(lines, tgt)
+        self.assertEqual([c["path"] for c in res["children"]], ["/bin/zsh"])
+        self.assertIn(50, res["target_pids"])
+
+    def test_cli_verify_json(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["verify", "-d", self.db, "INJ-TASK-PORT", "--all", "--json", "--no-save"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out and out[0]["rule"] == "INJ-TASK-PORT")
+
+
+class FsTraceTest(unittest.TestCase):
+    TGT = "/System/Library/PrivateFrameworks/X.framework/XPCServices/S.xpc/Contents/MacOS/S"
+
+    @staticmethod
+    def ev(exe, pid, kind, body, euid=0, ppid=1):
+        return json.dumps({"process": {"executable": {"path": exe}, "ppid": ppid,
+                                       "audit_token": {"pid": pid, "euid": euid, "ruid": euid}},
+                           "event": {kind: body}})
+
+    def lines(self):
+        T, ev = self.TGT, self.ev
+        return [
+            ev("/sbin/launchd", 1, "exec", {"target": {"executable": {"path": T}, "audit_token": {"pid": 70}}, "args": [T]}),
+            ev(T, 70, "open", {"file": {"path": "/tmp/.reserved"}, "fflag": 0x2 | 0x200}),            # write+creat
+            ev(T, 70, "open", {"file": {"path": "/tmp/safe"}, "fflag": 0x2 | 0x200 | 0x100}),         # +NOFOLLOW
+            ev(T, 70, "create", {"destination_type": 1,
+                                 "destination": {"new_path": {"dir": {"path": "/private/var/tmp"}, "filename": "m.log"}}}),
+            ev(T, 70, "rename", {"source": {"path": "/tmp/UpdateMetrics/Events/e1"}, "destination_type": 0,
+                                 "destination": {"existing_file": {"path": "/private/var/db/x"}}}),
+            ev(T, 70, "mmap", {"source": {"path": "/Users/Shared/plugin.dylib"}}),
+            ev(T, 70, "open", {"file": {"path": "/System/Library/foo"}, "fflag": 0x1}),
+            ev(T, 70, "fork", {"child": {"audit_token": {"pid": 71}}}),
+            ev(T, 71, "exec", {"target": {"executable": {"path": "/bin/zsh"}, "audit_token": {"pid": 71}},
+                               "args": ["/bin/zsh", "-c", "true"]}, ppid=70),
+            ev("/bin/zsh", 71, "open", {"file": {"path": "/tmp/child.txt"}, "fflag": 0x2}),
+            ev("/usr/bin/other", 99, "open", {"file": {"path": "/tmp/unrelated"}, "fflag": 0x2}),
+            "garbage",
+        ]
+
+    def test_parse_follows_tree(self):
+        res = fstrace.parse(self.lines(), self.TGT)
+        paths = {(r["op"], r["path"]) for r in res["fs"]}
+        self.assertIn(("open", "/tmp/.reserved"), paths)
+        self.assertIn(("create", "/private/var/tmp/m.log"), paths)
+        self.assertIn(("open", "/tmp/child.txt"), paths)          # child of the target
+        self.assertNotIn(("open", "/tmp/unrelated"), paths)       # other process
+        self.assertEqual([c["path"] for c in res["children"]], ["/bin/zsh"])
+        self.assertEqual(sorted(res["target_pids"]), [70, 71])
+        op = [r for r in res["fs"] if r.get("path") == "/tmp/safe"][0]
+        self.assertEqual(op["flags"], ["WRITE", "NOFOLLOW", "CREAT"])
+
+    def test_assess(self):
+        who = system.Principal(501, {20}, "attacker")
+        flagged = {r["path"]: r for r in fstrace.assess(fstrace.parse(self.lines(), self.TGT), who, True)}
+        self.assertEqual(flagged["/Users/Shared/plugin.dylib"]["severity"], "critical")
+        self.assertEqual(flagged["/tmp/.reserved"]["severity"], "high")
+        self.assertEqual(flagged["/tmp/safe"]["severity"], "low")
+        self.assertEqual(flagged["/private/var/db/x"]["severity"], "high")   # rename from attacker-controlled source
+        self.assertNotIn("/System/Library/foo", flagged)
+        unpriv = fstrace.parse([self.ev(self.TGT, 5, "open", {"file": {"path": "/tmp/a"}, "fflag": 2}, euid=501)],
+                               self.TGT, {5})
+        self.assertEqual(fstrace.assess(unpriv, who, False), [])
+
+    def test_probe_tmp_plant_detect_cleanup(self):
+        if not os.path.isdir("/tmp") or not os.access("/tmp", os.W_OK):
+            self.skipTest("/tmp not writable")
+        base = "/tmp/mhe-test-%d" % os.getpid()
+        who = system.Principal.for_uid(os.getuid())
+        targets = [base + "/sub/followed", base + "/untouched", "/tmp/a/XXXXXX", "/etc/notmp"]
+        self.assertEqual(fstrace.probe_candidates(targets), targets[:2])
+        state = fstrace.plant(targets, who)
+        try:
+            self.assertTrue(os.path.islink(targets[0]))
+            with open(targets[0], "a") as fh:  # "privileged process" writes through the link
+                fh.write("pwned\n")
+            activity = {"fs": [{"op": "open", "path": targets[0]}]}
+            res = {r["path"]: r for r in fstrace.check_and_cleanup(state, activity, who)}
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertTrue(res[targets[0]]["followed_symlink"])
+        self.assertFalse(res[targets[1]]["process_touched_path"])
+        self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
+        self.assertFalse(os.path.exists(state["canary_dir"]))
+
+    def test_probe_tmp_decoy_dir_written_by_root(self):
+        if os.getuid() != 0:
+            self.skipTest("needs root to model a root process writing into an attacker-owned dir")
+        base = "/tmp/mhe-decoy-%d" % os.getpid()
+        who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker")
+        state = fstrace.plant([base + "/metrics/events"], who)
+        try:
+            self.assertEqual(os.lstat(base).st_uid, fakesys.ATTACKER_UID)
+            with open(base + "/metrics/rootfile", "w") as fh:  # root trusts the attacker-owned directory
+                fh.write("x")
+            res = fstrace.check_and_cleanup(state, {"fs": []}, who)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertEqual(res[0]["wrote_into_decoy_dir"], [base + "/metrics/rootfile"])
+        self.assertFalse(os.path.lexists(base))
+
+    def test_static_rules(self):
+        f = {"path": "/usr/libexec/x", "entitlements": {"com.apple.rootless.install.heritable": True},
+             "interesting_strings": ["/tmp/.reserved", "/tmp/ticket-XXXXXX", "/tmp/"], "imports": {},
+             "signed": True, "hardened_runtime": True, "platform_binary": True}
+        tmp = [x for x in rules.evaluate(f) if x.rule == "FS-TMP-RACE"]
+        self.assertEqual(tmp[0].severity, "high")
+        self.assertEqual(tmp[0].evidence["predictable"], ["/tmp/.reserved"])
+        g = {"path": "/usr/bin/q", "entitlements": {"com.apple.security.get-task-allow": True,
+                                                    "com.apple.private.tcc.allow": ["kTCCServiceAccessibility"]},
+             "signed": True, "hardened_runtime": True, "platform_binary": True}
+        tp = [x for x in rules.evaluate(g) if x.rule == "INJ-TASK-PORT"]
+        self.assertEqual(tp[0].severity, "low")
+        g["platform_binary"] = False
+        self.assertNotEqual([x for x in rules.evaluate(g) if x.rule == "INJ-TASK-PORT"][0].severity, "low")
+
+
+class SipGraphTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_sip_")
+        cls.root = os.path.join(cls.tmp, "fs")
+        os.makedirs(cls.root)
+        fakesys.build(cls.root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=cls.root, output=cls.db, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        cls.con = db.connect(cls.db)
+        cls.r = lambda self, p: p.replace(self.root, "")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    PK = "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A/Resources/"
+
+    def edges(self):
+        return {(self.r(a), self.r(b), k) for a, b, k in
+                self.con.execute("SELECT parent_path, child_path, kind FROM spawn_edges")}
+
+    def findings(self, rule):
+        return {(self.r(p), sev) for p, sev in self.con.execute("SELECT path, severity FROM findings WHERE rule=?",
+                                                                 (rule,))}
+
+    def test_edges_and_negatives(self):
+        e = self.edges()
+        self.assertIn(("/usr/libexec/system_installd", self.PK + "shove", "name"), e)    # Floro parent -> helper
+        self.assertIn(("/usr/bin/sipper", "/usr/bin/perl", "path"), e)
+        self.assertFalse(any(c.endswith("unreferenced_tool") for _, c, _ in e))         # same framework, not named
+        sk = "/System/Library/PrivateFrameworks/StorageKitX.framework/Versions/A/Resources/"
+        self.assertIn((sk + "skxd", sk + "flagtool", "sibling"), e)
+        inh = {self.r(p) for (p,) in self.con.execute("SELECT path FROM sip_inheritors")}
+        self.assertEqual(inh, {self.PK + "shove", "/usr/bin/perl", sk + "flagtool"})
+        # weak (sibling) edge: the inherited finding is capped at medium until a trace confirms it
+        self.assertIn((sk + "flagtool", "medium"), self.findings("SIP-FLAG-OPS"))
+
+    def test_inherited_findings(self):
+        flag = self.findings("SIP-FLAG-OPS")
+        self.assertIn((self.PK + "shove", "high"), flag)
+        self.assertFalse(any(p == "/usr/bin/chflagger" for p, _ in flag))              # no SIP power
+        self.assertFalse(any(p.endswith("unreferenced_tool") for p, _ in flag))
+        self.assertIn(("/usr/bin/perl", "high"), self.findings("SIP-INHERITOR-INTERPRETER"))
+        ev = json.loads(self.con.execute("SELECT evidence FROM findings WHERE rule='SIP-FLAG-OPS' AND path LIKE '%shove'").fetchone()[0])
+        self.assertTrue(ev["inherited_from"]["root"].endswith("system_installd"))
+        self.assertIn("_chflags", ev["symlink_following_calls"])
+
+    def test_observed_edge_confirms(self):
+        from machawkeye import sipgraph
+        root = self.root + "/usr/libexec/system_installd"
+        tool = self.root + self.PK + "unreferenced_tool"
+        fstrace.store_observations(self.con, [{"parent": root, "child": tool, "args": tool + " --go", "euid": 0,
+                                               "chain": ["/sbin/launchd"], "count": 1}])
+        try:
+            g = sipgraph.build(self.con)
+            got = {(self.r(i["path"]), i["confidence"]) for i in g["inheritors"]}
+            self.assertIn((self.PK + "unreferenced_tool", "confirmed"), got)
+            self.assertIn((self.PK + "unreferenced_tool", "high"), self.findings("SIP-FLAG-OPS"))
+        finally:
+            self.con.execute("DELETE FROM exec_observations")
+            sipgraph.build(self.con)
+        self.assertFalse(any(p.endswith("unreferenced_tool") for p, _ in self.findings("SIP-FLAG-OPS")))
+
+    def test_triggers(self):
+        from machawkeye import triggers
+        t = triggers.discover(self.con, "system_installd")
+        refs = [c for c in t["candidates"] if c["source"] == "reference"]
+        self.assertTrue(any("/usr/sbin/installer" in c["detail"] and c["cmd"] == "/usr/sbin/installer -h"
+                            for c in refs), refs)
+        self.assertTrue(any(c["source"] == "launchd" and "com.apple.system_installd" in c["detail"]
+                            for c in t["candidates"]))
+        t2 = triggers.discover(self.con, "shove")
+        self.assertTrue(any(c["source"] == "parent" and "system_installd" in c["detail"] for c in t2["candidates"]))
+        nothing = triggers.discover(self.con, "chflagger")
+        self.assertFalse([c for c in nothing["candidates"] if c["source"] in ("parent", "launchd")])
+
+    def test_cli(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["sipgraph", "-d", self.db]), 0)
+            self.assertEqual(cli.main(["triggers", "-d", self.db, "shove"]), 0)
+        out = buf.getvalue()
+        self.assertIn("shove", out)
+        self.assertIn("SIP-FLAG-OPS", out)
+
+
+class FloroTraceTest(unittest.TestCase):
+    """Runtime side of the Floro pattern, from synthetic eslogger events + real symlinks on disk."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mhe_floro_")
+        self.apps = os.path.join(self.tmp, "Applications")            # attacker-writable (admin group in reality)
+        self.protected = os.path.join(self.tmp, "Library", "Application Support", "com.apple.TCC")
+        os.makedirs(self.apps)
+        os.makedirs(self.protected)
+        self.link = os.path.join(self.apps, "Install macOS Test.app")
+        os.symlink(self.protected, self.link)
+        if os.getuid() == 0:  # model the unprivileged attacker who planted the link
+            self.who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker")
+            os.lchown(self.link, fakesys.ATTACKER_UID, 20)
+        else:
+            self.who = system.Principal.for_uid(os.getuid())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def ev(self, exe, pid, kind, body, euid=0, ppid=1):
+        return json.dumps({"process": {"executable": {"path": exe}, "ppid": ppid,
+                                       "audit_token": {"pid": pid, "euid": euid}}, "event": {kind: body}})
+
+    def test_followed_symlink_setflags_is_critical(self):
+        shove = "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A/Resources/shove"
+        lines = [
+            self.ev("/usr/libexec/system_installd", 40, "exec",
+                    {"target": {"executable": {"path": shove}, "audit_token": {"pid": 41, "euid": 0}},
+                     "args": [shove, "--remove-restricted", self.link]}),
+            self.ev(shove, 41, "setflags", {"target": {"path": self.protected}, "flags": 0}),
+            self.ev(shove, 41, "setflags", {"target": {"path": "/System/Library/Foo"}, "flags": 0}),
+        ]
+        res = fstrace.parse(lines, shove)
+        self.assertEqual(res["parents"][0]["parent"], "/usr/libexec/system_installd")
+        flagged = fstrace.assess(res, self.who, True)
+        top = flagged[0]
+        self.assertEqual(top["severity"], "critical")
+        self.assertEqual(top["via_symlink"], self.link)
+        self.assertIn("followed attacker symlink", top["issue"])
+        sysf = [f for f in flagged if f["path"] == "/System/Library/Foo"][0]
+        self.assertEqual(sysf["severity"], "high")                       # SIP path, no attacker link involved
+
+    def test_no_symlink_no_critical(self):
+        os.unlink(self.link)
+        os.makedirs(self.link)                                            # a real dir, not a link
+        lines = [self.ev("/x/shove", 41, "setflags", {"target": {"path": self.protected}, "flags": 0})]
+        flagged = fstrace.assess(fstrace.parse(lines, "/x/shove"), self.who, True)
+        self.assertFalse([f for f in flagged if f["severity"] == "critical"])
+
+    def test_unprivileged_process_ignored(self):
+        lines = [self.ev("/x/tool", 9, "setflags", {"target": {"path": self.link}, "flags": 0}, euid=501)]
+        self.assertEqual(fstrace.assess(fstrace.parse(lines, "/x/tool", {9}), self.who, False), [])
+
+    def test_log_paths_and_exec_tree(self):
+        self.assertEqual(fstrace.log_paths(["moving '/Applications/Install macOS X.app' to /Library/Foo."]),
+                         ["/Applications/Install macOS X.app", "/Library/Foo"])
+        lines = [
+            self.ev("/sbin/launchd", 1, "exec", {"target": {"executable": {"path": "/usr/libexec/system_installd"},
+                                                            "audit_token": {"pid": 40, "euid": 0}}, "args": ["sid"]}),
+            self.ev("/usr/libexec/system_installd", 40, "fork", {"child": {"audit_token": {"pid": 41}}}),
+            self.ev("/usr/libexec/system_installd", 41, "exec", {"target": {"executable": {"path": "/x/shove"},
+                                                                            "audit_token": {"pid": 41, "euid": 0}},
+                                                                 "args": ["shove", "/a"]}, ppid=40),
+        ]
+        obs = {(o["parent"], o["child"]) for o in fstrace.parse_exec_tree(lines)}
+        self.assertIn(("/usr/libexec/system_installd", "/x/shove"), obs)
+        self.assertIn(("/sbin/launchd", "/usr/libexec/system_installd"), obs)
+
+
+class RulesUnitTest(unittest.TestCase):
+    def test_derive_prizes(self):
+        f = {"path": "/x", "entitlements": {"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"],
+                                             "com.apple.security.cs.disable-library-validation": True},
+             "hardened_runtime": True, "signed": True}
+        rules.derive(f)
+        self.assertTrue(f["lib_validation_off"])
+        self.assertFalse(f["dyld_env_allowed"])
+        self.assertEqual(f["prizes"][0]["cap"], "TCC Full Disk Access")
+
+    def test_rules_never_crash_on_minimal_facts(self):
+        f = {"path": "/x"}
+        self.assertEqual(rules.evaluate(f), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "machawkeye"
+version = "2.0.0"
+description = "macOS attack-surface & privilege-escalation hunter: entitlements, TCC, XPC, dylib hijacking, Electron, launchd"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "See repository"}
+classifiers = ["Operating System :: MacOS", "Topic :: Security", "Programming Language :: Python :: 3"]
+
+[project.scripts]
+machawkeye = "machawkeye.cli:main"
+
+[tool.setuptools]
+packages = ["machawkeye"]
+
+[tool.setuptools.package-data]
+machawkeye = ["web/*.html"]

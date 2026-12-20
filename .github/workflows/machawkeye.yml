@@ -1,0 +1,61 @@
+name: machawkeye
+on:
+  push:
+    paths: ["machawkeye/**", "tests/**", "mhe", ".github/workflows/machawkeye.yml"]
+  pull_request:
+jobs:
+  tests:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.12"]
+        include:
+          - os: macos-latest
+            python: "3.9"   # same version as the Xcode Command Line Tools python3
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Launcher works from the checkout
+        run: ./mhe --version && ./mhe scan --help | grep -q -- --system-only
+      - name: Unit + end-to-end tests (synthetic macOS filesystem, as non-root user)
+        run: python -m unittest discover -s tests -v
+      - name: End-to-end tests as root (root-owned / setuid fixtures)
+        run: sudo -E "$(which python)" -m unittest discover -s tests -v
+      - name: Real scan of macOS system binaries
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye scan /usr/libexec /usr/bin /usr/sbin /System/Applications /System/Library/PrivateFrameworks/PackageKit.framework -o ci.db -q -j 3
+          python -m machawkeye overview -d ci.db
+          python -m machawkeye findings -d ci.db -s high -n 30
+      - name: SIP inheritance graph and trigger discovery on real macOS
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye sipgraph -d ci.db | head -60
+          python -m machawkeye sipgraph -d ci.db --root system_installd
+          sqlite3 ci.db "select path from binaries where path like '%PackageKit%' or path like '%system_installd%' or path like '%shove%'" | head -40
+          python -m machawkeye triggers -d ci.db system_installd | head -30
+          python -m machawkeye findings -d ci.db -r 'SIP-*' -n 20 || true
+      - name: Global exec watch (system processes are visible to ES on hosted runners)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          sudo -E "$(which python)" -m machawkeye watch -d ci.db -t 20
+          sqlite3 ci.db "SELECT parent_path, child_path, count FROM exec_observations ORDER BY count DESC LIMIT 15"
+      - name: Cross-check signature parser against codesign
+        if: runner.os == 'macOS'
+        run: python tests/verify_codesign.py ci.db 60
+      - name: Verify findings live (codesign cross-check, task_for_pid probe as the runner user)
+        if: runner.os == 'macOS'
+        run: |
+          sudo -E "$(which python)" -m machawkeye.verify --probe-task --spawn /usr/bin/true
+          sudo -E "$(which python)" -m machawkeye verify -d ci.db -s high -n 15 --probe
+          python -m machawkeye report -d ci.db --finding "$(sqlite3 ci.db 'SELECT finding_id FROM verifications LIMIT 1')" | sed -n '/## Verification/,/## Steps/p'
+      - name: eslogger smoke test (hosted runners do not deliver ES events for CI processes; real tests need a Mac)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          sudo -E "$(which python)" -m machawkeye fstrace /bin/zsh -t 6 --privileged \
+            --trigger-cmd "/bin/zsh -c 'echo hi > /tmp/mhe_ci_probe; cat /tmp/mhe_ci_probe'"

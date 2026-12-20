@@ -1,0 +1,464 @@
+"""Scan orchestration: discovery -> parallel static analysis -> system context
+join -> rules -> SQLite."""
+from __future__ import annotations
+
+import os
+import stat
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+from . import __version__, db, macho, rules, system
+from .analyzer import analyze_file
+from .bundles import bundle_info, enclosing_bundle
+
+DEFAULT_EXCLUDES = [
+    "/System/Volumes", "/dev", "/proc", "/sys", "/Volumes", "/private/var/vm", "/private/var/folders",
+    "/.Spotlight-V100", "/.fseventsd", "/cores", "/private/var/db/uuidtext", "/private/var/db/diagnostics",
+    "/Library/Developer/CoreSimulator", "/System/Library/Caches", "/Library/Caches", "/private/var/db/dyld",
+    "/System/Library/AssetsV2", "/private/var/MobileSoftwareUpdate",
+]
+HELPER_DIR = "/Library/PrivilegedHelperTools"
+INTERESTING_TYPES_DEFAULT = {macho.MH_EXECUTE}
+INTERESTING_TYPES_ALL = {macho.MH_EXECUTE, macho.MH_DYLIB, macho.MH_BUNDLE, macho.MH_KEXT_BUNDLE}
+
+
+@dataclass
+class ScanOptions:
+    roots: List[str] = field(default_factory=lambda: ["/"])
+    as_uid: Optional[int] = None  # model this uid as the attacker (default: invoking user)
+    sysroot: str = "/"   # analyse a mounted / copied macOS filesystem instead of the live system
+    output: str = "machawkeye.db"
+    excludes: List[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
+    include_libraries: bool = False
+    jobs: int = max(1, (os.cpu_count() or 2) - 1)
+    tcc_dbs: List[str] = field(default_factory=list)
+    auth_db: Optional[str] = None
+    trust_cache: bool = False
+    processes: bool = True
+    launchd: bool = True
+    quiet: bool = False
+    limit: Optional[int] = None
+    system_only: bool = False      # only OS / apps / daemons locations, skip user homes
+    include_home_noise: bool = False  # do not prune CloudStorage, caches, containers... in homes
+    disabled_rules: List[str] = field(default_factory=list)
+
+
+# Directory *names* pruned anywhere (huge, never hold system attack surface)
+DEFAULT_EXCLUDE_NAMES = {"node_modules", ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", ".tox", ".Trash",
+                         ".cache", ".npm", ".gradle", ".cargo", ".rustup", ".pyenv", ".nvm", "DerivedData",
+                         ".DocumentRevisions-V100", ".MobileBackups", "Backups.backupdb"}
+# Paths relative to every home directory that are pruned
+HOME_EXCLUDES = ["Library/CloudStorage", "Library/Mobile Documents", "Library/Caches", "Library/Group Containers",
+                 "Library/Containers", "Library/Developer", "Library/Logs", "Library/Metadata", "Library/Mail",
+                 "Library/Messages", "Library/Photos", "Pictures", "Music", "Movies", "Library/Application Support/MobileSync"]
+# --system-only roots: where the OS, apps, daemons and helpers live
+SYSTEM_ROOTS = ["/Applications", "/System/Applications", "/System/Library", "/System/Cryptexes", "/Library", "/usr",
+                "/bin", "/sbin", "/opt", "/private/etc", "/private/var/db/com.apple.xpc.roleaccountd.staging"]
+SF_DATALESS = 0x40000000   # macOS: file content lives in the cloud (reading it triggers a download)
+
+
+def home_excludes(sysroot: str = "/") -> List[str]:
+    users = system.rooted(sysroot, "/Users")
+    homes = []
+    if os.path.isdir(users):
+        homes = [os.path.join(users, u) for u in os.listdir(users)]
+    homes.append(os.path.expanduser("~"))
+    return [os.path.join(h, rel) for h in set(homes) for rel in HOME_EXCLUDES]
+
+
+def _fmt_dur(sec: float) -> str:
+    sec = int(sec)
+    return "%dm%02ds" % (sec // 60, sec % 60) if sec >= 60 else "%ds" % sec
+
+
+class Progress:
+    def __init__(self, quiet: bool):
+        self.quiet = quiet
+        self.last = 0.0
+        self.tty = sys.stderr.isatty()
+        self.phase = ""
+        self.phase_start = time.time()
+        self.t0 = time.time()
+
+    def start(self, phase: str, msg: str = "") -> None:
+        self.phase, self.phase_start = phase, time.time()
+        self.log("[%s] %s" % (phase, msg) if msg else "[%s]" % phase)
+
+    def log(self, msg: str) -> None:
+        if not self.quiet:
+            sys.stderr.write(("\r\033[K" if self.tty else "") + "[machawkeye] %s\n" % msg)
+            sys.stderr.flush()
+
+    def tick(self, msg: str, force: bool = False, done: int = 0, total: int = 0) -> None:
+        if self.quiet:
+            return
+        now = time.time()
+        interval = 0.25 if self.tty else 10.0
+        if not (force or now - self.last > interval):
+            return
+        self.last = now
+        el = now - self.phase_start
+        extra = "elapsed %s" % _fmt_dur(el)
+        if total and done:
+            rate = done / max(el, 1e-6)
+            extra += ", %d/%d (%d%%), %.0f/s, ETA %s" % (done, total, 100 * done // total, rate,
+                                                         _fmt_dur((total - done) / max(rate, 1e-6)))
+        line = "[%s] %s | %s" % (self.phase, msg, extra)
+        width = 200
+        try:
+            width = os.get_terminal_size(2).columns - 2
+        except OSError:
+            pass
+        if self.tty:
+            sys.stderr.write("\r\033[K[machawkeye] " + line[: max(40, width - 14)])
+        else:
+            sys.stderr.write("[machawkeye] " + line + "\n")
+        sys.stderr.flush()
+
+
+def discover(roots: Iterable[str], excludes: Iterable[str], types: Set[int],
+             progress: Optional[Progress] = None, limit: Optional[int] = None,
+             exclude_names: Iterable[str] = DEFAULT_EXCLUDE_NAMES, stats: Optional[Dict[str, int]] = None):
+    """Yield ("macho", path, filetype) and ("script", path, interpreter).
+
+    Iterative os.scandir walk (one stat per entry), no symlink following, prunes
+    excluded paths/names and never opens cloud-only (dataless) files.
+    """
+    excl = {os.path.normpath(e) for e in excludes}
+    names = set(exclude_names)
+    st_ = stats if stats is not None else {}
+    st_.update(files=0, dirs=0, candidates=0, skipped_cloud=0, pruned=0)
+    want_libs_all = types is INTERESTING_TYPES_ALL
+    for root in roots:
+        root = os.path.abspath(root)
+        if os.path.isfile(root):
+            ft = macho.sniff(root)
+            if ft is not None:
+                yield ("macho", root, ft)
+            continue
+        stack = [root]
+        while stack:
+            d = stack.pop()
+            st_["dirs"] += 1
+            in_macos_dir = d.endswith("/Contents/MacOS")
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                subdirs = []
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            if e.name in names or e.path in excl:
+                                st_["pruned"] += 1
+                                continue
+                            subdirs.append(e.path)
+                            continue
+                        if not e.is_file(follow_symlinks=False):
+                            continue
+                        st_["files"] += 1
+                        if progress and st_["files"] % 5000 == 0:
+                            progress.tick("%d files, %d dirs, %d Mach-O candidates, in %s"
+                                          % (st_["files"], st_["dirs"], st_["candidates"], d))
+                        fst = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if fst.st_size < 64:
+                        continue
+                    executable = bool(fst.st_mode & 0o111)
+                    want_libs = want_libs_all and e.name.endswith((".dylib", ".so", ".bundle"))
+                    if not (executable or in_macos_dir or want_libs):
+                        continue
+                    if getattr(fst, "st_flags", 0) & SF_DATALESS:
+                        st_["skipped_cloud"] += 1
+                        continue
+                    ft = macho.sniff(e.path)
+                    if ft is not None:
+                        if ft in types:
+                            st_["candidates"] += 1
+                            yield ("macho", e.path, ft)
+                            if limit and st_["candidates"] >= limit:
+                                return
+                    elif executable:
+                        try:
+                            with open(e.path, "rb") as fh:
+                                head = fh.read(128)
+                        except OSError:
+                            continue
+                        if head.startswith(b"#!"):
+                            yield ("script", e.path, head[2:].split(b"\n")[0].strip().decode("utf-8", "replace"))
+                stack.extend(reversed(sorted(subdirs)))
+
+
+def _worker(args):
+    path, principal, sysroot = args
+    try:
+        return analyze_file(path, principal, sysroot)
+    except Exception as exc:  # never kill the pool
+        return {"path": path, "errors": ["analyze: %r" % exc]}
+
+
+def collect_context(opts: ScanOptions, progress: Progress) -> system.SystemContext:
+    who = system.Principal.for_uid(opts.as_uid) if opts.as_uid is not None else system.Principal.current()
+    ctx = system.SystemContext(principal=who)
+    progress.start("1/4 context", "processes, TCC, auth.db, launchd")
+    progress.log("modelling attacker as user '%s' (uid %d)" % (ctx.principal.name, ctx.principal.uid))
+    live = opts.sysroot in ("", "/")
+    ctx.os = system.os_info() if live else _offline_os(opts.sysroot)
+    if opts.processes and live:
+        ctx.processes = system.running_processes()
+        progress.log("running processes: %d unique executables" % len(ctx.processes))
+    dbs = [(p, "custom") for p in opts.tcc_dbs] or system.default_tcc_dbs(opts.sysroot)
+    ctx.tcc_rows = system.read_tcc(dbs, ctx.warnings)
+    ctx.tcc = system.tcc_granted(ctx.tcc_rows)
+    progress.log("TCC: %d rows, %d clients with grants" % (len(ctx.tcc_rows), len(ctx.tcc)))
+    ctx.auth_rules = system.read_auth_db(opts.auth_db or system.rooted(opts.sysroot, "/var/db/auth.db"),
+                                         ctx.warnings)
+    if opts.launchd:
+        ctx.launchd = system.discover_launchd(ctx.principal, (), opts.sysroot)
+        progress.log("launchd jobs: %d" % len(ctx.launchd))
+    if opts.trust_cache and live:
+        ctx.trust_cache = system.read_trust_caches(ctx.warnings)
+        progress.log("trust cache entries: %d" % len(ctx.trust_cache))
+    return ctx
+
+
+def _offline_os(sysroot: str) -> Dict[str, str]:
+    import plistlib
+    info = {"platform": "darwin (offline: %s)" % sysroot}
+    p = system.rooted(sysroot, "/System/Library/CoreServices/SystemVersion.plist")
+    try:
+        with open(p, "rb") as fh:
+            sv = plistlib.load(fh)
+        info.update(product=sv.get("ProductName", ""), version=sv.get("ProductVersion", ""),
+                    build=sv.get("ProductBuildVersion", ""))
+    except Exception:
+        pass
+    return info
+
+
+def enrich(f: Dict[str, Any], ctx: system.SystemContext, jobs_by_prog: Dict[str, List[Dict[str, Any]]],
+           helper_dir: str = HELPER_DIR) -> None:
+    path, real = f["path"], f.get("realpath") or f["path"]
+    jobs = jobs_by_prog.get(real, []) + [j for j in jobs_by_prog.get(path, []) if path != real]
+    f["launchd_jobs"] = jobs
+    f["is_daemon"] = any("daemon" in j["domain"] for j in jobs)
+    mach = []
+    for j in jobs:
+        mach.extend(j["mach_services"])
+    procs = ctx.processes.get(real, []) or ctx.processes.get(path, [])
+    f["running"] = procs
+    f["is_helper_tool"] = path.startswith(helper_dir + "/") or "/Contents/Library/LaunchServices/" in path
+    root_reason = ""
+    if any(j["user"] == "root" for j in jobs):
+        root_reason = "launchd job runs as root"
+    elif any(p["user"] == "root" for p in procs):
+        root_reason = "running as root"
+    elif path.startswith(helper_dir + "/"):
+        root_reason = "privileged helper tool"
+    f["run_as_root"] = bool(root_reason)
+    f["root_reason"] = root_reason
+    b = f.get("bundle") or ""
+    binfo = bundle_info(b) if b else {}
+    f["bundle_info"] = binfo
+    f["is_bundle_main"] = bool(binfo and binfo.get("executable")
+                               and os.path.basename(path) == binfo["executable"]
+                               and os.path.dirname(path) in (os.path.join(b, "Contents", "MacOS"), b))
+    if b.endswith(".xpc") and f["is_bundle_main"] and binfo.get("bundle_id"):
+        mach.append(binfo["bundle_id"] + " (app-scoped XPC service)")
+    f["mach_services"] = sorted(set(mach))
+    ids = {x for x in (f.get("identifier"), binfo.get("bundle_id") if f["is_bundle_main"] else None) if x}
+    grants = []
+    for cid in ids:
+        grants.extend(ctx.tcc.get(cid, []))
+    grants.extend(g for g in ctx.tcc.get(path, []) + ctx.tcc.get(real, []) if g.get("client_type") == 1)
+    f["tcc_grants"] = grants
+    tc = [ctx.trust_cache[h] for h in f.get("cdhashes") or [] if h in ctx.trust_cache]
+    f["in_trust_cache"] = bool(tc)
+    f["trust_cache_category"] = tc[0] if tc else None
+    f["auth_rules"] = [r for r in ctx.auth_rules if any(r["name"].startswith(i + ".") for i in ids)]
+
+
+def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+    progress = Progress(opts.quiet)
+    t0 = time.time()
+    ctx = collect_context(opts, progress)
+    for w in ctx.warnings:
+        progress.log("WARNING: " + w)
+
+    types = INTERESTING_TYPES_ALL if opts.include_libraries else INTERESTING_TYPES_DEFAULT
+    offline = opts.sysroot not in ("", "/")
+    full = opts.roots == ["/"] or opts.system_only
+    if offline:
+        opts.excludes = [system.rooted(opts.sysroot, e) for e in opts.excludes]
+    if opts.system_only and opts.roots == ["/"]:
+        roots = [system.rooted(opts.sysroot, r) for r in SYSTEM_ROOTS]
+        users = system.rooted(opts.sysroot, "/Users")
+        if os.path.isdir(users):
+            roots += [os.path.join(users, u, "Applications") for u in os.listdir(users)]
+        opts.roots = [r for r in roots if os.path.isdir(r)]
+    elif offline and opts.roots == ["/"]:
+        opts.roots = [opts.sysroot]
+    excludes = list(opts.excludes)
+    if not opts.include_home_noise:
+        excludes += home_excludes(opts.sysroot)
+    targets: Dict[str, int] = {}
+    scripts: Dict[str, str] = {}
+    dstats: Dict[str, int] = {}
+    progress.start("2/4 discovery", "walking %s (skipping caches, cloud storage, venvs, node_modules...)"
+                   % ", ".join(opts.roots[:6]) + (" +%d more" % (len(opts.roots) - 6) if len(opts.roots) > 6 else ""))
+    for kind, p, extra in discover(opts.roots, excludes, types, progress, opts.limit, stats=dstats):
+        if kind == "macho":
+            targets[p] = extra
+        else:
+            scripts[p] = extra
+    # always include privileged entry points, even outside the requested roots
+    extra_paths = [j["program"] for j in ctx.launchd if j.get("program", "").startswith("/")]
+    extra_paths += list(ctx.processes.keys())
+    helper_dir = system.rooted(opts.sysroot, HELPER_DIR)
+    full = full or [os.path.abspath(r) for r in opts.roots] == [os.path.abspath(opts.sysroot)]
+    if os.path.isdir(helper_dir):
+        extra_paths += [os.path.join(helper_dir, x) for x in os.listdir(helper_dir)]
+    if full:
+        for p in extra_paths:
+            if p not in targets and os.path.isfile(p):
+                ft = macho.sniff(p)
+                if ft is not None:
+                    targets[p] = ft
+    progress.log("discovery done in %s: %d files, %d Mach-O targets, %d scripts, %d dirs pruned%s"
+                 % (_fmt_dur(time.time() - progress.phase_start), dstats.get("files", 0), len(targets), len(scripts),
+                    dstats.get("pruned", 0), (", %d cloud-only files not downloaded" % dstats["skipped_cloud"])
+                    if dstats.get("skipped_cloud") else ""))
+    progress.start("3/4 analysis", "%d binaries with %d workers" % (len(targets), opts.jobs))
+
+    results: List[Dict[str, Any]] = _analyze_all(list(targets), ctx.principal, opts, progress)
+
+    # bundles + embedded launchd jobs (SMAppService / SMJobBless)
+    bundles: Dict[str, Dict[str, Any]] = {}
+    for f in results:
+        if f.get("bundle"):
+            bundles.setdefault(f["bundle"], bundle_info(f["bundle"]))
+    extra_jobs = []
+    for b, info in list(bundles.items()):
+        for plist, domain in info.get("embedded_launchd") or []:
+            extra_jobs.append((plist, domain, b))
+    if extra_jobs:
+        for plist, domain, b in extra_jobs:
+            j = system.parse_launchd_plist(plist, domain, ctx.principal, b, opts.sysroot)
+            if j:
+                ctx.launchd.append(j)
+        missing = [j["program"] for j in ctx.launchd if j["program"].startswith("/")
+                   and j["program"] not in targets and os.path.isfile(j["program"])
+                   and macho.sniff(j["program"]) is not None]
+        if missing:
+            results += _analyze_all(missing, ctx.principal, opts, progress)
+
+    jobs_by_prog: Dict[str, List[Dict[str, Any]]] = {}
+    for j in ctx.launchd:
+        if j["program"]:
+            jobs_by_prog.setdefault(os.path.realpath(j["program"]), []).append(j)
+            jobs_by_prog.setdefault(j["program"], []).append(j)
+    for k in list(jobs_by_prog):  # de-dup lists that got the same job twice
+        seen, uniq = set(), []
+        for j in jobs_by_prog[k]:
+            if id(j) not in seen:
+                seen.add(id(j))
+                uniq.append(j)
+        jobs_by_prog[k] = uniq
+
+    progress.log("analysis done in %s" % _fmt_dur(time.time() - progress.phase_start))
+    progress.start("4/4 rules", "joining context, evaluating %d rules, writing %s" % (len(rules.RULES), opts.output))
+    con = db.init(opts.output)
+    counts = {s: 0 for s in rules.SEVERITY_ORDER}
+    id_by_real: Dict[str, int] = {}
+    for i, f in enumerate(results):
+        if "filetype" not in f:
+            continue
+        enrich(f, ctx, jobs_by_prog, helper_dir)
+        findings = rules.evaluate(f, opts.disabled_rules)
+        rules.summarize(f, findings)
+        for x in findings:
+            counts[x.severity] += 1
+        bid = db.insert_binary(con, f, [x.to_dict() for x in findings])
+        id_by_real[f.get("realpath") or f["path"]] = bid
+        id_by_real.setdefault(f["path"], bid)
+        if i % 200 == 0:
+            progress.tick("rules + storage", done=i + 1, total=len(results))
+    for b in bundles.values():
+        db.insert_bundle(con, b)
+    for j in ctx.launchd:
+        bid = id_by_real.get(os.path.realpath(j["program"])) if j["program"] else None
+        db.insert_job(con, j, bid)
+        if bid is None and "FS-LAUNCHD-WRITABLE" not in opts.disabled_rules:
+            jf = rules.evaluate_job(j)
+            for x in jf:
+                counts[x.severity] += 1
+            db.insert_findings(con, None, j["plist_path"], [x.to_dict() for x in jf])
+    for r in ctx.tcc_rows:
+        bid = id_by_real.get(r["client"]) if r["client_type"] == 1 else None
+        con.execute("INSERT INTO tcc VALUES (?,?,?,?,?,?,?)",
+                    (r["client"], r["client_type"], r["service"], r["auth_value"], r["indirect"], r["db"], bid))
+    for p, procs in ctx.processes.items():
+        for pr in procs:
+            con.execute("INSERT INTO processes VALUES (?,?,?,?)", (pr["pid"], pr["user"], p, id_by_real.get(p)))
+    con.executemany("INSERT INTO auth_rules VALUES (?,?,?,?)",
+                    [(r["name"], r["class"], r["group"], r["comment"]) for r in ctx.auth_rules])
+    referenced = {a for j in ctx.launchd for a in j["program_args"] if a.startswith("/")}
+    for p in set(scripts) | {r for r in referenced if r in scripts or r.endswith((".sh", ".py", ".pl", ".rb"))}:
+        if not os.path.isfile(p):
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        w, why = system.can_write_file(p, ctx.principal)
+        con.execute("INSERT OR REPLACE INTO scripts VALUES (?,?,?,?,?,?)",
+                    (p, scripts.get(p, ""), system.owner_name(st.st_uid), oct(stat.S_IMODE(st.st_mode)), int(w), why))
+    try:
+        from . import sipgraph
+        g = sipgraph.build(con, sysroot=opts.sysroot)
+        progress.log("SIP inheritance graph: %d heritable roots, %d inheritors, %d inherited findings"
+                     % (len(g["roots"]), len(g["inheritors"]), len(g["findings"])))
+        counts = {k: 0 for k in counts}
+        for sev, n in con.execute("SELECT severity, COUNT(*) FROM findings GROUP BY severity"):
+            counts[sev] = n
+    except Exception as exc:  # never lose a scan because of the graph
+        ctx.warnings.append("sip graph: %s" % exc)
+    elapsed = time.time() - t0
+    meta = {"tool_version": __version__, "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
+            "elapsed_seconds": round(elapsed, 1), "roots": opts.roots, "principal": ctx.principal.name,
+            "principal_uid": ctx.principal.uid, "ran_as_uid": os.getuid(), "os": ctx.os,
+            "warnings": ctx.warnings, "binaries": len([r for r in results if "filetype" in r]),
+            "findings": counts, "launchd_jobs": len(ctx.launchd), "tcc_rows": len(ctx.tcc_rows),
+            "include_libraries": opts.include_libraries, "sysroot": opts.sysroot}
+    for k, v in meta.items():
+        db.set_meta(con, k, v)
+    con.commit()
+    con.close()
+    progress.log("scan finished in %.1fs: %d binaries, findings %s -> %s"
+                 % (elapsed, meta["binaries"], counts, opts.output))
+    return meta
+
+
+def _analyze_all(paths: List[str], principal, opts: ScanOptions, progress: Progress) -> List[Dict[str, Any]]:
+    results: List[Dict[str, Any]] = []
+    total = len(paths)
+    if opts.jobs <= 1 or total < 50:
+        for i, p in enumerate(paths):
+            results.append(_worker((p, principal, opts.sysroot)))
+            progress.tick(os.path.basename(p), done=i + 1, total=total)
+        return results
+    with ProcessPoolExecutor(max_workers=opts.jobs) as ex:
+        futs = [ex.submit(_worker, (p, principal, opts.sysroot)) for p in paths]
+        for i, fut in enumerate(as_completed(futs)):
+            try:
+                r = fut.result()
+            except Exception:
+                continue
+            results.append(r)
+            progress.tick(os.path.basename(r.get("path", "")), done=i + 1, total=total)
+    return results
