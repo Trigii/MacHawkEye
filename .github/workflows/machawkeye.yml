@@ -35,6 +35,7 @@ jobs:
         run: |
           python -m machawkeye sipgraph -d ci.db | head -60
           python -m machawkeye sipgraph -d ci.db --root system_installd
+          sqlite3 ci.db "select path from binaries where path like '%PackageKit%' or path like '%system_installd%' or path like '%shove%'" | head -40
           python -m machawkeye triggers -d ci.db system_installd | head -30
           python -m machawkeye findings -d ci.db -r 'SIP-*' -n 20 || true
       - name: Global exec watch (system processes are visible to ES on hosted runners)

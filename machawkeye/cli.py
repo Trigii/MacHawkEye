@@ -447,7 +447,26 @@ def cmd_sipgraph(a) -> int:
         walk(r, 0, {r})
     if not shown:
         print("no heritable root spawns anything we could resolve (use --all to list roots, --low for weak edges)")
+        if a.root:
+            _explain_root(con, roots[0])
     return 0
+
+
+def _explain_root(con, path) -> None:
+    """Say why a root has no children: not heritable, not scanned, no helpers next to it..."""
+    from . import sipgraph
+    row = con.execute("SELECT id FROM binaries WHERE path=?", (path,)).fetchone()
+    if not row:
+        print(ui.dim("  %s is not in the database (scan it, e.g. scan --paths %s)" % (path, os.path.dirname(path))))
+        return
+    heritable = path in set(sipgraph.roots(con))
+    own = sipgraph._container(path)
+    helpers = [r[0] for r in con.execute("SELECT path FROM binaries WHERE path LIKE ? AND path != ?",
+                                         (own + "/%", path))] if own else []
+    print(ui.dim("  resolved: %s" % path))
+    print(ui.dim("  rootless.install.heritable: %s" % ("yes" if heritable else "no (not a SIP-heritable root)")))
+    print(ui.dim("  container: %s, other executables scanned in it: %d%s" % (
+        own or "-", len(helpers), (" (" + ", ".join(os.path.basename(h) for h in helpers[:8]) + ")") if helpers else "")))
 
 
 def cmd_triggers(a) -> int:
