@@ -332,7 +332,8 @@ def cmd_shell(a) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="machawkeye", description="macOS attack-surface & privilege escalation hunter")
-    p.add_argument("--version", action="version", version="machawkeye " + __version__)
+    p.add_argument("--version", action="version",
+                   version="machawkeye %s (%s)" % (__version__, os.path.dirname(os.path.abspath(__file__))))
     sub = p.add_subparsers(dest="cmd")
 
     def add_db(sp):

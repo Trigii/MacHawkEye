@@ -24,9 +24,16 @@ Python 3.8+ and **no third-party dependencies** (the Python shipped with the Xco
 
 ```bash
 git clone https://github.com/Trigii/MacHawkEye && cd MacHawkEye
-python3 -m machawkeye --help          # run from the checkout
-# or
-pip3 install .  &&  machawkeye --help
+sudo ./mhe scan --system-only --serve   # recommended: runs the checkout directly, always up to date after git pull
+```
+
+`./mhe` needs no install and works the same with `sudo`. If you prefer a `machawkeye` command on your PATH, install it
+**editable** so `git pull` keeps it current (`pip3 install .` makes a frozen copy that will not see updates):
+
+```bash
+python3 -m pip install --user --upgrade pip   # the Command Line Tools pip is too old for editable installs
+python3 -m pip install --user -e .
+machawkeye --version                          # prints the folder it runs from; it must be this checkout
 ```
 
 For full coverage give your terminal **Full Disk Access** (to read the TCC databases) and run with `sudo` if you want

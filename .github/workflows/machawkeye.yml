@@ -1,19 +1,25 @@
 name: machawkeye
 on:
   push:
-    paths: ["machawkeye/**", "tests/**", ".github/workflows/machawkeye.yml"]
+    paths: ["machawkeye/**", "tests/**", "mhe", ".github/workflows/machawkeye.yml"]
   pull_request:
 jobs:
   tests:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
+        python: ["3.12"]
+        include:
+          - os: macos-latest
+            python: "3.9"   # same version as the Xcode Command Line Tools python3
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
+      - name: Launcher works from the checkout
+        run: ./mhe --version && ./mhe scan --help | grep -q -- --system-only
       - name: Unit + end-to-end tests (synthetic macOS filesystem, as non-root user)
         run: python -m unittest discover -s tests -v
       - name: End-to-end tests as root (root-owned / setuid fixtures)
