@@ -148,6 +148,13 @@ def build(root, variant=1):
                                            platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN))
     w(root, "/usr/bin/perl", mb.build(identifier="com.apple.perl", platform=0x0e, cs_flags=RUNTIME,
                                       cms_cns=APPLE_CHAIN))
+    # heritable daemon living in its framework's Resources with an unnamed sibling helper (sibling edge, low)
+    sk = "/System/Library/PrivateFrameworks/StorageKitX.framework/Versions/A/Resources/"
+    w(root, sk + "skxd", mb.build(imports=["_posix_spawn"], identifier="com.apple.skxd", platform=0x0e,
+                                  cs_flags=RUNTIME, cms_cns=APPLE_CHAIN,
+                                  entitlements={"com.apple.rootless.install.heritable": True}))
+    w(root, sk + "flagtool", mb.build(imports=["_chflags"], identifier="com.apple.flagtool", platform=0x0e,
+                                      cs_flags=RUNTIME, cms_cns=APPLE_CHAIN))
     # a CLI client that talks to the daemon (trigger discovery must find it)
     w(root, "/usr/sbin/installer", mb.build(imports=["_xpc_connection_create_mach_service"],
                                             cstrings=["com.apple.system_installd"], identifier="com.apple.installer",

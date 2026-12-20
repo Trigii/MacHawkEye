@@ -536,8 +536,12 @@ class SipGraphTest(unittest.TestCase):
         self.assertIn(("/usr/libexec/system_installd", self.PK + "shove", "name"), e)    # Floro parent -> helper
         self.assertIn(("/usr/bin/sipper", "/usr/bin/perl", "path"), e)
         self.assertFalse(any(c.endswith("unreferenced_tool") for _, c, _ in e))         # same framework, not named
+        sk = "/System/Library/PrivateFrameworks/StorageKitX.framework/Versions/A/Resources/"
+        self.assertIn((sk + "skxd", sk + "flagtool", "sibling"), e)
         inh = {self.r(p) for (p,) in self.con.execute("SELECT path FROM sip_inheritors")}
-        self.assertEqual(inh, {self.PK + "shove", "/usr/bin/perl"})
+        self.assertEqual(inh, {self.PK + "shove", "/usr/bin/perl", sk + "flagtool"})
+        # weak (sibling) edge: the inherited finding is capped at medium until a trace confirms it
+        self.assertIn((sk + "flagtool", "medium"), self.findings("SIP-FLAG-OPS"))
 
     def test_inherited_findings(self):
         flag = self.findings("SIP-FLAG-OPS")
@@ -545,7 +549,7 @@ class SipGraphTest(unittest.TestCase):
         self.assertFalse(any(p == "/usr/bin/chflagger" for p, _ in flag))              # no SIP power
         self.assertFalse(any(p.endswith("unreferenced_tool") for p, _ in flag))
         self.assertIn(("/usr/bin/perl", "high"), self.findings("SIP-INHERITOR-INTERPRETER"))
-        ev = json.loads(self.con.execute("SELECT evidence FROM findings WHERE rule='SIP-FLAG-OPS'").fetchone()[0])
+        ev = json.loads(self.con.execute("SELECT evidence FROM findings WHERE rule='SIP-FLAG-OPS' AND path LIKE '%shove'").fetchone()[0])
         self.assertTrue(ev["inherited_from"]["root"].endswith("system_installd"))
         self.assertIn("_chflags", ev["symlink_following_calls"])
 

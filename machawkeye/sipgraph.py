@@ -12,7 +12,10 @@ Edges ``parent -> child`` come from:
 * ``name``      the child sits in Resources/Helpers/Support of a framework or bundle
                 the parent links / lives in, and the parent contains the child's
                 file name as a string (``NSBundle pathForResource:@"shove"``)
-* ``bundle``    same location, name not found: kept only as a low-confidence lead
+* ``sibling``   helper next to the parent in its own framework's Resources, name not
+                found (the spawn code may live in the framework, i.e. the shared cache):
+                low-confidence lead, shown by default
+* ``bundle``    helper of a linked framework, name not found (``--low`` only)
 * ``observed``  seen at runtime (``machawkeye watch`` / traces): confirmed
 
 Scripts referenced by path are nodes too (an attacker-writable script run by a
@@ -29,8 +32,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from . import db as dbm
 from . import rules
 
-CONF_ORDER = {"observed": 0, "path": 1, "name": 2, "bundle": 3}
-CONFIDENCE = {"observed": "confirmed", "path": "high", "name": "medium", "bundle": "low"}
+CONF_ORDER = {"observed": 0, "path": 1, "name": 2, "sibling": 3, "bundle": 4}
+CONFIDENCE = {"observed": "confirmed", "path": "high", "name": "medium", "sibling": "low", "bundle": "low"}
 HELPER_DIRS = ("/Resources/", "/Helpers/", "/Support/", "/MacOS/", "/Executables/", "/bin/", "/libexec/")
 INHERIT_RULES = {"SIP-FLAG-OPS", "FS-TMP-RACE", "SIP-INHERITOR-WRITABLE", "SIP-INHERITOR-INTERPRETER"}
 INTERPRETERS = {"sh", "bash", "zsh", "dash", "csh", "tcsh", "ksh", "perl", "python", "python3", "ruby",
@@ -178,7 +181,11 @@ class Graph:
                 for n, p in names.items():
                     if n in hits:
                         add(p, "name", {"string": n.decode(), "container": _container(p)})
-                    elif CONF_ORDER["bundle"] < CONF_ORDER.get(out.get(p, {}).get("kind", "zzz"), 9):
+                    elif own and _container(p) == own and "/Resources/" in p and "/Resources/" in path:
+                        # helper next to the parent in its own framework's Resources (system_installd / shove):
+                        # the spawn code often lives in the framework (shared cache), so the name is not here
+                        add(p, "sibling", {"container": own})
+                    else:
                         add(p, "bundle", {"container": _container(p)})
         return sorted(out.values(), key=lambda e: (CONF_ORDER[e["kind"]], e["child"]))
 

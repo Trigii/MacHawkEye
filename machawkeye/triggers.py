@@ -170,10 +170,10 @@ def discover(con, key: str, who: Optional[system.Principal] = None, deep: bool =
         needles = {path: "path", os.path.basename(path): "file name"}
         if b.get("realpath") and b["realpath"] != path:
             needles[b["realpath"]] = "path"
-        if b.get("bundle_id"):
+        if b.get("bundle_id") and not (b.get("bundle") or "").endswith(".framework"):
             needles[b["bundle_id"]] = "bundle id"
-        if b.get("bundle"):
-            needles[b["bundle"]] = "bundle path"
+        if b.get("bundle") and not b["bundle"].endswith(".framework"):
+            needles[b["bundle"]] = "bundle path"  # a framework path matches every client of the framework
         for m in mach_names:
             needles[m] = "mach service " + m
         if len(os.path.basename(path)) < 6 or os.path.basename(path) in ("helper", "daemon", "agent", "service"):
