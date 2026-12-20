@@ -297,8 +297,10 @@ def r_xpc(f):
         return
     if not f.get("mach_services") and not f.get("is_helper_tool"):
         return
+    # entitlement checks on the connection are audit-token based internally: count them as strong
     strong = "xpc_audit_token" in imports or "setCodeSigningRequirement:" in markers \
-        or "setConnectionCodeSigningRequirement:" in markers or "auditToken" in markers
+        or "setConnectionCodeSigningRequirement:" in markers or "auditToken" in markers \
+        or "valueForEntitlement:" in markers
     pid_based = "xpc_pid_check" in imports or "processIdentifier" in markers
     danger = _dangerous_selectors(f)
     ev = {"mach_services": f.get("mach_services"), "objc_markers": sorted(markers),
@@ -308,7 +310,8 @@ def r_xpc(f):
           "authorized_clients": (f.get("embedded_info_plist") or {}).get("SMAuthorizedClients")}
     base = 2 if f.get("run_as_root") else 1
     if not strong and pid_based:
-        sev = "critical" if base == 2 and not f.get("is_apple") else "high"
+        # Apple daemons often only log the PID and validate in private frameworks: lower confidence
+        sev = ("critical" if base == 2 else "high") if not f.get("is_apple") else "medium"
         yield Finding(
             "XPC-CLIENT-CHECK", "XPC client validated by PID only (PID reuse) -> " + _prize_summary(f), sev, "ipc",
             "The XPC server references processIdentifier/xpc_connection_get_pid but no audit-token / code "
