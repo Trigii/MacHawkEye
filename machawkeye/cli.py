@@ -369,7 +369,7 @@ def cmd_fstrace(a) -> int:
     print("[machawkeye] tracing %s for %ds as uid %d%s..." % (a.path, a.seconds, who.uid,
                                                              " with canary symlinks" if probe else ""),
           file=sys.stderr)
-    res = fstrace.run_trace(a.path, a.seconds, a.trigger_cmd, who, _run_as(who.uid, gid, gids), probe)
+    res = fstrace.run_trace(a.path, a.seconds, a.trigger_cmd, who, _run_as(who.uid, gid, gids), probe, a.dump)
     if res.get("error"):
         print("error: " + res["error"], file=sys.stderr)
         return 1
@@ -536,6 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--trigger-cmd", help="command run as the attacker user to make the target run")
     s.add_argument("--probe-tmp", action="store_true", help="plant canary symlinks on predictable temp paths")
     s.add_argument("--as-uid", type=int, help="attacker uid (default: the sudo invoking user)")
+    s.add_argument("--dump", help="also save the raw eslogger JSON lines to this file")
     s.add_argument("--privileged", action="store_true",
                    help="treat the target as privileged even if its euid is not 0 (SIP-heritable / entitled)")
     s.add_argument("--json", action="store_true")

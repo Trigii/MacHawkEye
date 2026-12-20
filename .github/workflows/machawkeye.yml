@@ -43,5 +43,6 @@ jobs:
         if: runner.os == 'macOS'
         continue-on-error: true
         run: |
-          sudo -E "$(which python)" -m machawkeye fstrace /bin/zsh -t 6 --privileged \
+          sudo -E "$(which python)" -m machawkeye fstrace /bin/zsh -t 6 --privileged --dump es.jsonl \
             --trigger-cmd "/bin/zsh -c 'echo hi > /tmp/mhe_ci_probe; cat /tmp/mhe_ci_probe'"
+          grep -m3 'mhe_ci_probe' es.jsonl | cut -c1-2500 || true

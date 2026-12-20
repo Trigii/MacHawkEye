@@ -307,7 +307,8 @@ def _start(es: str, events: List[str]) -> subprocess.Popen:
 
 
 def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal,
-              run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None) -> Dict[str, Any]:
+              run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None,
+              dump: Optional[str] = None) -> Dict[str, Any]:
     es = _which("eslogger")
     if not (system.IS_MACOS and es):
         return {"error": "eslogger not available (macOS 13+)"}
@@ -354,6 +355,9 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
                 proc.kill()
     t.join(3)
     err = proc.stderr.read() or b"" if proc.stderr else b""
+    if dump:
+        with open(dump, "w") as fh:
+            fh.writelines(lines)
     res = parse(lines, target, seed)
     res["trigger"] = trig
     res["events_subscribed"] = events
