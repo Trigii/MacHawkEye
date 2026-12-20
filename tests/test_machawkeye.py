@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import cli, db, diff, macho, queries, report, rules, views  # noqa: E402
+from machawkeye import cli, db, diff, macho, queries, report, rules, verify, views  # noqa: E402
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -273,6 +273,14 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(json.loads(body)["rows"])
         self.assertEqual(self.req("/api/triage", {"id": 1, "status": "confirmed"})[0], 200)
         self.assertEqual(self.req("/api/triage", {"id": 1, "status": "<script>"})[0], 400)
+        code, body = self.req("/api/verify", {"id": 1})
+        self.assertEqual(code, 200, body)
+        v = json.loads(body)
+        self.assertIn(v["verdict"], ("confirmed", "refuted", "manual"))
+        self.assertTrue(v["checks"])
+        code, body = self.req("/api/verification?id=1")
+        self.assertEqual(json.loads(body)["finding_id"], 1)
+        self.assertEqual(self.req("/api/verify", {"id": 999999})[0], 404)
 
 
 class DiscoveryTest(unittest.TestCase):
@@ -295,6 +303,96 @@ class DiscoveryTest(unittest.TestCase):
             self.assertGreaterEqual(stats.get("pruned", 0), 3)
         finally:
             shutil.rmtree(root)
+
+
+class VerifyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_ver_")
+        cls.root = os.path.join(cls.tmp, "fs")
+        os.makedirs(cls.root)
+        fakesys.build(cls.root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=cls.root, output=cls.db, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        cls.con = db.connect(cls.db)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _one(self, rule, path_part=""):
+        rows = [f for f in verify.resolve_finding(self.con, rule) if path_part in f["path"]]
+        self.assertTrue(rows, "no %s finding" % rule)
+        return rows[0]
+
+    def test_task_port_platform_binary_needs_probe(self):
+        f = self._one("INJ-TASK-PORT", "legacytool")
+        v = verify.verify_finding(self.con, f)
+        st = {c.id: c.status for c in v.checks}
+        self.assertEqual(st["gta"], verify.CONFIRMED)
+        self.assertEqual(st["impact"], verify.CONFIRMED)
+        self.assertEqual(st["platform"], verify.WARN)
+        self.assertEqual(st["probe"], verify.MANUAL)
+        self.assertEqual(v.verdict, verify.MANUAL)
+        self.assertEqual(v.severity_after, rules.SEVERITY_ORDER[rules.SEVERITY_ORDER.index(v.severity_before) + 1])
+
+    def test_sip_heritable_checks(self):
+        f = self._one("SIP-HERITABLE-SPAWN", "sipper")
+        v = verify.verify_finding(self.con, f)
+        st = {c.id: c for c in v.checks}
+        self.assertEqual(st["spawn"].status, verify.CONFIRMED)
+        self.assertEqual(st["interpreters"].status, verify.CONFIRMED)
+        self.assertIn("PERL5OPT", st["interpreters"].detail)
+        self.assertEqual(st["paths"].status, verify.CONFIRMED)  # /tmp/sipper.pl can be squatted
+        self.assertEqual(st["trace"].status, verify.MANUAL)
+
+    def test_live_permission_rule_confirms_and_saves(self):
+        f = self._one("INJ-DYLIB-HIJACK", "tccdeputyd")
+        v = verify.verify_finding(self.con, f)
+        self.assertEqual(v.verdict, verify.CONFIRMED)
+        verify.save(self.con, v, {})
+        self.assertEqual(verify.latest(self.con, f["id"])["verdict"], verify.CONFIRMED)
+        self.assertIn("## Verification", report.bounty_draft(self.con, f["id"]))
+        self.assertEqual([x for x in views.findings(self.con) if x["id"] == f["id"]][0]["verdict"], "confirmed")
+
+    def test_removed_binary_is_refuted_and_severity_drops(self):
+        f = self._one("SIP-HERITABLE-SPAWN", "sipper")
+        src = f["path"]
+        os.rename(src, src + ".bak")
+        try:
+            v = verify.verify_finding(self.con, f)
+        finally:
+            os.rename(src + ".bak", src)
+        self.assertEqual(v.verdict, verify.REFUTED)
+        self.assertEqual(v.severity_after, "info")
+
+    def test_parse_eslogger_children(self):
+        tgt = "/usr/libexec/target"
+        lines = [
+            json.dumps({"process": {"executable": {"path": "/usr/libexec/launchd"}, "audit_token": {"pid": 1}},
+                        "event": {"exec": {"target": {"executable": {"path": tgt}, "audit_token": {"pid": 50}},
+                                           "args": [tgt]}}}),
+            json.dumps({"process": {"executable": {"path": tgt}, "audit_token": {"pid": 50}},
+                        "event": {"fork": {"child": {"audit_token": {"pid": 51}}}}}),
+            json.dumps({"process": {"executable": {"path": tgt}, "audit_token": {"pid": 51}, "ppid": 50},
+                        "event": {"exec": {"target": {"executable": {"path": "/bin/zsh"}, "audit_token": {"pid": 51}},
+                                           "args": ["/bin/zsh", "/tmp/x.sh"]}}}),
+            json.dumps({"process": {"executable": {"path": "/bin/ls"}, "audit_token": {"pid": 9}},
+                        "event": {"exec": {"target": {"executable": {"path": "/bin/ls"}}, "args": ["ls"]}}}),
+            "not json",
+        ]
+        res = verify.parse_eslogger(lines, tgt)
+        self.assertEqual([c["path"] for c in res["children"]], ["/bin/zsh"])
+        self.assertIn(50, res["target_pids"])
+
+    def test_cli_verify_json(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["verify", "-d", self.db, "INJ-TASK-PORT", "--all", "--json", "--no-save"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out and out[0]["rule"] == "INJ-TASK-PORT")
 
 
 class RulesUnitTest(unittest.TestCase):

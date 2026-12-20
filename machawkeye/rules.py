@@ -238,8 +238,9 @@ def r_task_port(f):
         yield Finding(
             "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f),
             _sev_from_prize(f["prize_score"], "critical"), "injection",
-            "Signed with get-task-allow: any same-user process can obtain its task port and write memory / "
-            "create threads (no debugger entitlement needed).",
+            "Signed with get-task-allow: its task port can be taken (root, or the user with Developer Tools "
+            "access) to write memory / create threads and act with its entitlements. On platform binaries XNU "
+            "may only hand non-platform callers a restricted port: run `machawkeye verify <id> --probe`.",
             {"cs_flags": f.get("cs_flag_names")},
             "lldb -p <pid> (or task_for_pid + thread_create_running) and call into the entitled APIs.",
             _bounty(f, _tcc_or_logic(f)), [REFERENCES["dyld"]])

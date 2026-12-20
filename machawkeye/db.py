@@ -90,6 +90,10 @@ CREATE TABLE IF NOT EXISTS findings (
 CREATE INDEX IF NOT EXISTS idx_find_sev ON findings(score DESC);
 CREATE INDEX IF NOT EXISTS idx_find_rule ON findings(rule);
 
+CREATE TABLE IF NOT EXISTS verifications (
+    id INTEGER PRIMARY KEY, finding_id INTEGER, ts TEXT, verdict TEXT, severity_before TEXT,
+    severity_after TEXT, os_build TEXT, summary TEXT, checks TEXT, options TEXT);
+
 DROP VIEW IF EXISTS executables;
 CREATE VIEW executables AS SELECT
     path, archs AS Architectures, identifier, is_apple AS isAppleBin, team_id AS teamid,
@@ -105,9 +109,17 @@ FROM binaries;
 """
 
 
+VERIFICATIONS_DDL = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS verifications"):SCHEMA.index("DROP VIEW")].strip()
+
+
 def connect(path: str) -> sqlite3.Connection:
     con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
+    try:  # databases from before `verify` existed
+        con.execute(VERIFICATIONS_DDL)
+        con.commit()
+    except sqlite3.Error:
+        pass
     return con
 
 

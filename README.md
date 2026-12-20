@@ -48,6 +48,7 @@ machawkeye scan --system-only -o mac.db   # faster: OS/app/daemon locations only
 machawkeye overview -d mac.db             # summary + top targets
 machawkeye findings -d mac.db -s high -v  # best leads with "how to verify" commands
 machawkeye show -d mac.db tccd            # full dossier of a binary
+machawkeye verify -d mac.db 42 --probe    # re-check finding #42 live: checklist, verdict, adjusted severity
 machawkeye shell -d mac.db                # interactive hunting shell
 machawkeye serve -d mac.db --open         # web dashboard on http://localhost:8765
 ```
@@ -116,6 +117,50 @@ System context: launchd daemons/agents (system, user and **bundle-embedded SMApp
 processes and their users, TCC grants (user + system DB, bundle-id and path clients), authorization rules, privileged
 helper tools, app bundles (URL schemes, document types, XPC services, `SMPrivilegedExecutables`), Electron fuses, trust
 caches.
+
+## Verifying findings
+
+A finding is a static lead. `machawkeye verify` re-checks it on the live Mac and produces a checklist where every
+item is **confirmed**, **refuted**, **manual**, **warn** or **info**. It ends with a verdict and an adjusted
+severity, both stored in the database. The finding's severity and triage status are updated, and the bounty draft
+(`report --finding <id>`) gets a *Verification* section.
+
+```bash
+machawkeye verify -d mac.db 42                       # one finding (id), read-only checks
+machawkeye verify -d mac.db SIP-HERITABLE-SPAWN --all  # every finding of a rule (or a path substring)
+machawkeye verify -d mac.db -s high                  # all high+ findings
+sudo machawkeye verify -d mac.db 42 --probe          # + harmless active tests
+sudo machawkeye verify -d mac.db 57 --trace 30 --trigger-cmd 'open -a Automator'   # + eslogger exec trace
+```
+
+Checks run on every finding:
+- the target still exists, and its cdhash is unchanged since the scan;
+- our entitlements match `codesign -d --entitlements`;
+- the rule still fires on the live file and permissions;
+- what the attacker gains beyond the user: entitlements, TCC grants, root, sandbox. If it gains nothing, the
+  verdict is "likely no impact";
+- the macOS build is the same as at scan time, and SIP is on;
+- manual items: check Apple's security notes for novelty, then reproduce on an up-to-date VM with SIP on and a
+  snapshot.
+
+Rule-specific checks:
+
+| Rule | Automated checks |
+|---|---|
+| `INJ-TASK-PORT` | get-task-allow still present, Developer Tools access (`DevToolsSecurity`, `_developer`), platform-binary task-port restriction. `--probe` spawns the target **suspended** (no code runs), calls `task_for_pid` + `thread_create` as the attacker uid, then kills it |
+| `SIP-HERITABLE-SPAWN` | heritable entitlement, spawn APIs, interpreters whose environment carries code (zsh `.zshenv`, `PERL5OPT`, `PYTHONPATH`, `NODE_OPTIONS`...), referenced paths the attacker can write or squat, who can reach it (launchd job, mach services, host framework of an XPC service, client-check markers). `--trace N` runs `eslogger exec fork` (root + Full Disk Access) while `--trigger-cmd` runs as the attacker, lists the children and flags attacker-controlled interpreters and arguments |
+| `FS-LAUNCHD-WRITABLE`, `INJ-DYLIB-HIJACK`, `FS-WRITABLE-PRIV-BINARY` | the writable/creatable path is re-checked live: reproducing it confirms the finding |
+| others | common checks + the rule's exploitation steps as a manual item |
+
+Verdicts:
+- **refuted**: a blocking precondition is gone. Severity drops to `info` and the status becomes `false-positive`.
+- **no impact**: severity drops to `low`.
+- **confirmed**: a live test or a live permission check proved it. The status becomes `confirmed`.
+- **manual**: the static preconditions hold. For platform binaries with get-task-allow, severity drops one level
+  until a probe proves the task port is usable.
+
+In the dashboard, open a finding and click **Verify** or **Verify + probes**. Probes need the dashboard to be started
+with `sudo`. In the shell, use `verify <id> [--probe] [--trace N]`.
 
 ## Interactive shell
 

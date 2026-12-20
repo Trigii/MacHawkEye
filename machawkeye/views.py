@@ -71,7 +71,8 @@ def findings(con, severity: Optional[List[str]] = None, rule: Optional[str] = No
         params += ["%" + search + "%"] * 3
     sql = ("SELECT f.id, f.binary_id, f.path, f.rule, f.title, f.severity, f.score, f.category, f.detail, f.hint, "
            "f.bounty, f.evidence, f.refs, f.status, f.notes, COALESCE(b.is_apple, 0) AS is_apple, b.signer, "
-           "b.identifier FROM findings f LEFT JOIN binaries b ON b.id=f.binary_id")
+           "b.identifier, (SELECT v.verdict FROM verifications v WHERE v.finding_id=f.id ORDER BY v.id DESC LIMIT 1) "
+           "AS verdict FROM findings f LEFT JOIN binaries b ON b.id=f.binary_id")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY f.score DESC, f.rule, f.path LIMIT ? OFFSET ?"

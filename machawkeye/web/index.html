@@ -66,6 +66,7 @@ pre.cmd{color:#9fe6b8}
 .qlist a:hover,.qlist a.on{background:var(--panel2)}
 .muted{color:var(--dim)}
 .warn{color:var(--med)}
+.vc-confirmed{color:var(--ok);font-weight:700}.vc-refuted{color:var(--crit);font-weight:700}.vc-manual,.vc-warn{color:var(--med);font-weight:700}.vc-info{color:var(--dim)}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:20}
 .modal.show{display:flex}
 .modal .box{background:var(--panel);border:1px solid var(--line);border-radius:10px;width:min(1000px,94vw);max-height:90vh;overflow:auto;padding:16px}
@@ -183,7 +184,15 @@ function findingCard(f, opts = {}) {
   status.addEventListener("click", e => e.stopPropagation());
   const head = h("div", {class: "head", onclick: () => card.classList.toggle("open")},
     pill(f.severity), h("div", {style: "flex:1"}, h("div", {class: "title"}, f.title),
-      h("div", {class: "sub mono"}, f.path, "  ", tag(f.rule), f.is_apple ? tag("Apple") : tag("3rd party"))), status);
+      h("div", {class: "sub mono"}, f.path, "  ", tag(f.rule), f.is_apple ? tag("Apple") : tag("3rd party"),
+        f.verdict ? tag("verified: " + f.verdict) : "")), status);
+  const verBox = h("div", {class: "verify"});
+  async function runVerify(probe) {
+    verBox.replaceChildren(h("div", {class: "muted"}, probe ? "verifying with active probes…" : "verifying…"));
+    const v = await api("/api/verify", {id: f.id, probe});
+    verBox.replaceChildren(renderVerification(v));
+  }
+  if (f.verdict) api("/api/verification?id=" + f.id).then(v => { if (v && v.checks) verBox.replaceChildren(renderVerification(v)); });
   const body = h("div", {class: "body"},
     h("p", null, f.detail),
     f.hint ? [h("div", {class: "muted"}, "How to verify"), h("pre", {class: "cmd"}, f.hint)] : "",
@@ -192,10 +201,25 @@ function findingCard(f, opts = {}) {
     (f.refs || []).length ? h("div", null, "References: ", f.refs.map(r => h("a", {href: r, target: "_blank", rel: "noopener noreferrer"}, r + " "))) : "",
     h("div", {class: "toolbar", style: "margin-top:8px"},
       f.binary_id ? h("button", {class: "btn ghost", onclick: () => go("binary", f.binary_id)}, "Open binary dossier") : "",
-      h("button", {class: "btn", onclick: () => draft(f.id)}, "Bug bounty draft")));
+      h("button", {class: "btn", onclick: () => runVerify(false)}, "Verify"),
+      h("button", {class: "btn ghost", title: "spawns the target suspended and takes its task port as the attacker uid; needs the dashboard started with sudo", onclick: () => runVerify(true)}, "Verify + probes"),
+      h("button", {class: "btn", onclick: () => draft(f.id)}, "Bug bounty draft")),
+    verBox);
   card.append(head, body);
   if (opts.open) card.classList.add("open");
   return card;
+}
+const VICON = {confirmed: "✔", refuted: "✘", manual: "?", warn: "!", info: "i"};
+function renderVerification(v) {
+  if (!v || v.error) return h("div", {class: "warn"}, (v && v.error) || "verification failed");
+  return h("div", {class: "panel", style: "margin-top:8px"},
+    h("h3", null, "Verification: " + v.verdict + "  (" + v.severity_before + " → " + v.severity_after + ")"),
+    h("div", {class: "muted"}, v.summary + "  ·  " + v.ts + "  ·  build " + (v.os_build || "?")),
+    h("table", null, v.checks.map(c => h("tr", null,
+      h("td", {class: "vc-" + c.status, style: "width:2em;text-align:center"}, VICON[c.status] || ""),
+      h("td", {style: "width:32%"}, c.title),
+      h("td", null, c.detail || "", (c.commands || []).map(x => h("pre", {class: "cmd"}, x)),
+        c.evidence && Object.keys(c.evidence).length ? h("details", null, h("summary", {class: "muted"}, "evidence"), h("pre", null, json(c.evidence))) : "")))));
 }
 async function draft(id) {
   const d = await api("/api/draft?id=" + id);

@@ -114,6 +114,9 @@ def make_handler(app: App, allowed_hosts):
                         return self._json(views.entitlement_holders(con, g("pattern", "*")))
                     if u.path == "/api/mach":
                         return self._json(views.mach_service(con, g("pattern", "")))
+                    if u.path == "/api/verification":
+                        from . import verify
+                        return self._json(verify.latest(con, _int(qs, "id", -1)) or {})
                     if u.path == "/api/draft":
                         return self._json({"markdown": report.bounty_draft(con, _int(qs, "id", -1))})
                     if u.path == "/api/report":
@@ -142,6 +145,15 @@ def make_handler(app: App, allowed_hosts):
                         q = queries.by_id(body.get("id", "")) if body.get("id") else None
                         sql = q["sql"] if q else str(body.get("sql", ""))
                         return self._json(db.query(app.ro, sql, limit=int(body.get("limit", 5000))))
+                    if u.path == "/api/verify":
+                        from . import verify
+                        rows = verify.resolve_finding(app.rw, str(int(body.get("id", -1))))
+                        if not rows:
+                            return self._json({"error": "finding not found"}, 404)
+                        opts = {"probe": bool(body.get("probe")), "trace": 0, "trigger_cmd": None}
+                        v = verify.verify_finding(app.rw, rows[0], opts)
+                        verify.save(app.rw, v, opts)
+                        return self._json(verify.latest(app.rw, v.finding_id))
                     if u.path == "/api/triage":
                         status = str(body.get("status", ""))
                         if status not in STATUSES:

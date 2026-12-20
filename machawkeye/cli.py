@@ -317,6 +317,41 @@ def cmd_report(a) -> int:
     return 0
 
 
+def cmd_verify(a) -> int:
+    from . import verify
+    con = _open(a.db)
+    if a.target:
+        targets = verify.resolve_finding(con, a.target)
+    else:
+        targets = [f for f in views.findings(con, severity=SEVERITY_ORDER[:SEVERITY_ORDER.index(a.min_severity) + 1],
+                                             limit=a.limit)]
+    if not targets:
+        print("no finding matches %r" % (a.target or a.min_severity))
+        return 1
+    if a.target and not a.target.isdigit() and len(targets) > 1 and not a.all:
+        print("%d findings match; use an id or --all:" % len(targets))
+        for f in targets[:40]:
+            print("  #%-5d %-22s %-8s %s" % (f["id"], f["rule"], f["severity"], f["path"]))
+        return 1
+    opts = {"probe": a.probe, "trace": a.trace, "trigger_cmd": a.trigger_cmd}
+    out = []
+    for f in targets:
+        v = verify.verify_finding(con, f, opts)
+        if not a.no_save:
+            verify.save(con, v, opts)
+        if a.json:
+            out.append(v.to_dict())
+        else:
+            verify.print_verification(v, ui)
+            print()
+    con.close()
+    if a.json:
+        print(json.dumps(out, indent=2, default=str))
+    elif not a.no_save:
+        print(ui.dim("saved: severities updated, `machawkeye report --finding <id>` includes the checklist"))
+    return 0
+
+
 def cmd_serve(a) -> int:
     from .server import serve
     _open(a.db)
@@ -427,6 +462,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--finding", type=int, help="finding id: produce a bug bounty report draft")
     s.add_argument("-o", "--output")
     s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("verify", help="re-check findings on the live system and build a verification checklist")
+    add_db(s)
+    s.add_argument("target", nargs="?", help="finding id, path substring or rule id (default: all >= --min-severity)")
+    s.add_argument("--all", action="store_true", help="verify every finding matching a path/rule")
+    s.add_argument("-s", "--min-severity", choices=SEVERITY_ORDER, default="high")
+    s.add_argument("-n", "--limit", type=int, default=50)
+    s.add_argument("--probe", action="store_true",
+                   help="active, harmless tests (e.g. spawn suspended + task_for_pid as the attacker uid)")
+    s.add_argument("--trace", type=int, default=0, metavar="SECONDS",
+                   help="watch child processes with eslogger for N seconds (sudo + Full Disk Access)")
+    s.add_argument("--trigger-cmd", help="command run as the attacker user during --trace to make the target run")
+    s.add_argument("--no-save", action="store_true", help="do not store results / adjust severities")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_verify)
 
     s = sub.add_parser("serve", help="local web dashboard")
     add_db(s)

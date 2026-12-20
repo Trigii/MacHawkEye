@@ -31,6 +31,8 @@ HELP = """
   queries                       list saved queries
   sql <SELECT ...>              raw SQL against the scan DB
   triage <finding id> <status> [notes]   mark a finding (new|investigating|confirmed|false-positive|reported)
+  verify <id|path> [--probe] [--trace N] [--trigger-cmd CMD]
+                                re-check a finding live, checklist + adjusted severity
   draft <finding id> [file]     generate a bug bounty report draft for a finding
   report <md|html|sarif|json> <file>    export a report
   diff <other.db>               compare this scan against another one
@@ -216,6 +218,30 @@ class Shell(cmd.Cmd):
             return
         views.set_finding_status(self.con, int(parts[0]), parts[1], " ".join(parts[2:]) or None)
         print("finding %s -> %s" % (parts[0], parts[1]))
+
+    def do_verify(self, arg):
+        from . import verify
+        parts = shlex.split(arg)
+        opts = {"probe": "--probe" in parts, "trace": 0, "trigger_cmd": None}
+        if "--trace" in parts:
+            i = parts.index("--trace")
+            opts["trace"] = int(parts[i + 1]) if i + 1 < len(parts) and parts[i + 1].isdigit() else 30
+        if "--trigger-cmd" in parts:
+            i = parts.index("--trigger-cmd")
+            opts["trigger_cmd"] = parts[i + 1] if i + 1 < len(parts) else None
+        keys = [p for p in parts if not p.startswith("--") and p != str(opts["trace"]) and p != opts["trigger_cmd"]]
+        if not keys:
+            print("usage: verify <finding id|path> [--probe] [--trace N] [--trigger-cmd CMD]")
+            return
+        targets = verify.resolve_finding(self.con, keys[0])
+        if not targets:
+            print("no finding matches " + keys[0])
+            return
+        for f in targets[:10]:
+            v = verify.verify_finding(self.con, f, opts)
+            verify.save(self.con, v, opts)
+            verify.print_verification(v, ui)
+            print()
 
     def do_draft(self, arg):
         parts = shlex.split(arg)
