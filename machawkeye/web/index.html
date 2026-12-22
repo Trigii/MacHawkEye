@@ -125,7 +125,7 @@ function setMain(...kids) { const m = main(); m.replaceChildren(...kids.flat().f
 function err(e) { setMain(h("div", {class: "panel warn"}, "Error: " + e.message)); }
 
 // ---------- navigation
-const TABS = [["overview","Overview"],["findings","Findings"],["binaries","Binaries"],["sipgraph","SIP graph"],["hunt","Hunt (SQL)"],
+const TABS = [["overview","Overview"],["paths","Attack paths"],["findings","Findings"],["binaries","Binaries"],["sipgraph","SIP graph"],["hunt","Hunt (SQL)"],
               ["ents","Entitlements"],["mach","Mach services"],["reports","Reports"]];
 function renderNav() {
   const nav = document.getElementById("nav");
@@ -139,7 +139,7 @@ function route() {
   const i = raw.indexOf("/");
   const tab = i < 0 ? raw : raw.slice(0, i), arg = i < 0 ? "" : raw.slice(i + 1);
   state.tab = tab; renderNav();
-  const views = {overview, findings, binaries, sipgraph, hunt, ents, mach, reports, binary: () => binaryView(decodeURIComponent(arg || ""))};
+  const views = {overview, paths, findings, binaries, sipgraph, hunt, ents, mach, reports, binary: () => binaryView(decodeURIComponent(arg || ""))};
   (views[tab] || overview)().catch(err);
 }
 
@@ -246,6 +246,50 @@ async function showTriggers(id) {
       h("p", null, "Nothing found statically. Run `sudo machawkeye watch -t 600` while using the Mac, then look again."),
     h("p", {class: "muted"}, "Try the safe ones automatically: sudo machawkeye triggers " + id + " --auto")));
 }
+// ---------- attack paths
+let _pathsMin = "medium";
+async function paths() {
+  const list = h("div", null, h("div", {class: "muted"}, "correlating…"));
+  async function load() {
+    const data = await api("/api/paths?" + qs({min: _pathsMin, limit: 200}));
+    const s = data.summary || {}, ps = data.paths || [];
+    const bySev = Object.entries(s.by_severity || {}).map(([k, v]) => h("span", null, " ", pill(k), " " + v));
+    list.replaceChildren(
+      h("div", {class: "muted", style: "margin-bottom:8px"}, ps.length + " attack paths",
+        s.confirmed ? h("span", null, " · " + s.confirmed + " confirmed") : "", " ", ...bySev),
+      ...ps.map((p, i) => pathCard(p, i + 1)));
+  }
+  const sel = h("select", {onchange: e => { _pathsMin = e.target.value; load(); }},
+    ["critical", "high", "medium", "low"].map(v => h("option", {value: v, selected: _pathsMin === v}, "min " + v)));
+  setMain(
+    h("div", {class: "panel"}, h("h3", null, "Correlated attack paths"),
+      h("p", {class: "muted"}, "Each path reads door → pivots → prize, the way an operator triages: pick the target worth owning, then the easiest door into it, then how it is reached. Ranked by exploitability; a ✓ door is confirmed on the live system. Run `machawkeye auto --active` to verify the top paths automatically.")),
+    h("div", {class: "toolbar"}, sel), list);
+  await load();
+}
+function pathCard(p, n) {
+  const confMark = p.verdict === "confirmed" ? h("span", {class: "pill critical"}, "CONFIRMED")
+    : (p.verdict === "false-positive" ? h("span", {class: "pill low"}, "false-positive") : null);
+  const doors = p.entries.map(e => h("span", {class: "tag chip", title: e.title,
+    onclick: () => go("binary", encodeURIComponent(p.target))},
+    e.rule + (e.verdict === "confirmed" ? " ✓" : (e.verdict === "false-positive" ? " ✗" : ""))));
+  const pivots = (p.pivots || []).map(st => h("div", {class: "mono muted"}, "↳ " + st.label + " (" + st.confidence + ")"));
+  const cmds = h("pre", {style: "margin:6px 0 0"}, (p.next_commands || []).join("\n"));
+  return h("div", {class: "panel"},
+    h("div", {class: "toolbar", style: "align-items:baseline"},
+      pill(p.severity), h("b", {style: "flex:1"}, "#" + n + "  " + (p.entries[0] ? p.entries[0].label : "reach it") + "  →  " + p.prize),
+      confMark, h("span", {class: "muted"}, "score " + p.score + " · " + p.confidence)),
+    h("div", {class: "mono"}, "target  ", h("a", {href: "#binary/" + encodeURIComponent(p.target)}, p.target), p.is_apple ? tag("Apple") : null),
+    p.prize_caps && p.prize_caps.length ? h("div", {class: "muted"}, "prize  " + p.prize + " — " + p.prize_caps.join(", ")) : null,
+    h("div", {style: "margin:4px 0"}, "doors  ", ...doors),
+    ...pivots,
+    h("div", {class: "muted"}, "runs  " + (p.reachability && p.reachability.how ? p.reachability.how.slice(0, 2).join("; ") : "?") + " (" + (p.reachability ? p.reachability.confidence : "?") + ")"),
+    h("div", {class: "toolbar", style: "margin-top:6px"}, h("b", {style: "flex:1", class: "muted"}, "confirm it"),
+      h("button", {class: "btn ghost", onclick: () => navigator.clipboard.writeText((p.next_commands || []).join("\n"))}, "Copy"),
+      p.finding_ids && p.finding_ids.length ? h("button", {class: "btn ghost", onclick: () => draft(p.finding_ids[0])}, "Report draft") : null),
+    cmds);
+}
+
 async function sipgraph() {
   const g = await api("/api/sipgraph");
   const kids = {};

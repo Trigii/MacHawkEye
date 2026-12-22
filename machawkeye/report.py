@@ -16,8 +16,14 @@ def _os_line(meta: Dict[str, Any]) -> str:
 
 
 def gather(con, min_severity: str = "low", limit: int = 2000) -> Dict[str, Any]:
+    from . import correlate
     sev = SEVERITY_ORDER[: SEVERITY_ORDER.index(min_severity) + 1]
-    return {"overview": views.overview(con), "findings": views.findings(con, severity=sev, limit=limit)}
+    try:
+        paths = [p.to_dict() for p in correlate.attack_paths(con, min_severity="medium", limit=200)]
+    except Exception:
+        paths = []
+    return {"overview": views.overview(con), "findings": views.findings(con, severity=sev, limit=limit),
+            "attack_paths": paths}
 
 
 def markdown(con, min_severity: str = "low") -> str:
@@ -33,6 +39,26 @@ def markdown(con, min_severity: str = "low") -> str:
     lines += ["", "| Rule | Findings |", "|---|---|"] + ["| %s | %d |" % (r["rule"], r["n"]) for r in ov["rules"]]
     if meta.get("warnings"):
         lines += ["", "### Coverage warnings", ""] + ["- %s" % w for w in meta["warnings"]]
+    from . import correlate
+    try:
+        paths = correlate.attack_paths(con, min_severity="medium", limit=200)
+    except Exception:
+        paths = []
+    if paths:
+        s = correlate.summary(paths)
+        lines += ["", "## Correlated attack paths", "",
+                  "%d paths (%d confirmed). Each is door -> pivots -> prize, ranked by exploitability."
+                  % (s["total"], s["confirmed"]), "",
+                  "| # | Sev | Prize | Easiest door | Target | Runs via | Conf | Score |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for i, p in enumerate(paths[:40], 1):
+            door = p.entries[0].label if p.entries else "-"
+            runs = (p.reachability.get("how") or ["-"])[0]
+            lines.append("| %d | %s%s | %s | %s | `%s` | %s | %s | %s |" % (
+                i, p.severity, " ✅" if p.verdict == "confirmed" else "", p.prize, door,
+                p.target, runs[:48], p.confidence, p.score))
+        lines += ["", "<details><summary>Attack paths in full (with confirm-it commands)</summary>", "",
+                  correlate.render_markdown(paths, limit=40), "", "</details>"]
     lines += ["", "## Findings", ""]
     for f in data["findings"]:
         lines += finding_md(f, heading="###")

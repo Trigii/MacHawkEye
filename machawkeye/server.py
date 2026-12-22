@@ -125,6 +125,12 @@ def make_handler(app: App, allowed_hosts):
                         n = con.execute("SELECT COUNT(DISTINCT path) FROM sip_inheritors").fetchone()[0]
                         return self._json({"roots": sipgraph.roots(con), "edges": edges, "flagged": flagged,
                                            "inheritors": n})
+                    if u.path == "/api/paths":
+                        from . import correlate
+                        paths = correlate.attack_paths(con, min_severity=g("min", "medium"),
+                                                       limit=_int(qs, "limit", 200))
+                        return self._json({"summary": correlate.summary(paths),
+                                           "paths": [p.to_dict() for p in paths]})
                     if u.path == "/api/triggers":
                         from . import triggers
                         return self._json(triggers.discover(con, g("id", "")))

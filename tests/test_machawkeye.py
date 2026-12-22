@@ -662,6 +662,137 @@ class FloroTraceTest(unittest.TestCase):
         self.assertIn(("/sbin/launchd", "/usr/libexec/system_installd"), obs)
 
 
+class CorrelateTest(unittest.TestCase):
+    """The correlation brain: findings -> ranked door -> pivots -> prize paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        from machawkeye import correlate, sipgraph
+        cls.correlate = correlate
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_corr_")
+        cls.root = os.path.join(cls.tmp, "fs")
+        os.makedirs(cls.root)
+        fakesys.build(cls.root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=cls.root, output=cls.db, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        cls.con = db.connect(cls.db)
+        sipgraph.build(cls.con)
+        cls.paths = correlate.attack_paths(cls.con, min_severity="medium", limit=200)
+        cls.by_target = {p.target.replace(cls.root, ""): p for p in cls.paths}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_paths_assembled_and_ranked(self):
+        self.assertTrue(self.paths)
+        # ranked by score within the top (confirmed first, then score)
+        scores = [p.score for p in self.paths if not p.verdict]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        # critical paths outrank the lowest ones
+        self.assertEqual(self.paths[0].severity, "critical")
+
+    def test_dylib_hijack_into_root_daemon(self):
+        p = self.by_target.get("/usr/libexec/tccdeputyd")
+        self.assertIsNotNone(p, "no path for tccdeputyd")
+        self.assertEqual(p.prize, "root")
+        self.assertIn("INJ-DYLIB-HIJACK", [e.rule for e in p.entries])
+        self.assertEqual(p.entries[0].rule, "INJ-DYLIB-HIJACK")  # easiest door first
+        # reachable via its mach service
+        self.assertTrue(any("mach service" in h for h in p.reachability["how"]))
+
+    def test_multiple_doors_grouped_under_one_target(self):
+        p = self.by_target.get("/Library/PrivilegedHelperTools/com.vendor.helper")
+        self.assertIsNotNone(p)
+        ruleset = {e.rule for e in p.entries}
+        self.assertIn("FS-LAUNCHD-WRITABLE", ruleset)
+        self.assertTrue(len(p.entries) >= 2, "doors not grouped: %s" % ruleset)
+
+    def test_writable_launchd_plist_is_root(self):
+        p = next((v for k, v in self.by_target.items() if k.endswith("com.vendor.updater.plist")), None)
+        self.assertIsNotNone(p, "no writable-plist path")
+        self.assertEqual(p.prize, "root")
+        self.assertTrue(any("RunAtLoad" in h or "launchd" in h for h in p.reachability["how"]))
+        self.assertTrue(p.reachability["trigger"])
+
+    def test_floro_sip_inheritance_pivot(self):
+        """system_installd -> shove: the reference SIP-inheritance chain is spliced as a pivot."""
+        p = next((v for k, v in self.by_target.items() if k.endswith("/Resources/shove")), None)
+        self.assertIsNotNone(p, "no shove path")
+        self.assertEqual(p.prize, "SIP bypass")
+        self.assertTrue(p.pivots, "no SIP pivot on shove")
+        self.assertIn("system_installd", p.pivots[0].label)
+        self.assertIn("shove", p.pivots[0].label)
+
+    def test_verdict_confirmed_boosts_and_reorders(self):
+        from machawkeye import correlate
+        p = self.by_target["/usr/libexec/tccdeputyd"]
+        fid = p.finding_ids[0]
+        base = correlate.attack_paths(self.con, min_severity="medium")
+        base_score = {x.target: x.score for x in base}[p.target]
+        # confirm the top finding of this path, re-correlate: it must be marked confirmed, score up, and float to the top
+        v = verify.verify_finding(self.con, verify.resolve_finding(self.con, str(fid))[0], {})
+        verify.save(self.con, v, {})
+        after = correlate.attack_paths(self.con, min_severity="medium")
+        cp = {x.target: x for x in after}[p.target]
+        self.assertEqual(cp.verdict, "confirmed")
+        self.assertEqual(cp.entries[0].verdict, "confirmed")
+        self.assertGreater(cp.score, base_score)
+        self.assertEqual(after[0].verdict, "confirmed")
+
+    def test_false_positive_door_excluded(self):
+        from machawkeye import correlate
+        # a refuted finding must not seed a path on its own
+        paths = correlate.attack_paths(self.con, min_severity="low")
+        for p in paths:
+            self.assertNotEqual(p.verdict, "false-positive")
+
+    def test_render_and_report_integration(self):
+        from machawkeye import correlate, ui
+        md = correlate.render_markdown(self.paths)
+        self.assertIn("correlated attack paths", md.lower())
+        self.assertIn("->", md)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            correlate.render_text(self.paths, ui, limit=5, verbose=True)
+        self.assertIn("Attack paths", buf.getvalue())
+        rep = report.markdown(self.con, "low")
+        self.assertIn("Correlated attack paths", rep)
+
+    def test_cli_auto_offline_and_paths(self):
+        for argv in (["paths", "-d", self.db, "-s", "high"],
+                     ["auto", "--no-scan", "-o", self.db, "--active", "-s", "high", "-q"]):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertIn("->", buf.getvalue())
+        # --json is machine readable
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.main(["paths", "-d", self.db, "--json"])
+        payload = json.loads(buf.getvalue())
+        self.assertIn("paths", payload)
+        self.assertIn("summary", payload)
+
+    def test_server_api_paths(self):
+        httpd, app = make_server(self.db, "127.0.0.1", 0)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/api/paths?min=high" % port,
+                                         headers={"X-MHE-Token": app.token, "Host": "127.0.0.1"})
+            data = json.loads(urllib.request.urlopen(req, timeout=5).read())
+            self.assertIn("paths", data)
+            self.assertIn("summary", data)
+            self.assertTrue(all("prize" in p for p in data["paths"]))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class RulesUnitTest(unittest.TestCase):
     def test_derive_prizes(self):
         f = {"path": "/x", "entitlements": {"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"],
