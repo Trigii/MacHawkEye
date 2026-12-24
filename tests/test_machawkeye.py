@@ -1010,6 +1010,37 @@ class RulesUnitTest(unittest.TestCase):
         f = {"path": "/x"}
         self.assertEqual(rules.evaluate(f), [])
 
+    def test_writable_binary_severity_tracks_real_escalation(self):
+        # a writable binary only escalates when the capability survives a swap or it's injectable
+        def sev_for(**over):
+            f = {"path": "/A.app/Contents/MacOS/A", "writable": True, "writable_reason": "file writable",
+                 "prize_score": 70, "tcc_grants": [], "signed": True, "adhoc": False,
+                 "lib_validation_off": False, "get_task_allow": False, "dyld_env_allowed": False,
+                 "is_apple": False, "owner": "tris", "mode": "0755"}
+            f.update(over)
+            out = list(rules.r_writable_binary(f))
+            return out[0].severity if out else None
+        # hardened, signed, no path-based grant, not injectable -> dead end (iTerm/Claude case)
+        self.assertEqual(sev_for(), "low")
+        # setuid or root -> replacing the binary runs as root
+        self.assertEqual(sev_for(suid=True), "critical")
+        self.assertEqual(sev_for(run_as_root=True), "critical")
+        # injectable (library validation off) -> a payload rides the next launch
+        self.assertEqual(sev_for(lib_validation_off=True), "high")
+        # a path-based TCC grant survives the swap
+        self.assertEqual(sev_for(tcc_grants=[{"client_type": 1}]), "high")
+
+    def test_always_running_daemon_triggers_not_credited(self):
+        from machawkeye import triggers
+        con = db.init(":memory:")
+        con.execute("INSERT INTO binaries(id, path) VALUES (1, '/usr/libexec/alwayson')")
+        con.execute("INSERT INTO launchd_jobs(binary_id, label, run_at_load, keep_alive) VALUES (1, 'x', 1, 0)")
+        con.execute("INSERT INTO binaries(id, path) VALUES (2, '/usr/libexec/ondemand')")
+        con.commit()
+        self.assertTrue(triggers._always_running(con, "/usr/libexec/alwayson"))
+        self.assertFalse(triggers._always_running(con, "/usr/libexec/ondemand"))
+        con.close()
+
 
 if __name__ == "__main__":
     unittest.main()

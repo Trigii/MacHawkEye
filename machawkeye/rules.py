@@ -423,14 +423,29 @@ def r_launchd(f):
 def r_writable_binary(f):
     if not f.get("writable"):
         return
-    if f.get("suid") or f.get("run_as_root") or f["prize_score"] >= 50:
-        sev = "critical" if (f.get("suid") or f.get("run_as_root")) else "high"
+    suid_root = bool(f.get("suid") or f.get("run_as_root"))
+    if suid_root or f["prize_score"] >= 50:
         tcc_path = [g for g in f.get("tcc_grants") or [] if g.get("client_type") == 1]
         note = ""
-        if f["prize_score"] >= 50 and not (f.get("suid") or f.get("run_as_root")):
-            note = (" TCC grants are usually pinned to the code requirement (csreq): replacing the binary breaks "
-                    "them unless the grant is path-based without csreq%s." % (" (path-based grants found!)"
-                                                                               if tcc_path else ""))
+        if suid_root:
+            sev = "critical"  # replacing a root/setuid binary runs your code as root
+        else:
+            # A non-privileged app only escalates if its capability survives the swap. A TCC grant
+            # pinned to the code requirement (signed + hardened runtime, no path-based entry) is
+            # reset by macOS the moment the binary changes, and hardened runtime + library
+            # validation block injecting a payload into the launch -- so without a path-based grant
+            # or an injection vector, replacing the binary is a dead end, not a TCC bypass.
+            injectable = bool(f.get("lib_validation_off") or f.get("get_task_allow")
+                              or f.get("dyld_env_allowed") or not f.get("signed") or f.get("adhoc"))
+            if tcc_path:
+                sev, note = "high", " Path-based TCC grant found: it survives a binary swap."
+            elif injectable:
+                sev, note = "high", (" No hardened runtime / library validation: a payload can be "
+                                     "injected at the next launch.")
+            else:
+                sev, note = "low", (" TCC grants here are pinned to the code requirement (csreq): "
+                                    "replacing the binary resets them, and hardened runtime + library "
+                                    "validation block injection, so this is not a usable TCC bypass.")
         yield Finding(
             "FS-WRITABLE-PRIV-BINARY", "Writable privileged binary -> " + _prize_summary(f), sev, "filesystem",
             "The file (or its directory) is writable by the current user: %s.%s" % (f.get("writable_reason"), note),

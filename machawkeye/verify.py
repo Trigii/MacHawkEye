@@ -405,12 +405,19 @@ def check_common(ctx: Ctx) -> None:
                     "%d entitlements, identical to codesign" % len(ents))
 
     rule_id = ctx.finding["rule"]
-    live_rules = {x.rule for x in rules.evaluate(f)}
+    live = {x.rule: x for x in rules.evaluate(f)}
     if rule_id.startswith("SIP-INHERITOR-") and ctx.inheritance():
-        live_rules.add(rule_id)  # derived from the SIP graph, not from the binary alone
-    if rule_id in live_rules:
-        ctx.add("repro", "Rule still fires on the live binary", CONFIRMED if rule_id in CONFIRM_ON_REPRO else INFO,
-                "%s reproduces with the current file and permissions" % rule_id)
+        live[rule_id] = None  # derived from the SIP graph, not from the binary alone
+    if rule_id in live:
+        # a confirm-on-repro door only counts as confirmed if the live rule still rates it a real
+        # escalation. If the rule now judges it a dead end (e.g. a writable binary whose TCC grant
+        # is reset by the swap -> downgraded to low), the precondition holds but the door does not
+        # open, so record it as a precondition rather than a confirmation.
+        lf = live[rule_id]
+        confirmed_repro = rule_id in CONFIRM_ON_REPRO and not (lf is not None and lf.severity in ("low", "info"))
+        ctx.add("repro", "Rule still fires on the live binary", CONFIRMED if confirmed_repro else INFO,
+                "%s reproduces with the current file and permissions%s" % (
+                    rule_id, "" if confirmed_repro else "; precondition only, not a demonstrated escalation"))
     else:
         ctx.add("repro", "Rule still fires on the live binary", REFUTED,
                 "%s no longer fires (binary, permissions or context changed); re-scan to confirm" % rule_id,

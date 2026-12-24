@@ -47,6 +47,21 @@ def _jobs_for(con, b: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [json.loads(r[0] or "{}") for r in rows]
 
 
+def _always_running(con, path: str) -> bool:
+    """True if the target is a RunAtLoad/KeepAlive launchd daemon.
+
+    Such a daemon is already running, so the eslogger baseline (which only sees *new* execs) never
+    observes its self-start, and any "it ran" during a trigger trace is coincidental. We know it is
+    reachable at boot/login already, so no discovered trigger should be credited for it."""
+    try:
+        r = con.execute("SELECT 1 FROM launchd_jobs j LEFT JOIN binaries b ON b.id=j.binary_id "
+                        "WHERE (b.path=? OR j.program=?) AND (j.run_at_load=1 OR j.keep_alive=1) LIMIT 1",
+                        (path, path)).fetchone()
+        return bool(r)
+    except Exception:
+        return False
+
+
 SYSROOT = {"v": "/"}
 
 
@@ -230,11 +245,19 @@ def auto(con, key: str, seconds: int = 12, who: Optional[system.Principal] = Non
     cands = [c for c in info["candidates"] if c["safety"] == "auto" and c["cmd"]][:max_tries]
     tried = []
     self_starts = False
-    if cands:
+    always_on = _always_running(con, path)
+    info["always_running"] = always_on
+    if cands and not always_on:
         base = fstrace.run_trace(path, min(seconds, 8), None, who, demote, events=["exec", "fork"])
         self_starts = bool(base.get("target_pids")) and not base.get("error")
         info["self_starts"] = self_starts
     for c in cands:
+        if always_on:
+            # no trace can credit a trigger here, so skip the (slow) run and say why
+            tried.append({"cmd": c["cmd"], "source": c["source"], "started_target": True, "credited": False,
+                          "self_starts": True, "error": "always-running RunAtLoad/KeepAlive daemon: "
+                          "already up, so any start during a trace is coincidental", "parents": []})
+            continue
         res = fstrace.run_trace(path, seconds, c["cmd"], who, demote, events=["exec", "fork"])
         started = bool(res.get("target_pids")) and not res.get("error")
         # credit the candidate only if the target does not start on its own
