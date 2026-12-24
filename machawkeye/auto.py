@@ -46,6 +46,8 @@ def _pick_active_door(path, is_root: bool):
     the whole path. Trace-based tests need root, so without root we look past them.
     """
     for e in path.entries:
+        if e.verdict:  # already decided (confirmed or refuted) -- don't re-run it
+            continue
         opts = _active_opts_for(e)
         if opts is None:
             continue
@@ -95,7 +97,9 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
             if picked is None:  # no door on this path has a test we can run now
                 continue
             entry, vopts = picked
-            key = (p.prize, entry.rule, p.identifier or p.target)
+            # group a vendor's many near-identical copies (e.g. ~13 .NET binaries whose signing
+            # identifier carries a per-copy hash) by signing team, so they don't eat the budget.
+            key = (p.prize, entry.rule, p.team_id or p.identifier or p.target)
             if key in seen:
                 continue
             seen.add(key)

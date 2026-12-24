@@ -838,6 +838,47 @@ class CorrelateTest(unittest.TestCase):
         self.assertIsNone(auto._pick_active_door(trace_path, is_root=False))
         self.assertIsNotNone(auto._pick_active_door(trace_path, is_root=True))
 
+    def test_refuted_door_rolls_up_and_counts_without_closing_a_live_path(self):
+        from machawkeye import correlate
+        E = correlate.Entry
+        insert = E(1, "INJ-DYLD-INSERT", "DYLD_INSERT", "t", "critical", 60, "inject-dylib", "", "")
+        port_ref = E(2, "INJ-TASK-PORT", "task port", "t", "info", 70, "ipc", "false-positive", "")
+        # a live door plus a refuted one: path stays open, not false-positive
+        self.assertEqual(correlate._rollup_verdict([insert, port_ref]), "")
+        # every door refuted: the path is closed
+        self.assertEqual(correlate._rollup_verdict([port_ref]), "false-positive")
+        # a confirmed door wins over everything
+        conf = E(3, "FS-LAUNCHD-WRITABLE", "launchd", "t", "critical", 95, "fs-write", "confirmed", "")
+        self.assertEqual(correlate._rollup_verdict([conf, port_ref]), "confirmed")
+        # the summary surfaces the ruled-out door so an --active run shows its work
+        path = correlate.AttackPath(
+            target="/x", is_apple=False, prize="root", prize_caps=[], prize_score=80,
+            entries=[insert, port_ref], pivots=[], reachability={}, severity="critical",
+            confidence="high", verdict="", score=1.0, finding_ids=[1, 2], next_commands=[])
+        self.assertEqual(correlate.summary([path])["refuted_doors"], 1)
+
+    def test_active_dedup_groups_by_signing_team(self):
+        from machawkeye import auto
+        import types
+        # 13 .NET copies: unique per-binary identifiers, one shared signing team
+        made = []
+        for i in range(13):
+            e = types.SimpleNamespace(rule="INJ-TASK-PORT", kind="ipc", finding_id=i, verdict=None)
+            made.append(types.SimpleNamespace(prize="root", entries=[e], verdict="",
+                                              identifier="dotnet-%08x" % i, team_id="UBF8T346G9",
+                                              target="/Applications/x%d" % i,
+                                              reachability={"auto_triggerable": True}))
+        seen = set()
+        kept = 0
+        for p in made:
+            picked = auto._pick_active_door(p, is_root=False)
+            key = (p.prize, picked[0].rule, p.team_id or p.identifier or p.target)
+            if key in seen:
+                continue
+            seen.add(key)
+            kept += 1
+        self.assertEqual(kept, 1, "copies with one signing team were not grouped")
+
     def test_dylib_hijack_into_root_daemon(self):
         p = self.by_target.get("/usr/libexec/tccdeputyd")
         self.assertIsNotNone(p, "no path for tccdeputyd")

@@ -137,6 +137,7 @@ class AttackPath:
     finding_ids: List[int]
     next_commands: List[str]
     identifier: str = ""             # code-signing identifier, for de-duping near-identical targets
+    team_id: str = ""                # signing team id; groups a vendor's many copies (e.g. .NET)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -289,6 +290,32 @@ def _group_findings(con, min_severity: str) -> Dict[str, List[Dict[str, Any]]]:
     return groups
 
 
+def _refuted_doors(con, binary_id: Optional[int], seeded: set) -> List["Entry"]:
+    """Door findings on this binary that a verify pass already *refuted*.
+
+    A refuted finding drops to ``info`` severity and ``false-positive`` status, so it falls out
+    of the live door set entirely -- after ``auto --active`` the path would show no sign the door
+    was tried. We re-attach them (struck through, bottom of the list) so a tested-and-closed door
+    reads as closed, not as never-looked-at. They never seed a path on their own.
+    """
+    if not binary_id:
+        return []
+    try:
+        rows = con.execute("SELECT id, rule, title, severity, detail FROM findings "
+                           "WHERE binary_id=? AND status='false-positive'", (binary_id,)).fetchall()
+    except Exception:
+        return []
+    out: List[Entry] = []
+    for r in rows:
+        r = dict(r)
+        if r["rule"] not in DOORS or r["id"] in seeded:
+            continue
+        d = DOORS[r["rule"]]
+        out.append(Entry(r["id"], r["rule"], d["label"], r["title"], r["severity"], d["ease"],
+                         d["kind"], "false-positive", (r.get("detail") or "")[:300]))
+    return out
+
+
 def _job_for_plist(con, plist_path: str) -> Optional[Dict[str, Any]]:
     try:
         r = con.execute("SELECT label, domain, user, run_at_load, keep_alive, details FROM launchd_jobs "
@@ -370,6 +397,7 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
             d = DOORS[f["rule"]]
             entries.append(Entry(f["id"], f["rule"], d["label"], f["title"], f["severity"], d["ease"], d["kind"],
                                  f.get("verdict") or "", (f.get("detail") or "")[:300]))
+        entries.extend(_refuted_doors(con, bid, {e.finding_id for e in entries}))
         entries.sort(key=lambda e: (-_confirm_rank(e.verdict), -e.ease,
                                      SEVERITY_ORDER.index(e.severity) if e.severity in SEVERITY_ORDER else 9))
 
@@ -390,7 +418,8 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
             prize_score=pscore, entries=entries, pivots=pivots, reachability=reach, severity=severity,
             confidence=confidence, verdict=verdict, score=round(score, 1),
             finding_ids=[e.finding_id for e in entries], next_commands=cmds,
-            identifier=(b or {}).get("identifier") or ""))
+            identifier=(b or {}).get("identifier") or "",
+            team_id=(b or {}).get("team_id") or ""))
     paths.sort(key=lambda p: (-_confirm_rank(p.verdict), -p.score))
     return paths[:limit]
 
@@ -400,11 +429,12 @@ def _confirm_rank(verdict: str) -> int:
 
 
 def _rollup_verdict(entries: List[Entry]) -> str:
-    vs = {e.verdict for e in entries if e.verdict}
-    if "confirmed" in vs:
+    if any(e.verdict == "confirmed" for e in entries):
         return "confirmed"
-    if vs and vs <= {"false-positive"}:
-        return "false-positive"
+    if any(e.verdict == "" for e in entries):
+        return ""  # at least one door is still open
+    if entries and all(e.verdict == "false-positive" for e in entries):
+        return "false-positive"  # every door tested and ruled out
     return ""
 
 
@@ -434,8 +464,9 @@ def _score(entries: List[Entry], reach: Dict[str, Any], pivots: List[Step], psco
         s += 8
     if pivots:
         s += 15 + (10 if pivots[0].confidence in ("confirmed", "high") else 0)
-    if len(entries) > 1:
-        s += min(12, 3 * (len(entries) - 1))  # several independent doors = more robust
+    live = sum(1 for e in entries if e.verdict != "false-positive")
+    if live > 1:
+        s += min(12, 3 * (live - 1))  # several independent live doors = more robust
     if verdict == "confirmed":
         s *= 1.4
     return s
@@ -477,12 +508,13 @@ def _next_commands(target: str, entries: List[Entry], reach: Dict[str, Any], piv
 # --------------------------------------------------------------------------
 def summary(paths: List[AttackPath]) -> Dict[str, Any]:
     by_sev: Dict[str, int] = {}
-    confirmed = 0
+    confirmed = refuted_doors = 0
     for p in paths:
         by_sev[p.severity] = by_sev.get(p.severity, 0) + 1
         if p.verdict == "confirmed":
             confirmed += 1
-    return {"total": len(paths), "confirmed": confirmed,
+        refuted_doors += sum(1 for e in p.entries if e.verdict == "false-positive")
+    return {"total": len(paths), "confirmed": confirmed, "refuted_doors": refuted_doors,
             "by_severity": {s: by_sev.get(s, 0) for s in SEVERITY_ORDER if by_sev.get(s)}}
 
 
@@ -491,8 +523,13 @@ def render_text(paths: List[AttackPath], ui, limit: int = 40, verbose: bool = Fa
         print(ui.dim("no attack paths correlated (try a lower --min-severity, or scan first)"))
         return
     s = summary(paths)
+    verified = []
+    if s["confirmed"]:
+        verified.append("%d confirmed" % s["confirmed"])
+    if s["refuted_doors"]:
+        verified.append("%d door%s tested & ruled out" % (s["refuted_doors"], "" if s["refuted_doors"] == 1 else "s"))
     print(ui.bold("Attack paths: ") + "%d (%s)  %s" % (
-        s["total"], "%d confirmed" % s["confirmed"] if s["confirmed"] else "none verified yet",
+        s["total"], ", ".join(verified) if verified else "none verified yet",
         "  ".join("%s %d" % (ui.sev(k).strip(), v) for k, v in s["by_severity"].items())))
     print()
     for i, p in enumerate(paths[:limit], 1):
