@@ -307,7 +307,7 @@ def cmd_diff(a) -> int:
 
 
 def cmd_report(a) -> int:
-    out = report.render(_open(a.db), a.format, a.min_severity, a.finding)
+    out = report.render(_open(a.db), a.format, a.min_severity, a.finding, db_path=a.db)
     if a.output:
         with open(a.output, "w") as fh:
             fh.write(out)
@@ -368,7 +368,7 @@ def _render_paths(paths, a) -> None:
 def cmd_paths(a) -> int:
     from . import correlate
     con = _open(a.db)
-    paths = correlate.attack_paths(con, min_severity=a.min_severity, limit=a.limit)
+    paths = correlate.attack_paths(con, min_severity=a.min_severity, limit=a.limit, db_path=a.db)
     _render_paths(paths, a)
     if not (a.json or a.md):
         print(ui.dim("verify the leads automatically: machawkeye auto --no-scan --active -d %s" % a.db))
@@ -397,7 +397,7 @@ def cmd_auto(a) -> int:
         print(ui.bold("[2/4] correlating attack paths") + (ui.dim("  (--active: verifying live)") if a.active else ""),
               file=sys.stderr)
     res = auto.run(con, {"active": a.active, "min_severity": a.min_severity, "limit": a.limit,
-                         "active_limit": a.active_limit}, log=log)
+                         "active_limit": a.active_limit, "db_path": dbpath}, log=log)
     if not a.quiet:
         print(ui.bold("[3/4] ranked attack paths"), file=sys.stderr)
         print(file=sys.stderr)
@@ -551,9 +551,17 @@ def cmd_triggers(a) -> int:
         print("  %-10s %-9s %-6s %s" % (c["source"], c["confidence"], c["safety"], c["detail"]))
         if c["cmd"]:
             print("      " + ui.dim("$ " + c["cmd"]))
+    if info.get("self_starts"):
+        print(ui.c("  note: the target starts on its own during a no-trigger baseline (busy system daemon); "
+                   "a candidate that 'starts' it is not credited as a verified trigger.", "33"))
     for t in info.get("tried", []):
-        print("  tried %-60s -> %s%s" % (t["cmd"], ui.c("STARTED TARGET", "1;92") if t["started_target"] else "no",
-                                         (" (" + t["error"] + ")") if t["error"] else ""))
+        if t.get("credited"):
+            verdict = ui.c("VERIFIED TRIGGER", "1;92")
+        elif t["started_target"]:
+            verdict = ui.c("ran, but coincidental (self-starting)", "33")
+        else:
+            verdict = "no"
+        print("  tried %-60s -> %s%s" % (t["cmd"], verdict, (" (" + t["error"] + ")") if t["error"] else ""))
     return 0
 
 
@@ -816,7 +824,21 @@ def main(argv=None) -> int:
     try:
         return a.fn(a) or 0
     except BrokenPipeError:
+        # a closed pipe (e.g. `... | head`): silence the flush-at-exit error too
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
         return 0
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         return 130
+    except __import__("sqlite3").OperationalError as exc:
+        if "readonly" in str(exc).lower() or "read-only" in str(exc).lower():
+            db_arg = getattr(a, "db", None) or getattr(a, "output", None) or DEFAULT_DB
+            print("error: the database '%s' is read-only for this user. It was probably created with `sudo`; "
+                  "re-run this command with `sudo`, or `sudo chown $(id -u) '%s'` to own it."
+                  % (db_arg, db_arg), file=sys.stderr)
+            return 1
+        raise

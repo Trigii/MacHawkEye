@@ -128,7 +128,7 @@ def make_handler(app: App, allowed_hosts):
                     if u.path == "/api/paths":
                         from . import correlate
                         paths = correlate.attack_paths(con, min_severity=g("min", "medium"),
-                                                       limit=_int(qs, "limit", 200))
+                                                       limit=_int(qs, "limit", 200), db_path=app.dbpath)
                         return self._json({"summary": correlate.summary(paths),
                                            "paths": [p.to_dict() for p in paths]})
                     if u.path == "/api/triggers":
@@ -143,7 +143,8 @@ def make_handler(app: App, allowed_hosts):
                         fmt = g("format", "md")
                         ctype = {"html": "text/html; charset=utf-8", "md": "text/markdown; charset=utf-8"}.get(
                             fmt, "application/json")
-                        return self._send(200, report.render(con, fmt, g("min", "low")).encode(), ctype)
+                        return self._send(200, report.render(con, fmt, g("min", "low"),
+                                                             db_path=app.dbpath).encode(), ctype)
                 return self._json({"error": "not found"}, 404)
             except KeyError as exc:
                 return self._json({"error": str(exc)}, 404)

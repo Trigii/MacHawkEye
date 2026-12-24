@@ -175,7 +175,13 @@ def _prize(facts: Dict[str, Any], run_as_root: bool, suid_root: bool,
     return bucket, caps[:8], int(score)
 
 
-def _reachability(con, path: str, binary_id: Optional[int]) -> Dict[str, Any]:
+def _gui_uid(uid: Optional[int]) -> str:
+    # Use the scanned attacker uid; the suggested command is run without a shell, so
+    # a literal $(id -u) would not expand (it split into `gui/$(id` + `-u)/...`).
+    return str(uid) if isinstance(uid, int) else "$(id -u)"
+
+
+def _reachability(con, path: str, binary_id: Optional[int], uid: Optional[int] = None) -> Dict[str, Any]:
     """How the target gets started, from the DB alone (no process scanning)."""
     out: Dict[str, Any] = {"how": [], "trigger": None, "confidence": "low", "auto_triggerable": False}
 
@@ -206,7 +212,7 @@ def _reachability(con, path: str, binary_id: Optional[int]) -> Dict[str, Any]:
             dom, label = j["domain"] or "daemon", j["label"]
             if j["run_at_load"] or j["keep_alive"]:
                 trig = ("sudo launchctl kickstart -k system/%s" % label if "daemon" in dom
-                        else "launchctl kickstart -k gui/$(id -u)/%s" % label)
+                        else "launchctl kickstart -k gui/%s/%s" % (_gui_uid(uid), label))
                 note("launchd %s %s: RunAtLoad/KeepAlive (starts at boot/login, restarted)" % (dom, label),
                      "high", trig, auto=False)
             if det.get("start_interval"):
@@ -291,7 +297,8 @@ def _job_for_plist(con, plist_path: str) -> Optional[Dict[str, Any]]:
     return dict(r) if r else None
 
 
-def _reachability_from_job(job: Dict[str, Any], base: Dict[str, Any]) -> Dict[str, Any]:
+def _reachability_from_job(job: Dict[str, Any], base: Dict[str, Any],
+                           uid: Optional[int] = None) -> Dict[str, Any]:
     det = {}
     try:
         det = json.loads(job.get("details") or "{}")
@@ -306,7 +313,7 @@ def _reachability_from_job(job: Dict[str, Any], base: Dict[str, Any]) -> Dict[st
         how.insert(0, "launchd %s %s: RunAtLoad/KeepAlive (starts at boot/login, restarted)" % (dom, label))
         conf = _best_conf(conf, "high")
         trig = trig or ("sudo launchctl kickstart -k system/%s" % label if "daemon" in dom
-                        else "launchctl kickstart -k gui/$(id -u)/%s" % label)
+                        else "launchctl kickstart -k gui/%s/%s" % (_gui_uid(uid), label))
     elif det.get("start_interval"):
         how.insert(0, "launchd %s: runs every %ds" % (label, det["start_interval"]))
         conf = _best_conf(conf, "high")
@@ -329,8 +336,19 @@ def _job_program(con, plist_path: str) -> Optional[str]:
     return None
 
 
-def attack_paths(con, min_severity: str = "medium", limit: int = 200) -> List[AttackPath]:
-    """Correlate findings into ranked attack paths (read-only, DB only)."""
+def attack_paths(con, min_severity: str = "medium", limit: int = 200,
+                 db_path: Optional[str] = None) -> List[AttackPath]:
+    """Correlate findings into ranked attack paths (read-only, DB only).
+
+    ``db_path`` (if given) is woven into the suggested commands as ``-d <db>`` so
+    they act on this scan and not the default database.
+    """
+    try:
+        meta = views.overview(con)["meta"]
+    except Exception:
+        meta = {}
+    uid = meta.get("principal_uid")
+    uid = uid if isinstance(uid, int) else None
     paths: List[AttackPath] = []
     for target, findings in _group_findings(con, min_severity).items():
         b = views.binary(con, target)
@@ -354,9 +372,9 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200) -> List[At
         entries.sort(key=lambda e: (-_confirm_rank(e.verdict), -e.ease,
                                      SEVERITY_ORDER.index(e.severity) if e.severity in SEVERITY_ORDER else 9))
 
-        reach = _reachability(con, target, bid)
+        reach = _reachability(con, target, bid, uid)
         if job is not None:
-            reach = _reachability_from_job(job, reach)
+            reach = _reachability_from_job(job, reach, uid)
 
         severity = "info"
         for e in entries:
@@ -364,7 +382,7 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200) -> List[At
         verdict = _rollup_verdict(entries)
         confidence = _path_confidence(entries, reach, pivots, verdict)
         score = _score(entries, reach, pivots, pscore, verdict, severity)
-        cmds = _next_commands(target, entries, reach, pivots)
+        cmds = _next_commands(target, entries, reach, pivots, db_path)
 
         paths.append(AttackPath(
             target=target, is_apple=bool((b or {}).get("is_apple")), prize=bucket, prize_caps=caps,
@@ -402,8 +420,11 @@ def _path_confidence(entries: List[Entry], reach: Dict[str, Any], pivots: List[S
 
 def _score(entries: List[Entry], reach: Dict[str, Any], pivots: List[Step], pscore: int,
            verdict: str, severity: str) -> float:
-    s = float(pscore)
-    s += SEVERITY_SCORE.get(severity, 0) * 0.4
+    # Severity leads: a critical path must never sink below a richer medium one, or the
+    # most serious leads (e.g. task-port criticals) drop out of the top N and `auto` never
+    # probes them. Prize, door ease, reachability and pivots order paths *within* a tier.
+    s = SEVERITY_SCORE.get(severity, 0) * 10.0
+    s += pscore * 0.5
     if entries:
         s += entries[0].ease * 0.3
     s += {"confirmed": 25, "high": 15, "medium": 8, "low": 2, "none": 0}.get(reach.get("confidence", "low"), 0)
@@ -418,25 +439,29 @@ def _score(entries: List[Entry], reach: Dict[str, Any], pivots: List[Step], psco
     return s
 
 
-def _next_commands(target: str, entries: List[Entry], reach: Dict[str, Any], pivots: List[Step]) -> List[str]:
+def _next_commands(target: str, entries: List[Entry], reach: Dict[str, Any], pivots: List[Step],
+                   db_path: Optional[str] = None) -> List[str]:
+    # Carry the scan's own database into every command, or they would read and write the
+    # default machawkeye.db instead of the scan the paths came from.
+    d = (" -d '%s'" % db_path) if db_path and db_path != "machawkeye.db" else ""
     cmds: List[str] = []
     best = entries[0] if entries else None
     fid = best.finding_id if best else None
     if best and best.rule == "INJ-TASK-PORT":
-        cmds.append("sudo machawkeye verify %d --probe" % fid)
+        cmds.append("sudo machawkeye verify%s %d --probe" % (d, fid))
     elif best and (best.kind in ("race", "fs-write", "env") or any(pivots)):
         trig = reach.get("trigger")
         if not reach.get("auto_triggerable"):
-            cmds.append("sudo machawkeye triggers '%s' --auto" % target)
-        cmds.append("sudo machawkeye verify %d --trace 30 --probe-tmp%s"
-                    % (fid, (" --trigger-cmd '%s'" % trig) if trig else ""))
+            cmds.append("sudo machawkeye triggers%s '%s' --auto" % (d, target))
+        cmds.append("sudo machawkeye verify%s %d --trace 30 --probe-tmp%s"
+                    % (d, fid, (" --trigger-cmd '%s'" % trig) if trig else ""))
     elif fid is not None:
-        cmds.append("machawkeye verify %d" % fid)
+        cmds.append("machawkeye verify%s %d" % (d, fid))
     if pivots:
-        cmds.append("machawkeye sipgraph --root '%s'" % pivots[0].evidence.get("root", target))
-    cmds.append("machawkeye show '%s'" % target)
+        cmds.append("machawkeye sipgraph%s --root '%s'" % (d, pivots[0].evidence.get("root", target)))
+    cmds.append("machawkeye show%s '%s'" % (d, target))
     if fid is not None:
-        cmds.append("machawkeye report --finding %d" % fid)
+        cmds.append("machawkeye report%s --finding %d" % (d, fid))
     seen, uniq = set(), []
     for c in cmds:
         if c not in seen:

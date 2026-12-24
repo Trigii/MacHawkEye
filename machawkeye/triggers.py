@@ -29,6 +29,14 @@ from typing import Any, Dict, List, Optional
 from . import system, views
 
 CLI_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/local/bin/", "/opt/homebrew/bin/")
+# CLIs we must never auto-run even with `-h`: they can change the machine's state, take a long
+# time, or are the init system itself. They stay listed as candidates but as "manual".
+UNSAFE_CLI = {"launchd", "shutdown", "reboot", "halt", "sysdiagnose", "spindump", "rm", "dd", "mkfs",
+              "kextload", "kextunload", "csrutil", "nvram", "fdesetup", "diskutil", "pmset", "systemsetup",
+              "scutil", "killall", "kill", "pkill", "softwareupdate", "installer", "bless", "tmutil",
+              "mount", "umount", "fsck", "purge", "reset", "erase", "nologin", "halt", "init"}
+# Apps that are disruptive to pop open unattended.
+UNSAFE_APPS = {"Setup Assistant", "Installer", "Migration Assistant", "Disk Utility", "App Store"}
 
 
 def _jobs_for(con, b: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -47,9 +55,12 @@ def _launchable(con, path: str, who: system.Principal) -> Optional[Dict[str, Any
         path = path[len(sr.rstrip("/")):]
     if ".app/Contents/MacOS/" in path:
         app = path.split("/Contents/MacOS/")[0]
-        return {"cmd": "open -a '%s'" % app, "safety": "auto", "how": "open the app"}
+        app_name = os.path.basename(app)[:-len(".app")] if app.endswith(".app") else os.path.basename(app)
+        safe = app_name not in UNSAFE_APPS
+        return {"cmd": "open -a '%s'" % app, "safety": "auto" if safe else "manual", "how": "open the app"}
     if path.startswith(CLI_DIRS):
-        return {"cmd": "%s -h" % path, "safety": "auto", "how": "run the CLI tool"}
+        safe = os.path.basename(path) not in UNSAFE_CLI
+        return {"cmd": "%s -h" % path, "safety": "auto" if safe else "manual", "how": "run the CLI tool"}
     return None
 
 
@@ -195,21 +206,39 @@ def discover(con, key: str, who: Optional[system.Principal] = None, deep: bool =
 
 
 def auto(con, key: str, seconds: int = 12, who: Optional[system.Principal] = None,
-         max_tries: int = 8) -> Dict[str, Any]:
-    """Try the ``auto`` candidates under an eslogger exec watch; store the ones that start the target."""
+         max_tries: int = 8, deep: bool = False) -> Dict[str, Any]:
+    """Try the ``auto`` candidates under an eslogger exec watch; store the ones that start the target.
+
+    ``deep`` controls the (slow) scan of other binaries for references; the automated flow
+    leaves it off because launchd / direct-launch candidates fire most targets and the
+    reference scan re-reads thousands of binaries per target.
+
+    A short no-trigger **baseline** runs first: a target that starts on its own during the
+    baseline (busy system daemons like ``mds``/``storagekitd``) is self-starting, so a later
+    "it ran" is coincidental and is *not* stored as a verified trigger.
+    """
     from . import fstrace
     from .verify import _principal_ids, _run_as
-    info = discover(con, key, who)
+    info = discover(con, key, who, deep=deep)
     path = info["path"]
     if who is None:
         who = system.Principal.current()
     gid, gids = _principal_ids(who)
+    demote = _run_as(who.uid, gid, gids)
+    cands = [c for c in info["candidates"] if c["safety"] == "auto" and c["cmd"]][:max_tries]
     tried = []
-    for c in [c for c in info["candidates"] if c["safety"] == "auto" and c["cmd"]][:max_tries]:
-        res = fstrace.run_trace(path, seconds, c["cmd"], who, _run_as(who.uid, gid, gids), events=["exec", "fork"])
-        ok = bool(res.get("target_pids")) and not res.get("error")
-        tried.append({"cmd": c["cmd"], "source": c["source"], "started_target": ok, "error": res.get("error", ""),
-                      "parents": res.get("parents", [])})
+    self_starts = False
+    if cands:
+        base = fstrace.run_trace(path, min(seconds, 8), None, who, demote, events=["exec", "fork"])
+        self_starts = bool(base.get("target_pids")) and not base.get("error")
+        info["self_starts"] = self_starts
+    for c in cands:
+        res = fstrace.run_trace(path, seconds, c["cmd"], who, demote, events=["exec", "fork"])
+        started = bool(res.get("target_pids")) and not res.get("error")
+        # credit the candidate only if the target does not start on its own
+        ok = started and not self_starts
+        tried.append({"cmd": c["cmd"], "source": c["source"], "started_target": started, "credited": ok,
+                      "self_starts": self_starts, "error": res.get("error", ""), "parents": res.get("parents", [])})
         if ok:
             con.execute("INSERT OR REPLACE INTO triggers VALUES (?,?,?,?,?)",
                         (path, c["cmd"], c["source"], 1, time.strftime("%Y-%m-%d %H:%M:%S")))

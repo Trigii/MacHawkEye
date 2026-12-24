@@ -50,7 +50,8 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
         log("sipgraph skipped: %s" % exc)
 
     min_sev = opts.get("min_severity", "medium")
-    paths = correlate.attack_paths(con, min_severity=min_sev, limit=opts.get("limit", 200))
+    db_path = opts.get("db_path")
+    paths = correlate.attack_paths(con, min_severity=min_sev, limit=opts.get("limit", 200), db_path=db_path)
     log("correlated %d attack paths" % len(paths))
 
     verified = 0
@@ -59,7 +60,13 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
     if opts.get("active") and not active:
         log("--active ignored: needs a live macOS host (not an offline sysroot)")
     if active:
+        import os
         from . import triggers, verify
+        is_root = os.getuid() == 0
+        if not is_root:
+            log("NOTE: not running as root. eslogger traces (the --trace checks) need `sudo` and Full Disk "
+                "Access for your terminal, so they will be skipped; only read-only and task-port probes run. "
+                "Re-run with `sudo` for the full active pass.")
         top = paths[: opts.get("active_limit", 15)]
         for p in top:
             if p.verdict:  # already decided in a previous run
@@ -68,6 +75,8 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
             vopts = _active_opts_for(best)
             if vopts is None:
                 continue
+            if vopts.get("trace") and not is_root:
+                continue  # an eslogger trace without root would only fail; don't waste minutes on it
             if vopts.get("trace") and p.reachability.get("auto_triggerable") is False:
                 try:
                     log("  discovering a trigger for %s..." % p.target)
@@ -83,7 +92,7 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
                     verified += 1
             except Exception as exc:
                 log("  verify failed for #%s: %s" % (best.finding_id, exc))
-        paths = correlate.attack_paths(con, min_severity=min_sev, limit=opts.get("limit", 200))
+        paths = correlate.attack_paths(con, min_severity=min_sev, limit=opts.get("limit", 200), db_path=db_path)
         log("re-correlated after %d verification(s)" % verified)
 
     return {"paths": paths, "verified": verified, "active": active,

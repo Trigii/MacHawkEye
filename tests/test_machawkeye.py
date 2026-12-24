@@ -670,7 +670,8 @@ class MultiprocessingSafetyTest(unittest.TestCase):
         # Without this guard, every spawned worker re-runs the launcher -> a fresh
         # scan each -> RuntimeError, and the parent wrote an empty DB as success.
         mhe = os.path.join(os.path.dirname(HERE), "mhe")
-        src = open(mhe).read()
+        with open(mhe) as fh:
+            src = fh.read()
         self.assertIn('if __name__ == "__main__":', src)
         guard = src.index('if __name__ == "__main__":')
         self.assertLess(guard, src.index("sys.exit(main())"),
@@ -730,6 +731,45 @@ class MultiprocessingSafetyTest(unittest.TestCase):
         self.assertTrue(getattr(prog, "pool_broken", False))
 
 
+class TriggerSafetyAndErrorsTest(unittest.TestCase):
+    def test_unsafe_clis_are_not_auto(self):
+        from machawkeye import triggers
+        triggers.SYSROOT["v"] = "/"
+        who = system.Principal.current()
+        for danger in ("/sbin/launchd", "/usr/bin/sysdiagnose", "/usr/sbin/diskutil"):
+            d = triggers._launchable(None, danger, who)
+            self.assertIsNotNone(d)
+            self.assertEqual(d["safety"], "manual", "%s should not be auto-run" % danger)
+        ok = triggers._launchable(None, "/usr/bin/some_harmless_tool", who)
+        self.assertEqual(ok["safety"], "auto")
+        app = triggers._launchable(None, "/Applications/App Store.app/Contents/MacOS/App Store", who)
+        self.assertEqual(app["safety"], "manual")
+
+    def test_readonly_database_reports_cleanly(self):
+        import sqlite3
+        from machawkeye import cli
+        tmp = tempfile.mkdtemp(prefix="mhe_ro_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        dbp = os.path.join(tmp, "x.db")
+        db.init(dbp).close()
+        orig = cli.cmd_overview
+
+        def boom(a):
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+        cli.cmd_overview = boom
+        buf = io.StringIO()
+        try:
+            from contextlib import redirect_stderr
+            with redirect_stderr(buf):
+                rc = cli.main(["overview", "-d", dbp])
+        finally:
+            cli.cmd_overview = orig
+        self.assertEqual(rc, 1)
+        self.assertIn("read-only", buf.getvalue())
+        self.assertNotIn("Traceback", buf.getvalue())
+
+
 class CorrelateTest(unittest.TestCase):
     """The correlation brain: findings -> ranked door -> pivots -> prize paths."""
 
@@ -760,6 +800,22 @@ class CorrelateTest(unittest.TestCase):
         self.assertEqual(scores, sorted(scores, reverse=True))
         # critical paths outrank the lowest ones
         self.assertEqual(self.paths[0].severity, "critical")
+
+    def test_severity_leads_the_ranking(self):
+        # a critical finding must never sink below a lower-severity one, or `auto` would
+        # never reach the most serious leads. Among unverified paths severity is non-increasing.
+        order = [rules.SEVERITY_ORDER.index(p.severity) for p in self.paths if not p.verdict]
+        self.assertEqual(order, sorted(order))
+
+    def test_commands_carry_db_and_real_uid(self):
+        from machawkeye import correlate
+        paths = correlate.attack_paths(self.con, min_severity="medium", db_path="/tmp/custom.db")
+        allcmds = [c for p in paths for c in p.next_commands]
+        self.assertTrue(allcmds)
+        self.assertTrue(any("-d '/tmp/custom.db'" in c for c in allcmds), "commands omit -d <db>")
+        # a launchctl trigger must use a numeric uid, not an unexpanded $(id -u)
+        trigs = [p.reachability.get("trigger") or "" for p in paths]
+        self.assertFalse(any("$(id -u)" in t for t in trigs), "trigger has an unexpanded $(id -u)")
 
     def test_dylib_hijack_into_root_daemon(self):
         p = self.by_target.get("/usr/libexec/tccdeputyd")

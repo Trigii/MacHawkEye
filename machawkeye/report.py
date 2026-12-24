@@ -15,19 +15,20 @@ def _os_line(meta: Dict[str, Any]) -> str:
                                 o.get("arch")) if x) or o.get("platform", "?")
 
 
-def gather(con, min_severity: str = "low", limit: int = 2000) -> Dict[str, Any]:
+def gather(con, min_severity: str = "low", limit: int = 2000, db_path: Optional[str] = None) -> Dict[str, Any]:
     from . import correlate
     sev = SEVERITY_ORDER[: SEVERITY_ORDER.index(min_severity) + 1]
     try:
-        paths = [p.to_dict() for p in correlate.attack_paths(con, min_severity="medium", limit=200)]
+        paths = [p.to_dict() for p in correlate.attack_paths(con, min_severity="medium", limit=200,
+                                                              db_path=db_path)]
     except Exception:
         paths = []
     return {"overview": views.overview(con), "findings": views.findings(con, severity=sev, limit=limit),
             "attack_paths": paths}
 
 
-def markdown(con, min_severity: str = "low") -> str:
-    data = gather(con, min_severity)
+def markdown(con, min_severity: str = "low", db_path: Optional[str] = None) -> str:
+    data = gather(con, min_severity, db_path=db_path)
     ov, meta = data["overview"], data["overview"]["meta"]
     lines = ["# MacHawkEye report", "",
              "- **System:** %s" % _os_line(meta),
@@ -41,7 +42,7 @@ def markdown(con, min_severity: str = "low") -> str:
         lines += ["", "### Coverage warnings", ""] + ["- %s" % w for w in meta["warnings"]]
     from . import correlate
     try:
-        paths = correlate.attack_paths(con, min_severity="medium", limit=200)
+        paths = correlate.attack_paths(con, min_severity="medium", limit=200, db_path=db_path)
     except Exception:
         paths = []
     if paths:
@@ -156,11 +157,12 @@ code,pre{font-family:ui-monospace,Menlo,monospace;font-size:12px}pre{background:
         sev, "\n".join(rows))
 
 
-def render(con, fmt: str, min_severity: str = "low", finding: Optional[int] = None) -> str:
+def render(con, fmt: str, min_severity: str = "low", finding: Optional[int] = None,
+           db_path: Optional[str] = None) -> str:
     if finding is not None:
         return bounty_draft(con, finding)
     if fmt == "md":
-        return markdown(con, min_severity)
+        return markdown(con, min_severity, db_path=db_path)
     if fmt == "html":
         return html_report(con, min_severity)
     if fmt == "sarif":

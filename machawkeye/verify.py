@@ -793,18 +793,24 @@ def verify_finding(con, finding: Dict[str, Any], opts: Optional[Dict[str, Any]] 
     v.os_build = (system.os_info().get("build", "") if not ctx.offline and system.IS_MACOS
                   else (meta.get("os") or {}).get("build", ""))
     blocking = [c for c in ctx.checks if c.blocking and c.status == REFUTED]
-    dynamic_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "writable", "probe_tmp")
-                     for c in ctx.checks) or \
-        any(c.id == "repro" and c.status == CONFIRMED for c in ctx.checks)
+    # an *active* test (a probe / trace) actually exercised the behaviour; a confirmed
+    # "repro" only means the static precondition (writable/hijackable file, permission state)
+    # still holds live — the exploit has not been run.
+    active_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "probe_tmp") for c in ctx.checks)
+    repro_ok = any(c.id in ("repro", "writable") and c.status == CONFIRMED for c in ctx.checks)
     if blocking:
         v.verdict, v.severity_after = REFUTED, "info"
         v.summary = "Refuted: " + "; ".join(c.detail or c.title for c in blocking)
     elif ctx.no_impact:
         v.verdict, v.severity_after = REFUTED, "low"
         v.summary = "Preconditions hold but the attacker gains nothing beyond the user: likely no impact"
-    elif dynamic_ok:
+    elif active_ok:
         v.verdict, v.severity_after = CONFIRMED, sev
-        v.summary = "Confirmed on the live system; finish the PoC and the manual items"
+        v.summary = "Confirmed on the live system by an active test; finish the PoC and the manual items"
+    elif repro_ok:
+        v.verdict, v.severity_after = CONFIRMED, sev
+        v.summary = ("Preconditions reproduced live (the file is writable/hijackable as modelled) but no exploit "
+                     "was executed: build and run the PoC to prove impact before relying on this.")
     else:
         v.verdict = MANUAL
         v.severity_after = _lower(sev) if ctx.platform_block else sev
