@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -104,6 +105,7 @@ class Entry:
     kind: str
     verdict: str = ""
     detail: str = ""
+    note: str = ""        # e.g. "equivalent copy tested elsewhere" for a sibling of a verified door
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -421,6 +423,7 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
             identifier=(b or {}).get("identifier") or "",
             team_id=(b or {}).get("team_id") or ""))
     paths.sort(key=lambda p: (-_confirm_rank(p.verdict), -p.score))
+    annotate_siblings(paths)
     return paths[:limit]
 
 
@@ -506,6 +509,53 @@ def _next_commands(target: str, entries: List[Entry], reach: Dict[str, Any], piv
 # --------------------------------------------------------------------------
 # Rendering
 # --------------------------------------------------------------------------
+_COPY_HASH = re.compile(r"[-_.][0-9a-f]{8,}$", re.I)
+
+
+def _product(ident: str) -> str:
+    """A signing identifier with its per-copy hash stripped, e.g. ``dotnet-55554944`` -> ``dotnet``.
+
+    macOS ships many identical copies of a vendor's binary (the ~13 .NET copies), each with a
+    unique hash tacked onto an otherwise-shared identifier. Stripping that groups the copies while
+    keeping genuinely different products of the same vendor apart (unlike grouping by team alone).
+    """
+    s, prev = ident or "", None
+    while s != prev:
+        prev, s = s, _COPY_HASH.sub("", s)
+    return s
+
+
+def group_key(path: "AttackPath", rule: str) -> Tuple[str, str, str]:
+    """Identity of a path for de-duping the active budget: prize + door + which product.
+
+    Keyed on the hash-stripped signing identifier (then team, then target) so a vendor's many
+    identical copies share one slot, without collapsing two distinct products of that vendor.
+    """
+    base = _product(path.identifier) or path.team_id or path.target
+    return (path.prize, rule, base)
+
+
+def annotate_siblings(paths: List[AttackPath]) -> None:
+    """Mark an open door whose equivalent (same product + door) was already tested on a sibling.
+
+    After ``auto --active`` probes one of a vendor's copies, the other copies still carry the same
+    door wide open. They are distinct binaries, so we do not call them refuted -- we note that an
+    equivalent door was tested elsewhere, so the list does not read as untouched."""
+    tested: Dict[Tuple[str, str, str], str] = {}
+    for p in paths:
+        for e in p.entries:
+            if e.verdict in ("confirmed", "false-positive"):
+                tested[group_key(p, e.rule)] = e.verdict
+    for p in paths:
+        for e in p.entries:
+            if e.verdict:
+                continue
+            seen = tested.get(group_key(p, e.rule))
+            if seen:
+                e.note = "equivalent copy %s elsewhere" % (
+                    "confirmed" if seen == "confirmed" else "tested & ruled out")
+
+
 def summary(paths: List[AttackPath]) -> Dict[str, Any]:
     by_sev: Dict[str, int] = {}
     confirmed = refuted_doors = 0
@@ -539,7 +589,9 @@ def render_text(paths: List[AttackPath], ui, limit: int = 40, verbose: bool = Fa
         print("      target   %s%s" % (p.target, ui.dim("  [Apple]") if p.is_apple else ""))
         print("      prize    %s%s" % (p.prize, ui.dim("  (%s)" % ", ".join(p.prize_caps[:5]) if p.prize_caps else "")))
         print("      doors    " + "; ".join(
-            "%s%s" % (e.label, {"confirmed": ui.c(" ✓", "32"), "false-positive": ui.c(" ✗", "31")}.get(e.verdict, ""))
+            "%s%s%s" % (e.label,
+                        {"confirmed": ui.c(" ✓", "32"), "false-positive": ui.c(" ✗", "31")}.get(e.verdict, ""),
+                        ui.dim(" (%s)" % e.note) if e.note else "")
             for e in p.entries[:4]))
         for st in p.pivots:
             print("      pivot    %s %s" % (st.label, ui.dim("(%s)" % st.confidence)))
@@ -567,7 +619,8 @@ def render_markdown(paths: List[AttackPath], limit: int = 100) -> str:
         out.append("- **Doors (easiest first):**")
         for e in p.entries:
             v = {"confirmed": " ✅", "false-positive": " ❌"}.get(e.verdict, "")
-            out.append("  - `%s` (#%d, %s, ease %d)%s — %s" % (e.rule, e.finding_id, e.severity, e.ease, v, e.label))
+            note = " _(%s)_" % e.note if e.note else ""
+            out.append("  - `%s` (#%d, %s, ease %d)%s — %s%s" % (e.rule, e.finding_id, e.severity, e.ease, v, e.label, note))
         if p.pivots:
             out.append("- **Pivots:**")
             for st in p.pivots:

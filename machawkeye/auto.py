@@ -98,8 +98,9 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
                 continue
             entry, vopts = picked
             # group a vendor's many near-identical copies (e.g. ~13 .NET binaries whose signing
-            # identifier carries a per-copy hash) by signing team, so they don't eat the budget.
-            key = (p.prize, entry.rule, p.team_id or p.identifier or p.target)
+            # identifier carries a per-copy hash) so they don't eat the budget, without collapsing
+            # two distinct products of the same vendor.
+            key = correlate.group_key(p, entry.rule)
             if key in seen:
                 continue
             seen.add(key)

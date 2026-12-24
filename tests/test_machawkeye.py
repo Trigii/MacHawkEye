@@ -857,27 +857,38 @@ class CorrelateTest(unittest.TestCase):
             confidence="high", verdict="", score=1.0, finding_ids=[1, 2], next_commands=[])
         self.assertEqual(correlate.summary([path])["refuted_doors"], 1)
 
-    def test_active_dedup_groups_by_signing_team(self):
-        from machawkeye import auto
-        import types
-        # 13 .NET copies: unique per-binary identifiers, one shared signing team
-        made = []
-        for i in range(13):
-            e = types.SimpleNamespace(rule="INJ-TASK-PORT", kind="ipc", finding_id=i, verdict=None)
-            made.append(types.SimpleNamespace(prize="root", entries=[e], verdict="",
-                                              identifier="dotnet-%08x" % i, team_id="UBF8T346G9",
-                                              target="/Applications/x%d" % i,
-                                              reachability={"auto_triggerable": True}))
-        seen = set()
-        kept = 0
-        for p in made:
-            picked = auto._pick_active_door(p, is_root=False)
-            key = (p.prize, picked[0].rule, p.team_id or p.identifier or p.target)
-            if key in seen:
-                continue
-            seen.add(key)
-            kept += 1
-        self.assertEqual(kept, 1, "copies with one signing team were not grouped")
+    def test_active_dedup_groups_vendor_copies_but_not_distinct_products(self):
+        from machawkeye import correlate
+        # 13 .NET copies share a product id (hash stripped); two other MS products stay distinct
+        def path(ident):
+            e = correlate.Entry(1, "INJ-TASK-PORT", "task port", "t", "critical", 70, "ipc")
+            return correlate.AttackPath(
+                target="/x/" + ident, is_apple=False, prize="root", prize_caps=[], prize_score=80,
+                entries=[e], pivots=[], reachability={}, severity="critical", confidence="high",
+                verdict="", score=1.0, finding_ids=[1], next_commands=[], identifier=ident,
+                team_id="UBF8T346G9")
+        made = [path("dotnet-%08xabcd" % i) for i in range(13)]
+        made += [path("com.microsoft.VSCode"), path("com.microsoft.edgemac")]
+        keys = {correlate.group_key(p, p.entries[0].rule) for p in made}
+        # 13 dotnet copies collapse to one; the two other products keep their own slots
+        self.assertEqual(len(keys), 3)
+
+    def test_sibling_copy_annotated_when_one_is_tested(self):
+        from machawkeye import correlate
+        def path(ident, verdict):
+            e = correlate.Entry(1, "INJ-TASK-PORT", "task port", "t", "critical", 70, "ipc", verdict=verdict)
+            return correlate.AttackPath(
+                target="/x/" + ident, is_apple=False, prize="root", prize_caps=[], prize_score=80,
+                entries=[e], pivots=[], reachability={}, severity="critical", confidence="high",
+                verdict="", score=1.0, finding_ids=[1], next_commands=[], identifier=ident,
+                team_id="UBF8T346G9")
+        tested = path("dotnet-aaaaaaaa11", "false-positive")
+        sibling = path("dotnet-bbbbbbbb22", "")
+        other = path("com.microsoft.VSCode", "")
+        correlate.annotate_siblings([tested, sibling, other])
+        self.assertIn("equivalent copy", sibling.entries[0].note)
+        self.assertEqual(sibling.entries[0].verdict, "", "a sibling must not be marked refuted")
+        self.assertEqual(other.entries[0].note, "", "an unrelated product must not be annotated")
 
     def test_dylib_hijack_into_root_daemon(self):
         p = self.by_target.get("/usr/libexec/tccdeputyd")
