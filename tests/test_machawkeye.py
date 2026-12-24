@@ -889,6 +889,8 @@ class CorrelateTest(unittest.TestCase):
         self.assertIn("equivalent copy", sibling.entries[0].note)
         self.assertEqual(sibling.entries[0].verdict, "", "a sibling must not be marked refuted")
         self.assertEqual(other.entries[0].note, "", "an unrelated product must not be annotated")
+        # a copy whose door was ruled out elsewhere is demoted below an untouched same-sev lead
+        self.assertLess(sibling.score, other.score)
 
     def test_dylib_hijack_into_root_daemon(self):
         p = self.by_target.get("/usr/libexec/tccdeputyd")

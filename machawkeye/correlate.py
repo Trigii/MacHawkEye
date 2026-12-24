@@ -422,8 +422,8 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
             finding_ids=[e.finding_id for e in entries], next_commands=cmds,
             identifier=(b or {}).get("identifier") or "",
             team_id=(b or {}).get("team_id") or ""))
+    annotate_siblings(paths)  # may demote copies whose door was ruled out on a sibling
     paths.sort(key=lambda p: (-_confirm_rank(p.verdict), -p.score))
-    annotate_siblings(paths)
     return paths[:limit]
 
 
@@ -547,6 +547,7 @@ def annotate_siblings(paths: List[AttackPath]) -> None:
             if e.verdict in ("confirmed", "false-positive"):
                 tested[group_key(p, e.rule)] = e.verdict
     for p in paths:
+        ruled_out = False
         for e in p.entries:
             if e.verdict:
                 continue
@@ -554,6 +555,11 @@ def annotate_siblings(paths: List[AttackPath]) -> None:
             if seen:
                 e.note = "equivalent copy %s elsewhere" % (
                     "confirmed" if seen == "confirmed" else "tested & ruled out")
+                ruled_out = ruled_out or seen == "false-positive"
+        # a copy whose easiest actionable door was already ruled out on a sibling is a weaker lead
+        # than an untouched one of the same severity: nudge it down so fresh leads surface first.
+        if ruled_out:
+            p.score = round(max(0.0, p.score - 2.0), 1)
 
 
 def summary(paths: List[AttackPath]) -> Dict[str, Any]:
