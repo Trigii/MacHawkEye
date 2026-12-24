@@ -136,6 +136,7 @@ class AttackPath:
     score: float
     finding_ids: List[int]
     next_commands: List[str]
+    identifier: str = ""             # code-signing identifier, for de-duping near-identical targets
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -388,7 +389,8 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
             target=target, is_apple=bool((b or {}).get("is_apple")), prize=bucket, prize_caps=caps,
             prize_score=pscore, entries=entries, pivots=pivots, reachability=reach, severity=severity,
             confidence=confidence, verdict=verdict, score=round(score, 1),
-            finding_ids=[e.finding_id for e in entries], next_commands=cmds))
+            finding_ids=[e.finding_id for e in entries], next_commands=cmds,
+            identifier=(b or {}).get("identifier") or ""))
     paths.sort(key=lambda p: (-_confirm_rank(p.verdict), -p.score))
     return paths[:limit]
 

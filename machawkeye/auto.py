@@ -28,14 +28,31 @@ from . import correlate, db, system, views
 
 
 def _active_opts_for(entry) -> Optional[Dict[str, Any]]:
-    """verify options suited to a door, or None to skip active tests for it."""
+    """verify options suited to a door, or None if the door has no safe unattended test."""
     if entry is None:
         return None
     if entry.rule == "INJ-TASK-PORT":
         return {"probe": True, "trace": 0, "trigger_cmd": None, "probe_tmp": False}
     if entry.kind in ("fs-write", "race", "env") or entry.rule.startswith("SIP-"):
         return {"probe": False, "trace": 30, "trigger_cmd": None, "probe_tmp": True}
-    return None  # ipc / inject-dylib etc.: no safe unattended active test yet
+    return None  # ipc / inject-dylib / dyld-insert etc.: no safe unattended active test yet
+
+
+def _pick_active_door(path, is_root: bool):
+    """The first door of ``path`` that has an active test we can run now (entry, opts), or None.
+
+    A path's easiest door is often one with no unattended test (e.g. DYLD_INSERT); we must
+    still probe its *other* doors (e.g. a task port on the same binary) instead of skipping
+    the whole path. Trace-based tests need root, so without root we look past them.
+    """
+    for e in path.entries:
+        opts = _active_opts_for(e)
+        if opts is None:
+            continue
+        if opts.get("trace") and not is_root:
+            continue
+        return e, opts
+    return None
 
 
 def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
@@ -67,16 +84,21 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
             log("NOTE: not running as root. eslogger traces (the --trace checks) need `sudo` and Full Disk "
                 "Access for your terminal, so they will be skipped; only read-only and task-port probes run. "
                 "Re-run with `sudo` for the full active pass.")
-        top = paths[: opts.get("active_limit", 15)]
-        for p in top:
+        budget = opts.get("active_limit", 15)
+        seen = set()  # don't spend the budget on near-identical clones (e.g. many .NET copies)
+        for p in paths:
+            if verified >= budget:
+                break
             if p.verdict:  # already decided in a previous run
                 continue
-            best = p.entries[0] if p.entries else None
-            vopts = _active_opts_for(best)
-            if vopts is None:
+            picked = _pick_active_door(p, is_root)
+            if picked is None:  # no door on this path has a test we can run now
                 continue
-            if vopts.get("trace") and not is_root:
-                continue  # an eslogger trace without root would only fail; don't waste minutes on it
+            entry, vopts = picked
+            key = (p.prize, entry.rule, p.identifier or p.target)
+            if key in seen:
+                continue
+            seen.add(key)
             if vopts.get("trace") and p.reachability.get("auto_triggerable") is False:
                 try:
                     log("  discovering a trigger for %s..." % p.target)
@@ -84,14 +106,14 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
                 except Exception as exc:
                     log("  trigger discovery failed: %s" % exc)
             try:
-                for f in verify.resolve_finding(con, str(best.finding_id)):
+                for f in verify.resolve_finding(con, str(entry.finding_id)):
                     log("  verifying #%d %s (%s)..." % (f["id"], f["rule"],
                                                         "probe" if vopts.get("probe") else "trace"))
                     v = verify.verify_finding(con, f, vopts)
                     verify.save(con, v, vopts)
                     verified += 1
             except Exception as exc:
-                log("  verify failed for #%s: %s" % (best.finding_id, exc))
+                log("  verify failed for #%s: %s" % (entry.finding_id, exc))
         paths = correlate.attack_paths(con, min_severity=min_sev, limit=opts.get("limit", 200), db_path=db_path)
         log("re-correlated after %d verification(s)" % verified)
 

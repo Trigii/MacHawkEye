@@ -817,6 +817,27 @@ class CorrelateTest(unittest.TestCase):
         trigs = [p.reachability.get("trigger") or "" for p in paths]
         self.assertFalse(any("$(id -u)" in t for t in trigs), "trigger has an unexpanded $(id -u)")
 
+    def test_active_door_picks_a_probeable_secondary(self):
+        # regression: a path whose easiest door has no unattended test (DYLD_INSERT) must still
+        # be verified through a later door that does (a task port), not skipped entirely.
+        from machawkeye import auto
+        import types
+        e_insert = types.SimpleNamespace(rule="INJ-DYLD-INSERT", kind="inject-dylib", finding_id=1, verdict=None)
+        e_port = types.SimpleNamespace(rule="INJ-TASK-PORT", kind="ipc", finding_id=2, verdict=None)
+        path = types.SimpleNamespace(entries=[e_insert, e_port])
+        picked = auto._pick_active_door(path, is_root=False)
+        self.assertIsNotNone(picked, "a probeable secondary door was skipped")
+        self.assertEqual(picked[0].rule, "INJ-TASK-PORT")
+        self.assertTrue(picked[1].get("probe"))
+        # with no runnable door at all, we get None
+        only_insert = types.SimpleNamespace(entries=[e_insert])
+        self.assertIsNone(auto._pick_active_door(only_insert, is_root=False))
+        # a trace-only door needs root: skipped without it, taken with it
+        e_trace = types.SimpleNamespace(rule="FS-LAUNCHD-WRITABLE", kind="fs-write", finding_id=3, verdict=None)
+        trace_path = types.SimpleNamespace(entries=[e_trace])
+        self.assertIsNone(auto._pick_active_door(trace_path, is_root=False))
+        self.assertIsNotNone(auto._pick_active_door(trace_path, is_root=True))
+
     def test_dylib_hijack_into_root_daemon(self):
         p = self.by_target.get("/usr/libexec/tccdeputyd")
         self.assertIsNotNone(p, "no path for tccdeputyd")

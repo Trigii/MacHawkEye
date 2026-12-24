@@ -36,7 +36,9 @@ UNSAFE_CLI = {"launchd", "shutdown", "reboot", "halt", "sysdiagnose", "spindump"
               "scutil", "killall", "kill", "pkill", "softwareupdate", "installer", "bless", "tmutil",
               "mount", "umount", "fsck", "purge", "reset", "erase", "nologin", "halt", "init"}
 # Apps that are disruptive to pop open unattended.
-UNSAFE_APPS = {"Setup Assistant", "Installer", "Migration Assistant", "Disk Utility", "App Store"}
+UNSAFE_APPS = {"Setup Assistant", "Installer", "Installer Progress", "Migration Assistant",
+               "Disk Utility", "App Store", "Dock", "ManagedClient", "XProtect", "SystemUIServer",
+               "loginwindow", "Finder"}
 
 
 def _jobs_for(con, b: Dict[str, Any]) -> List[Dict[str, Any]]:
