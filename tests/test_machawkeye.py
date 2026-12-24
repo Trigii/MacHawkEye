@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -660,6 +661,73 @@ class FloroTraceTest(unittest.TestCase):
         obs = {(o["parent"], o["child"]) for o in fstrace.parse_exec_tree(lines)}
         self.assertIn(("/usr/libexec/system_installd", "/x/shove"), obs)
         self.assertIn(("/sbin/launchd", "/usr/libexec/system_installd"), obs)
+
+
+class MultiprocessingSafetyTest(unittest.TestCase):
+    """The scanner's worker pool must survive the 'spawn' start method (macOS)."""
+
+    def test_mhe_launcher_has_main_guard(self):
+        # Without this guard, every spawned worker re-runs the launcher -> a fresh
+        # scan each -> RuntimeError, and the parent wrote an empty DB as success.
+        mhe = os.path.join(os.path.dirname(HERE), "mhe")
+        src = open(mhe).read()
+        self.assertIn('if __name__ == "__main__":', src)
+        guard = src.index('if __name__ == "__main__":')
+        self.assertLess(guard, src.index("sys.exit(main())"),
+                        "main() must be called only under the __main__ guard")
+
+    def test_scan_under_spawn_via_launcher(self):
+        """End-to-end: ./mhe scan under forced 'spawn' must use the pool and really scan."""
+        tmp = tempfile.mkdtemp(prefix="mhe_spawn_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = os.path.join(tmp, "fs")
+        # > 50 Mach-O executables so _analyze_all takes the ProcessPoolExecutor path
+        d = os.path.join(root, "usr/libexec/mhetest")
+        os.makedirs(d)
+        for i in range(60):
+            fp = os.path.join(d, "t%02d" % i)
+            with open(fp, "wb") as fh:
+                fh.write(mb.build(identifier="com.test.t%02d" % i))
+            os.chmod(fp, 0o755)  # discovery only sniffs executable files outside macOS dirs
+        db_path = os.path.join(tmp, "spawn.db")
+        env = dict(os.environ, MACHAWKEYE_MP_START="spawn", PYTHONPATH=os.path.dirname(HERE))
+        p = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "mhe"), "scan",
+                            "--sysroot", root, "-o", db_path, "-j", "4", "--as-uid", "501", "-q"],
+                           capture_output=True, text=True, env=env, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        self.assertNotIn("bootstrapping phase", p.stderr)
+        con = db.connect(db_path)
+        try:
+            n = con.execute("SELECT COUNT(*) FROM binaries").fetchone()[0]
+        finally:
+            con.close()
+        self.assertGreaterEqual(n, 50, "pool path did not scan the binaries (spawn re-entrancy?)")
+
+    def test_broken_pool_falls_back_to_serial(self):
+        from machawkeye import scanner
+        from concurrent.futures.process import BrokenProcessPool
+
+        class _DeadPool:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                raise BrokenProcessPool("simulated")
+
+            def __exit__(self, *a):
+                return False
+
+        paths = ["/bin/" + c for c in ("a", "b", "c")] * 30  # >= 50, forces the pool path
+        prog = scanner.Progress(quiet=True)
+        opts = ScanOptions(jobs=4, sysroot="/nonexistent-sysroot")
+        orig = scanner.ProcessPoolExecutor
+        scanner.ProcessPoolExecutor = _DeadPool
+        try:
+            res = scanner._analyze_all(paths, system.Principal.current(), opts, prog)
+        finally:
+            scanner.ProcessPoolExecutor = orig
+        self.assertEqual(len(res), len(paths))        # nothing silently dropped
+        self.assertTrue(getattr(prog, "pool_broken", False))
 
 
 class CorrelateTest(unittest.TestCase):
