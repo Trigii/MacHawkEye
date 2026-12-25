@@ -336,30 +336,74 @@ def probe_candidates(paths: List[str]) -> List[str]:
     return out[:20]
 
 
-def plant(paths: List[str], who: system.Principal) -> Dict[str, Any]:
-    """Plant one canary symlink per candidate path (plus attacker-owned decoy parent dirs)."""
+def observed_decoy_candidates(activity: Dict[str, Any], who: system.Principal) -> List[str]:
+    """Paths a prior trace saw the target reach that the attacker can safely redirect.
+
+    A statically predicted temp path is often not the one the daemon really uses (mds writes under
+    attacker-writable dirs we did not guess). Harvest the paths it actually touched where the
+    *directory entry* is attacker-controllable and the path does not yet exist, so planting a canary
+    symlink there replaces nothing and lives only in a dir the user can already write."""
+    out: List[str] = []
+    for r in activity.get("fs", []):
+        for p in (r.get("path", ""), r.get("source", "")):
+            if not p or p in out or os.path.lexists(p):
+                continue
+            if attacker_can_replace(p, who):
+                out.append(p)
+    return out[:20]
+
+
+def _fingerprint(st: "os.stat_result") -> List[Any]:
+    """Enough of a canary's state to tell a write/metadata change from a read."""
+    return [st.st_size, st.st_mtime, st.st_mode, st.st_uid, getattr(st, "st_flags", 0)]
+
+
+def _plant_ok(p: str, who: system.Principal) -> bool:
+    """Safe to plant a canary symlink at ``p``: it does not exist yet, and the attacker can already
+    write its directory (a world-writable temp dir, or a dir they own). Never replaces a file."""
+    if not p or not p.startswith("/") or os.path.lexists(p) or "XXX" in p or "%" in p or "*" in p:
+        return False
+    if p.startswith(WORLD_WRITABLE):
+        return True
+    parent = os.path.dirname(p.rstrip("/")) or "/"
+    return who.uid != 0 and os.path.isdir(parent) and system.can_write_file(parent, who)[0]
+
+
+def plant(paths: List[str], who: system.Principal, extra: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Plant one canary symlink per candidate path (plus attacker-owned decoy parent dirs).
+
+    ``paths`` are statically predicted temp paths; ``extra`` are paths a prior trace observed the
+    target reach (from :func:`observed_decoy_candidates`). Every candidate passes :func:`_plant_ok`,
+    so a canary is only ever created where the user can already write and never over an existing
+    file."""
+    candidates = list(probe_candidates(paths))
+    for p in (extra or []):
+        if p not in candidates:
+            candidates.append(p)
+    candidates = [p for p in candidates if _plant_ok(p, who)][:20]
     canary_dir = tempfile.mkdtemp(prefix="mhe-canary-", dir="/tmp" if os.path.isdir("/tmp") else None)
     owned = os.getuid() == 0 and who.uid != 0
     planted: List[Dict[str, Any]] = []
-    for i, p in enumerate(probe_candidates(paths)):
+    for i, p in enumerate(candidates):
         canary = os.path.join(canary_dir, "canary-%d" % i)
         with open(canary, "w") as fh:
             fh.write("machawkeye canary for %s\n" % p)
-        st = os.stat(canary)
-        entry: Dict[str, Any] = {"path": p, "canary": canary, "canary_stat": [st.st_size, st.st_mtime],
-                                 "decoy_dirs": []}
         if owned:
             os.chown(canary, who.uid, -1)
-        root = next(w for w in WORLD_WRITABLE if p.startswith(w)).rstrip("/")
-        cur = root
+        entry: Dict[str, Any] = {"path": p, "canary": canary, "canary_stat": _fingerprint(os.stat(canary)),
+                                 "decoy_dirs": []}
+        tmproot = next((w for w in WORLD_WRITABLE if p.startswith(w)), None)
         try:
-            for part in p[len(root) + 1:].split("/")[:-1]:  # decoy directories, owned by the attacker
-                cur = os.path.join(cur, part)
-                if not os.path.lexists(cur):
-                    os.mkdir(cur, 0o755)
-                    entry["decoy_dirs"].append(cur)
-                    if owned:
-                        os.lchown(cur, who.uid, -1)
+            if tmproot:  # build the attacker-owned decoy directories leading to the temp path
+                cur = tmproot.rstrip("/")
+                for part in p[len(cur) + 1:].split("/")[:-1]:
+                    cur = os.path.join(cur, part)
+                    if not os.path.lexists(cur):
+                        os.mkdir(cur, 0o755)
+                        entry["decoy_dirs"].append(cur)
+                        if owned:
+                            os.lchown(cur, who.uid, -1)
+            # an observed path's parent already exists and is attacker-writable: plant directly
             os.symlink(canary, p)
             if owned:
                 os.lchown(p, who.uid, -1)
@@ -367,7 +411,10 @@ def plant(paths: List[str], who: system.Principal) -> Dict[str, Any]:
             entry["error"] = str(exc)
         planted.append(entry)
     if owned:
-        os.chown(canary_dir, who.uid, -1)
+        try:
+            os.chown(canary_dir, who.uid, -1)
+        except OSError:
+            pass
     return {"canary_dir": canary_dir, "planted": planted}
 
 
@@ -377,14 +424,21 @@ def check_and_cleanup(state: Dict[str, Any], activity: Dict[str, Any], who: syst
     for pl in state["planted"]:
         res: Dict[str, Any] = {"path": pl["path"], "planted": "error" not in pl, "error": pl.get("error", "")}
         if "error" not in pl:
+            before = pl["canary_stat"]
+            wrote = meta = False
             try:
-                st = os.stat(pl["canary"])
-                modified = [st.st_size, st.st_mtime] != pl["canary_stat"]
+                now = _fingerprint(os.stat(pl["canary"]))
+                wrote = now[:2] != before[:2]      # size / mtime -> content written through the link
+                meta = now[2:] != before[2:]        # mode / owner / flags -> metadata changed
             except OSError:
-                modified = True  # replaced / removed through the link
-            res["canary_modified"] = modified
+                wrote = True  # the canary was replaced or removed through the link
+            res["canary_modified"] = wrote or meta
+            res["wrote_through_link"] = wrote
+            res["metadata_changed_through_link"] = meta
             res["process_touched_path"] = pl["path"] in touched or pl["canary"] in touched
-            res["followed_symlink"] = pl["canary"] in touched or modified
+            res["followed_symlink"] = pl["canary"] in touched or wrote or meta
+            # followed but only read: not a write/metadata primitive on its own
+            res["read_only"] = res["followed_symlink"] and not (wrote or meta)
             foreign = []
             for d in pl["decoy_dirs"][:1]:  # the outermost decoy dir contains the others
                 for dirpath, dirnames, filenames in os.walk(d):
@@ -459,7 +513,7 @@ def log_paths(messages: List[str]) -> List[str]:
 def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal,
               run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None,
               dump: Optional[str] = None, events: Optional[List[str]] = None,
-              with_log: bool = True) -> Dict[str, Any]:
+              with_log: bool = True, observed_paths: Optional[List[str]] = None) -> Dict[str, Any]:
     es = _which("eslogger")
     if not (system.IS_MACOS and es):
         return {"error": "eslogger not available (macOS 13+)"}
@@ -497,7 +551,7 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
         time.sleep(0.1)
     time.sleep(1.0)
     first_seen = len(lines)
-    state = plant(probe_paths, who) if probe_paths else None
+    state = plant(probe_paths, who, extra=observed_paths) if (probe_paths or observed_paths) else None
     trig: Dict[str, Any] = {}
     t0 = time.time()
     if trigger:

@@ -490,9 +490,35 @@ class FsTraceTest(unittest.TestCase):
         finally:
             shutil.rmtree(base, ignore_errors=True)
         self.assertTrue(res[targets[0]]["followed_symlink"])
+        self.assertTrue(res[targets[0]]["wrote_through_link"])     # bytes were appended through the link
+        self.assertFalse(res[targets[0]]["read_only"])
         self.assertFalse(res[targets[1]]["process_touched_path"])
         self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
         self.assertFalse(os.path.exists(state["canary_dir"]))
+
+    def test_observed_decoy_candidates_only_safe_paths(self):
+        who = system.Principal(501, {20}, "attacker")
+        act = {"fs": [{"op": "open", "path": "/tmp/UpdateMetrics/run/x"},   # replaceable, non-existing
+                      {"op": "rename", "source": "/tmp/UpdateMetrics/src", "path": "/var/db/y"}]}
+        orr = fstrace.attacker_can_replace
+        # only the two /tmp/UpdateMetrics entries are attacker-replaceable here
+        fstrace.attacker_can_replace = lambda p, w: "ok" if p.startswith("/tmp/UpdateMetrics") else ""
+        try:
+            got = fstrace.observed_decoy_candidates(act, who)
+        finally:
+            fstrace.attacker_can_replace = orr
+        self.assertIn("/tmp/UpdateMetrics/run/x", got)
+        self.assertIn("/tmp/UpdateMetrics/src", got)
+        self.assertNotIn("/var/db/y", got)   # not attacker-replaceable
+
+    def test_plant_never_touches_an_existing_file(self):
+        who = system.Principal(501, {20}, "attacker")
+        # even if handed a real existing file outside a temp dir, plant must refuse it
+        state = fstrace.plant(["/etc/hosts", "/dev/null"], who)
+        try:
+            self.assertEqual(state["planted"], [])
+        finally:
+            shutil.rmtree(state["canary_dir"], ignore_errors=True)
 
     def test_probe_tmp_decoy_dir_written_by_root(self):
         if os.getuid() != 0:

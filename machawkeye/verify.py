@@ -314,6 +314,7 @@ class Ctx:
             return None
         if self._trace is None:
             gid, gids = _principal_ids(self.who)
+            run_as = _run_as(self.who.uid, gid, gids)
             probe = None
             if self.opts.get("probe_tmp"):
                 live = self.live or {}
@@ -326,7 +327,18 @@ class Ctx:
                 if not trig and inh:
                     trig = triggers.best(self.con, inh["root_path"])
                 self.used_trigger = trig
-            self._trace = fstrace.run_trace(self.path, secs, trig, self.who, _run_as(self.who.uid, gid, gids), probe)
+            res = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe)
+            # second pass: if the target ran and touched attacker-replaceable paths we didn't plant
+            # on, re-trace with canaries on the paths it actually used (this is what catches mds).
+            if probe is not None and res.get("target_pids") and not res.get("error"):
+                observed = fstrace.observed_decoy_candidates(res, self.who)
+                planted = {p.get("path") for p in (res.get("probe_tmp") or [])}
+                observed = [p for p in observed if p not in planted]
+                if observed:
+                    res2 = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe, observed_paths=observed)
+                    if res2.get("target_pids") and not res2.get("error"):
+                        res = res2
+            self._trace = res
         return self._trace
 
     def inheritance(self) -> Optional[Dict[str, Any]]:
@@ -696,12 +708,27 @@ def check_fs_activity(ctx: Ctx) -> None:
         followed = [p for p in probe if p.get("followed_symlink")]
         decoy = [p for p in probe if p.get("wrote_into_decoy_dir")]
         touched = [p for p in probe if p.get("process_touched_path")]
+        # a write / metadata change through the link is a real redirect primitive; a read through it
+        # proves it follows symlinks but is not, by itself, a way to write where the attacker can't.
+        wrote = [p for p in probe if p.get("wrote_through_link") or p.get("metadata_changed_through_link")]
+        read_only = [p for p in followed if p.get("read_only")]
         pev = {"results": probe}
-        if followed or decoy:
+        if wrote or decoy:
+            how = []
+            if any(p.get("wrote_through_link") for p in wrote):
+                how.append("wrote file contents")
+            if any(p.get("metadata_changed_through_link") for p in wrote):
+                how.append("changed metadata (mode/owner/flags)")
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", CONFIRMED,
-                    "followed: %s; wrote into decoy dirs: %s" % (
-                        ", ".join(p["path"] for p in followed) or "-",
+                    "followed the link and %s: %s; wrote into decoy dirs: %s" % (
+                        " + ".join(how) or "touched it",
+                        ", ".join(p["path"] for p in wrote) or "-",
                         ", ".join(x for p in decoy for x in p["wrote_into_decoy_dir"]) or "-"), pev)
+        elif read_only:
+            ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", MANUAL,
+                    "followed the link but only READ through it (%s): no write/metadata primitive yet; "
+                    "check whether a writable path reaches the same code" %
+                    ", ".join(p["path"] for p in read_only), pev)
         elif touched:
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", REFUTED,
                     "touched the planted paths but did not follow them (safe handling)", pev)
