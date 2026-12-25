@@ -1030,6 +1030,29 @@ class RulesUnitTest(unittest.TestCase):
         # a path-based TCC grant survives the swap
         self.assertEqual(sev_for(tcc_grants=[{"client_type": 1}]), "high")
 
+    def test_injection_severity_tracks_privilege_boundary(self):
+        # injecting into a debuggable binary you run as yourself gains nothing you don't have;
+        # it only becomes severe when the target runs privileged or holds a real capability.
+        def mk(prizes, **extra):
+            f = {"path": "/x", "dyld_env_allowed": True, "dyld_env_reasons": ["r"], "lib_validation_off": True,
+                 "lib_validation_off_reasons": ["r"], "get_task_allow": True, "imports": {"dlopen": ["x"]},
+                 "dylibs": [], "is_apple": False, "platform_binary": False, "cs_flag_names": ["get-task-allow"],
+                 "prizes": prizes, "tcc_prize_score": 0}
+            ws = sorted((p["weight"] for p in prizes), reverse=True)
+            sc = min(100, ws[0] + sum(3 for _ in ws[1:4])) if ws else 0
+            f["prize_score"] = f["launch_prize_score"] = f["ent_prize_score"] = sc
+            f.update(extra)
+            return f
+        dbg = mk([{"weight": 60, "cap": "debugger", "source": "entitlement", "key": "d"}])
+        self.assertEqual([x.severity for x in rules.r_dyld_insert(dbg)], ["low"])
+        self.assertEqual([x.severity for x in rules.r_task_port(dbg)], ["low"])
+        self.assertEqual(list(rules.r_dlopen(dbg)), [])  # no real escalation -> no dlopen lead
+        root = mk([{"weight": 80, "cap": "root", "source": "runs as root", "key": "root"},
+                   {"weight": 60, "cap": "debugger", "source": "entitlement", "key": "d"}], run_as_root=True)
+        self.assertEqual([x.severity for x in rules.r_dyld_insert(root)], ["high"])
+        fda = mk([{"weight": 85, "cap": "TCC Full Disk Access", "source": "tcc-db", "key": "fda"}])
+        self.assertEqual([x.severity for x in rules.r_dyld_insert(fda)], ["critical"])
+
     def test_always_running_daemon_triggers_not_credited(self):
         from machawkeye import triggers
         con = db.init(":memory:")

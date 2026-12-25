@@ -153,6 +153,26 @@ def _prize_summary(f, n=4) -> str:
     return ", ".join(caps[:n]) or "nothing obvious"
 
 
+# Capabilities an unprivileged attacker effectively already has against a binary they run as
+# themselves: being able to debug/JIT a process in your own session is not an escalation. They only
+# become a prize when the binary runs with privilege (root/suid/daemon), which adds its own prize.
+_SELF_ONLY_CAPS = {"debugger", "debugger (private)", "jit", "allow-unsigned"}
+
+
+def _escalation_score(f) -> int:
+    """Prize score counting only capabilities that cross a privilege boundary.
+
+    Injecting into a binary gains you whatever that binary can do. If its only 'prize' is that it is
+    debuggable/JIT-capable and it runs as you, injecting yields code execution you already have, so
+    it is not an escalation. ``run_as_root``/``suid`` add a real prize, so privileged targets keep a
+    high score."""
+    ps = [p for p in (f.get("prizes") or []) if p.get("cap") not in _SELF_ONLY_CAPS]
+    if not ps:
+        return 0
+    ws = sorted((p["weight"] for p in ps), reverse=True)
+    return min(100, ws[0] + sum(3 for _ in ws[1:4]))
+
+
 def _bounty(f, kind="logic") -> str:
     return BOUNTY[kind] if f.get("is_apple") else BOUNTY["third_party"]
 
@@ -167,12 +187,19 @@ def _tcc_or_logic(f) -> str:
 @rule("INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES honored and library validation off on a valuable binary")
 def r_dyld_insert(f):
     if f["dyld_env_allowed"] and f["lib_validation_off"] and f["launch_prize_score"] >= 30:
-        p = f["launch_prize_score"]
+        # severity follows what you actually gain: a debuggable user binary with no privileged
+        # launcher yields code execution you already have, so it is not critical. run_as_root/suid
+        # add a real prize that keeps the escalation score (and severity) high.
+        esc = _escalation_score(f)
+        dead_end = esc == 0 and not (f.get("run_as_root") or f.get("suid"))
+        note = ("" if not dead_end else " This binary runs as the current user and exposes no "
+                "capability beyond code execution you already have, so injection is not an escalation "
+                "unless a more privileged process runs it.")
         yield Finding(
-            "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f), _sev_from_prize(p, "critical"),
-            "injection",
+            "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f),
+            _sev_from_prize(esc), "injection",
             "dyld will load an attacker dylib through DYLD_INSERT_LIBRARIES and library validation will not "
-            "reject it. Code runs with this binary's entitlements/TCC grants (%s)." % _prize_summary(f),
+            "reject it. Code runs with this binary's entitlements/TCC grants (%s).%s" % (_prize_summary(f), note),
             {"dyld_env": f["dyld_env_reasons"], "library_validation": f["lib_validation_off_reasons"],
              "prizes": f["prizes"][:6]},
             "cc -dynamiclib -o /tmp/mhe.dylib poc.c  (constructor that logs getpid()/writes a marker)\n"
@@ -225,7 +252,7 @@ def r_relocation(f):
 
 @rule("INJ-DLOPEN", "dlopen/NSBundle loading with LV off on a valuable binary")
 def r_dlopen(f):
-    if (f["lib_validation_off"] and "dlopen" in (f.get("imports") or {}) and f["prize_score"] >= 50
+    if (f["lib_validation_off"] and "dlopen" in (f.get("imports") or {}) and _escalation_score(f) >= 50
             and not any(d.get("hijackable") for d in f.get("dylibs") or [])):
         yield Finding(
             "INJ-DLOPEN", "Runtime dlopen with LV off -> " + _prize_summary(f), "medium", "injection",
@@ -240,8 +267,12 @@ def r_dlopen(f):
 @rule("INJ-TASK-PORT", "get-task-allow on a valuable binary")
 def r_task_port(f):
     if f["get_task_allow"] and f["prize_score"] >= 30:
-        # platform binaries: XNU hands non-platform callers only a restricted task port (verified on macOS 26/27)
-        sev = "low" if f.get("platform_binary") else _sev_from_prize(f["prize_score"], "critical")
+        # platform binaries: XNU hands non-platform callers only a restricted task port (verified on
+        # macOS 26/27). Otherwise severity follows the escalation value: taking the task port of a
+        # debuggable user binary that runs as you is not a privilege gain.
+        esc = _escalation_score(f)
+        sev = "low" if (f.get("platform_binary") or (esc == 0 and not (f.get("run_as_root") or f.get("suid")))) \
+            else _sev_from_prize(esc, "high")
         yield Finding(
             "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f)
             + (" (platform binary: likely restricted port)" if f.get("platform_binary") else ""),
