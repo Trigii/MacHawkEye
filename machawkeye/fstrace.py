@@ -165,7 +165,12 @@ def parse(lines: List[str], target: str, seed_pids: Optional[Set[int]] = None) -
 # Assessment
 # --------------------------------------------------------------------------
 def attacker_writable(path: str, who: system.Principal) -> str:
-    """Why the attacker can create / replace ``path`` (or its parent), '' if not."""
+    """Why the attacker can write ``path``'s bytes, or create it if missing; '' if not.
+
+    This is content-writability: enough to poison a file the target reads or loads. It is NOT the
+    same as being able to redirect the path with a symlink -- use :func:`attacker_can_replace` for
+    TOCTOU / symlink-swap claims, since a world-writable *file* in a root-owned dir (``/dev/*``) is
+    content-writable but cannot be swapped."""
     if not path or not path.startswith("/"):
         return ""
     if os.path.lexists(path):
@@ -174,6 +179,24 @@ def attacker_writable(path: str, who: system.Principal) -> str:
         ok, why = system.can_create(path, who)
     if ok:
         return why
+    if path.startswith(WORLD_WRITABLE):
+        return "world-writable temp directory"
+    return ""
+
+
+def attacker_can_replace(path: str, who: system.Principal) -> str:
+    """Why the attacker can swap ``path`` for a symlink or recreate it: the *parent directory* is
+    writable (or the path is missing and can be created). Writing an existing file's bytes is not
+    enough -- a symlink/TOCTOU swap needs control of the directory entry. '' if not."""
+    if not path or not path.startswith("/") or who.uid == 0:
+        return ""
+    if not os.path.lexists(path):
+        ok, why = system.can_create(path, who)
+        return why if ok else ("world-writable temp directory" if path.startswith(WORLD_WRITABLE) else "")
+    parent = os.path.dirname(path.rstrip("/")) or "/"
+    ok, why = system.can_write_file(parent, who)
+    if ok:
+        return "parent dir writable (%s)" % why
     if path.startswith(WORLD_WRITABLE):
         return "world-writable temp directory"
     return ""
@@ -236,7 +259,8 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
         priv = r.get("euid") == 0 or privileged_process
         if not priv:
             continue
-        why_w = attacker_writable(path, who)
+        why_w = attacker_writable(path, who)          # can write the file's bytes / create it
+        why_r = attacker_can_replace(path, who)        # can symlink-swap / recreate the path
         issue, sev = "", ""
         real = os.path.realpath(path) if path else path  # /var -> /private/var etc.
         via = next((s for s, t in links.items() if any(x == t or x.startswith(t.rstrip("/") + "/")
@@ -248,18 +272,22 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
         elif op in META_OPS and is_protected(path):
             issue = "%s on SIP-protected %s%s" % (op, path, " (%s)" % r.get("value") if r.get("value") else "")
             sev = "high" if privileged_process else "medium"
-        elif op in META_OPS and why_w:
+        elif op in META_OPS and why_r:
             issue, sev = "%s on an attacker-replaceable path: plant a symlink to redirect it" % op, "high"
         elif op in ("exec", "mmap") and why_w:
             issue, sev = "loads code from an attacker-writable path", "critical"
-        elif op == "open" and why_w and ("WRITE" in r.get("flags", []) or "CREAT" in r.get("flags", [])):
+        elif op == "open" and (why_r or why_w) and ("WRITE" in r.get("flags", []) or "CREAT" in r.get("flags", [])):
             fl = r.get("flags", [])
             if "NOFOLLOW" in fl or "NOFOLLOW_ANY" in fl:
                 issue, sev = "writes in attacker-writable dir (O_NOFOLLOW set: check parent dirs / hard links)", "low"
             elif "EXCL" in fl and "CREAT" in fl:
                 issue, sev = "creates with O_EXCL in attacker-writable dir (pre-create = DoS only)", "low"
+            elif why_r:
+                issue, sev = "opens for write without O_NOFOLLOW/O_EXCL on a replaceable path: symlink target", "high"
             else:
-                issue, sev = "opens for write without O_NOFOLLOW/O_EXCL in attacker-writable dir: symlink target", "high"
+                # content-writable but the directory entry can't be swapped (e.g. a world-writable
+                # file or device node in a root-owned dir): byte tampering, not a symlink race
+                issue, sev = "writes a world-writable file it cannot symlink-swap (tamper only)", "low"
         elif op == "open" and why_w:
             issue, sev = "reads a file the attacker can plant (config / input injection)", "medium"
         elif op == "create" and why_w:

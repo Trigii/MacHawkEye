@@ -452,6 +452,27 @@ class FsTraceTest(unittest.TestCase):
                                self.TGT, {5})
         self.assertEqual(fstrace.assess(unpriv, who, False), [])
 
+    def test_world_writable_file_in_root_dir_is_tamper_not_symlink_race(self):
+        # a world-writable file/device in a root-owned dir (/dev/dtracehelper) is content-writable
+        # but cannot be symlink-swapped, so it must not be flagged as a high "symlink target"
+        who = system.Principal(501, {20}, "attacker")
+        act = {"fs": [{"op": "open", "path": "/dev/dtracehelper", "flags": ["WRITE"], "euid": 0}],
+               "children": [], "parents": []}
+        ow, orr = fstrace.attacker_writable, fstrace.attacker_can_replace
+        fstrace.attacker_writable = lambda p, w: "file writable"
+        fstrace.attacker_can_replace = lambda p, w: ""
+        try:
+            hit = {r["path"]: r for r in fstrace.assess(act, who, True)}["/dev/dtracehelper"]
+            self.assertEqual(hit["severity"], "low")
+            self.assertIn("tamper", hit["issue"])
+            # but when the directory entry can be swapped, it is a real high symlink target
+            fstrace.attacker_can_replace = lambda p, w: "parent dir writable"
+            hit2 = {r["path"]: r for r in fstrace.assess(act, who, True)}["/dev/dtracehelper"]
+            self.assertEqual(hit2["severity"], "high")
+            self.assertIn("symlink target", hit2["issue"])
+        finally:
+            fstrace.attacker_writable, fstrace.attacker_can_replace = ow, orr
+
     def test_probe_tmp_plant_detect_cleanup(self):
         if not os.path.isdir("/tmp") or not os.access("/tmp", os.W_OK):
             self.skipTest("/tmp not writable")
