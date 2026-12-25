@@ -229,7 +229,8 @@ def _attacker_link(path: str, who: system.Principal) -> bool:
     st = os.lstat(path)
     if st.st_uid == who.uid:
         return True
-    return system.can_write_file(path, who)[0]
+    # control of the link itself, not of its target: on macOS /tmp points at a world-writable directory
+    return system.can_swap_entry(path, who)[0]
 
 
 def attacker_symlinks(activity: Dict[str, Any], who: system.Principal) -> Dict[str, str]:

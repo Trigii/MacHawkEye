@@ -524,6 +524,24 @@ class FsTraceTest(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
         self.assertEqual(self._assess_read("/dev/null")[0]["severity"], "low")  # device node
 
+    def test_system_link_to_writable_dir_is_not_an_attacker_link(self):
+        # macOS: /tmp -> private/tmp (1777). The target is writable, but the link is not the attacker's.
+        who = system.Principal(54321, {54321}, "attacker")
+        base = os.path.realpath(tempfile.mkdtemp())
+        try:
+            os.chmod(base, 0o755)
+            shared, link = os.path.join(base, "private_tmp"), os.path.join(base, "tmp")
+            os.mkdir(shared)
+            os.chmod(shared, 0o1777)
+            os.symlink(shared, link)
+            act = {"fs": [{"op": "open", "path": link + "/x", "flags": ["WRITE", "CREAT", "NOFOLLOW"], "euid": 0}]}
+            self.assertEqual(fstrace.attacker_symlinks(act, who), {})
+            self.assertEqual(fstrace.assess(act, who, True)[0]["severity"], "low")
+            os.chmod(base, 0o777)                                   # now the link itself can be swapped
+            self.assertEqual(fstrace.attacker_symlinks(act, who), {link: shared})
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
     def test_root_job_logging_to_tmp_is_reported(self):
         base = tempfile.mkdtemp()
         try:

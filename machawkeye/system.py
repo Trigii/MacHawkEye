@@ -87,9 +87,15 @@ def can_write_file(path: str, who: Principal) -> Tuple[bool, str]:
             pass
     elif _mode_allows_write(st, who):
         return True, "file writable"
+    return can_swap_entry(path, who)
+
+
+def can_swap_entry(path: str, who: Principal) -> Tuple[bool, str]:
+    """Can ``who`` delete/rename the existing entry ``path`` itself (a file, or a symlink and not its
+    target) and put something else there? Needs a writable parent, and ownership if it is sticky."""
     parent = os.path.dirname(path) or "/"
     try:
-        pst = os.stat(parent)
+        st, pst = os.lstat(path), os.stat(parent)
     except OSError:
         return False, ""
     if _mode_allows_write(pst, who):
