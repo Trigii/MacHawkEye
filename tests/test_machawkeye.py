@@ -496,20 +496,43 @@ class FsTraceTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
         self.assertFalse(os.path.exists(state["canary_dir"]))
 
-    def test_nofollow_read_of_owned_file_is_not_a_lead(self):
-        # mds reading your own Chrome/Claude files with O_NOFOLLOW_ANY is not a symlink/config lead
+    def test_read_of_existing_attacker_writable_file_is_not_config_injection(self):
+        # Two noise cases a root service produces: (a) mds reading your own existing Chrome/Claude
+        # files, (b) storagekitd reading an existing world-writable device node like /dev/random.
+        # An existing file the attacker cannot swap the directory entry of is tamper-only, not
+        # planted config, so it must not be a medium "config injection" lead.
         who = system.Principal(501, {20}, "attacker")
         act = {"fs": [{"op": "open", "path": "/Users/u/Library/App/Cookies-journal",
                        "flags": ["READ", "NOFOLLOW_ANY"], "euid": 0}], "children": [], "parents": []}
-        ow = fstrace.attacker_writable
+        ow, orr, olex = fstrace.attacker_writable, fstrace.attacker_can_replace, fstrace.os.path.lexists
         fstrace.attacker_writable = lambda p, w: "file writable"
-        fstrace.attacker_can_replace = fstrace.attacker_can_replace  # unchanged
+        fstrace.attacker_can_replace = lambda p, w: "dir writable"   # even if the dir is writable,
+        fstrace.os.path.lexists = lambda p: True                      # the file already exists
         try:
             flagged = fstrace.assess(act, who, True)
         finally:
-            fstrace.attacker_writable = ow
+            fstrace.attacker_writable, fstrace.attacker_can_replace = ow, orr
+            fstrace.os.path.lexists = olex
         self.assertEqual(flagged[0]["severity"], "low")
-        self.assertIn("O_NOFOLLOW", flagged[0]["issue"])
+        self.assertIn("not planted config", flagged[0]["issue"])
+
+    def test_read_of_attacker_precreatable_path_is_config_injection(self):
+        # The genuine case: a root daemon reads a path that does NOT exist yet in a directory the
+        # attacker controls -> they can pre-create the file so the daemon reads planted content.
+        who = system.Principal(501, {20}, "attacker")
+        act = {"fs": [{"op": "open", "path": "/tmp/svc/config.plist",
+                       "flags": ["READ"], "euid": 0}], "children": [], "parents": []}
+        ow, orr, olex = fstrace.attacker_writable, fstrace.attacker_can_replace, fstrace.os.path.lexists
+        fstrace.attacker_writable = lambda p, w: "file writable"
+        fstrace.attacker_can_replace = lambda p, w: "dir writable"
+        fstrace.os.path.lexists = lambda p: False                     # the path does not exist yet
+        try:
+            flagged = fstrace.assess(act, who, True)
+        finally:
+            fstrace.attacker_writable, fstrace.attacker_can_replace = ow, orr
+            fstrace.os.path.lexists = olex
+        self.assertEqual(flagged[0]["severity"], "medium")
+        self.assertIn("pre-create", flagged[0]["issue"])
 
     def test_observed_decoy_candidates_only_safe_paths(self):
         who = system.Principal(501, {20}, "attacker")

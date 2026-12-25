@@ -289,13 +289,14 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
                 # file or device node in a root-owned dir): byte tampering, not a symlink race
                 issue, sev = "writes a world-writable file it cannot symlink-swap (tamper only)", "low"
         elif op == "open" and why_w:
-            fl = r.get("flags", [])
-            if "NOFOLLOW" in fl or "NOFOLLOW_ANY" in fl:
-                # the process opened it refusing symlinks: reading an existing file the user already
-                # owns (e.g. a root indexer reading your own app data) is not a redirect vector
-                issue, sev = "reads an attacker-writable file but with O_NOFOLLOW (no symlink redirect)", "low"
+            if not os.path.lexists(path) and why_r:
+                # the file does not exist yet and the attacker controls the directory: they can
+                # pre-create it so the daemon reads attacker-planted content
+                issue, sev = "reads a path the attacker can pre-create (config / input injection)", "medium"
             else:
-                issue, sev = "reads a file the attacker can plant (config / input injection)", "medium"
+                # an existing file: the user's own data a root service merely reads, or a world-
+                # writable device/file in a root-owned dir. Reading it is not attacker-planted config.
+                issue, sev = "reads an existing attacker-writable file (tamper only, not planted config)", "low"
         elif op == "create" and why_w:
             issue, sev = "creates a file in an attacker-writable dir (pre-create / symlink race)", "high"
         elif op in ("rename", "link"):
