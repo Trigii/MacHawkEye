@@ -496,6 +496,21 @@ class FsTraceTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
         self.assertFalse(os.path.exists(state["canary_dir"]))
 
+    def test_nofollow_read_of_owned_file_is_not_a_lead(self):
+        # mds reading your own Chrome/Claude files with O_NOFOLLOW_ANY is not a symlink/config lead
+        who = system.Principal(501, {20}, "attacker")
+        act = {"fs": [{"op": "open", "path": "/Users/u/Library/App/Cookies-journal",
+                       "flags": ["READ", "NOFOLLOW_ANY"], "euid": 0}], "children": [], "parents": []}
+        ow = fstrace.attacker_writable
+        fstrace.attacker_writable = lambda p, w: "file writable"
+        fstrace.attacker_can_replace = fstrace.attacker_can_replace  # unchanged
+        try:
+            flagged = fstrace.assess(act, who, True)
+        finally:
+            fstrace.attacker_writable = ow
+        self.assertEqual(flagged[0]["severity"], "low")
+        self.assertIn("O_NOFOLLOW", flagged[0]["issue"])
+
     def test_observed_decoy_candidates_only_safe_paths(self):
         who = system.Principal(501, {20}, "attacker")
         act = {"fs": [{"op": "open", "path": "/tmp/UpdateMetrics/run/x"},   # replaceable, non-existing

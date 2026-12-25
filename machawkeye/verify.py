@@ -733,8 +733,15 @@ def check_fs_activity(ctx: Ctx) -> None:
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", REFUTED,
                     "touched the planted paths but did not follow them (safe handling)", pev)
         elif probe:
+            extra = ""
+            if res.get("target_pids") and not fstrace.observed_decoy_candidates(res, ctx.who):
+                # it ran, but every attacker-writable path it used already exists or was opened with
+                # O_NOFOLLOW: there is no directory entry to redirect, so this is a dead end, not a
+                # test we failed to set up.
+                extra = (" The target ran but the paths it used in attacker-writable locations already "
+                         "exist or were opened refusing symlinks, so none can be redirected: dead end.")
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", MANUAL,
-                    "planted %d path(s) but the target never touched them" % len(probe), pev)
+                    "planted %d path(s) but the target never touched them%s" % (len(probe), extra), pev)
         else:
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", INFO,
                     "no predictable, non-existing temp path to plant")
