@@ -546,7 +546,9 @@ def r_tmp(f):
         return
     shared = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
     paths = [s for s in f.get("interesting_strings") or [] if s.startswith(shared)]
-    if not paths:
+    launchd_out = sorted({p for j in f.get("launchd_jobs") or [] if j.get("user") == "root"
+                          for p in j.get("output_paths") or [] if p.startswith(shared)})
+    if not paths and not launchd_out:
         return
     predictable = [p for p in paths if "XXX" not in p and "%" not in p and p.rstrip("/") not in
                    ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users/Shared")]
@@ -555,18 +557,20 @@ def r_tmp(f):
     who = "SIP-heritable" if heritable else ("root" if root else "entitled")
     if predictable and (heritable or root):
         sev = "high"
-    elif predictable or unsafe_tmp:
+    elif predictable or unsafe_tmp or launchd_out:
         sev = "medium"
     else:
         sev = "low"
     yield Finding(
         "FS-TMP-RACE", "%s process uses %s paths in world-writable dirs (symlink / pre-create race)"
-        % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable else "temp"),
+        % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable or launchd_out else "temp"),
         sev, "filesystem",
         "Fixed paths in /tmp, /var/tmp or /Users/Shared used by a %s process are symlink, pre-creation and TOCTOU "
         "primitives: a planted symlink or attacker-owned directory can redirect its writes%s."
-        % (who, " into SIP-protected locations" if heritable else ""),
-        {"predictable": predictable[:25], "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
+        % (who, " into SIP-protected locations" if heritable else "")
+        + (" launchd also sends the job's output to %s: launchd opens those files, not the program, so test "
+           "separately whether it follows a symlink there." % ", ".join(launchd_out) if launchd_out else ""),
+        {"predictable": predictable[:25], "launchd_output": launchd_out, "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
         "sudo machawkeye verify <id> --trace 30 --trigger-cmd '<trigger>' --probe-tmp   "
         "(plants canary symlinks on the predictable paths and checks if they are followed; use a VM snapshot)",
         _bounty(f, "logic"), [REFERENCES["sip"]] if heritable else [])

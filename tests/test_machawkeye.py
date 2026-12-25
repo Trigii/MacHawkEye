@@ -5,6 +5,7 @@ Run:  python3 -m unittest discover -s tests -v
 import io
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -522,6 +523,22 @@ class FsTraceTest(unittest.TestCase):
         finally:
             shutil.rmtree(base, ignore_errors=True)
         self.assertEqual(self._assess_read("/dev/null")[0]["severity"], "low")  # device node
+
+    def test_root_job_logging_to_tmp_is_reported(self):
+        base = tempfile.mkdtemp()
+        try:
+            plist = os.path.join(base, "com.vendor.svc.plist")
+            with open(plist, "wb") as fh:
+                plistlib.dump({"Label": "com.vendor.svc", "ProgramArguments": ["/opt/vendor/svc"],
+                               "StandardOutPath": "/tmp/svc.out", "StandardErrorPath": "/var/log/svc.err"}, fh)
+            job = system.parse_launchd_plist(plist, "daemon", system.Principal(54321, {54321}, "attacker"))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertEqual(job["output_paths"], ["/tmp/svc.out", "/var/log/svc.err"])
+        f = {"path": "/opt/vendor/svc", "run_as_root": True, "launchd_jobs": [job]}
+        hit = list(rules.r_tmp(f))[0]
+        self.assertEqual((hit.severity, hit.evidence["launchd_output"]), ("medium", ["/tmp/svc.out"]))
+        self.assertEqual(list(rules.r_tmp(dict(f, launchd_jobs=[dict(job, user="tris")]))), [])
 
     def test_symlink_mode_bits_do_not_make_it_writable(self):
         who = system.Principal(54321, {54321}, "attacker")

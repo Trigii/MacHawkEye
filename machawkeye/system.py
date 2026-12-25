@@ -406,6 +406,8 @@ def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = ""
         "bundle": bundle,
         "env": pl.get("EnvironmentVariables") or {},
         "sockets": list((pl.get("Sockets") or {}).keys()) if isinstance(pl.get("Sockets"), dict) else [],
+        # launchd opens these itself, as the job's user, before the program starts
+        "output_paths": [str(pl[k]) for k in ("StandardOutPath", "StandardErrorPath") if pl.get(k)],
         "watch_paths": [str(x) for x in (pl.get("WatchPaths") or [])],
         "start_interval": int(pl["StartInterval"]) if isinstance(pl.get("StartInterval"), int) else 0,
         "start_calendar": bool(pl.get("StartCalendarInterval")),
