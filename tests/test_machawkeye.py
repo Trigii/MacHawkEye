@@ -524,6 +524,39 @@ class FsTraceTest(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
         self.assertEqual(self._assess_read("/dev/null")[0]["severity"], "low")  # device node
 
+    def test_sip_protected_path_is_not_attacker_writable(self):
+        # Preboot Cryptexes: a read whose parent stat looks writable but SIP blocks every write.
+        who = system.Principal(54321, {54321}, "attacker")
+        self.assertEqual(fstrace.attacker_writable("/System/Volumes/Preboot/Cryptexes/OS", who), "")
+        self.assertEqual(fstrace.attacker_can_replace("/System/Volumes/Preboot/Cryptexes/OS", who), "")
+        act = {"fs": [{"op": "open", "path": "/System/Volumes/Preboot/Cryptexes/OS", "flags": ["READ"], "euid": 0}]}
+        orig = system.can_write_file
+        system.can_write_file = lambda p, w: (True, "parent dir writable")   # even if the check is fooled
+        try:
+            self.assertEqual(fstrace.assess(act, who, True), [])
+        finally:
+            system.can_write_file = orig
+
+    def test_write_and_open_agree_on_a_non_swappable_file(self):
+        # a root log at 0666 in a root-owned dir: the open (append) and the write of the same file must
+        # not disagree -- both are tamper-only, neither is a symlink redirect.
+        who = system.Principal(54321, {54321}, "attacker")
+        base = os.path.realpath(tempfile.mkdtemp())
+        try:
+            os.chmod(base, 0o755)                       # root-owned dir: entry cannot be swapped
+            log = os.path.join(base, "svc.log")
+            open(log, "w").close()
+            os.chmod(log, 0o666)
+            act = {"fs": [{"op": "open", "path": log, "flags": ["WRITE", "APPEND"], "euid": 0},
+                          {"op": "write", "path": log, "euid": 0}]}
+            with mock.patch.object(fstrace, "WORLD_WRITABLE", ()):   # the fixture is under /tmp; the real log is not
+                flagged = fstrace.assess(act, who, True)
+            sev = {r["op"]: r["severity"] for r in flagged}
+            self.assertEqual((sev.get("open"), sev.get("write")), ("low", "low"))
+            self.assertTrue(all("tamper only" in r["issue"] for r in flagged))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
     def test_idle_running_target_is_not_reported_as_having_run(self):
         # a daemon already up before the trace: its pid is known, but nothing it did was seen
         idle = dict(fstrace.parse([self.ev("/usr/bin/other", 9, "open", {"file": {"path": "/x"}, "fflag": 1})],

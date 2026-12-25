@@ -172,7 +172,7 @@ def attacker_writable(path: str, who: system.Principal) -> str:
     same as being able to redirect the path with a symlink -- use :func:`attacker_can_replace` for
     TOCTOU / symlink-swap claims, since a world-writable *file* in a root-owned dir (``/dev/*``) is
     content-writable but cannot be swapped."""
-    if not path or not path.startswith("/"):
+    if not path or not path.startswith("/") or is_protected(path):
         return ""
     if os.path.lexists(path):
         ok, why = system.can_write_file(path, who)
@@ -189,7 +189,7 @@ def attacker_can_replace(path: str, who: system.Principal) -> str:
     """Why the attacker can swap ``path`` for a symlink or recreate it: the *parent directory* is
     writable (or the path is missing and can be created). Writing an existing file's bytes is not
     enough -- a symlink/TOCTOU swap needs control of the directory entry. '' if not."""
-    if not path or not path.startswith("/") or who.uid == 0:
+    if not path or not path.startswith("/") or who.uid == 0 or is_protected(path):
         return ""
     if not os.path.lexists(path):
         ok, why = system.can_create(path, who)
@@ -319,10 +319,14 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
                 issue, sev = "%s from an attacker-controllable source to %s" % (op, path), "high"
             elif why_w:
                 issue, sev = "%s into an attacker-writable dir" % op, "medium"
-        elif op in ("unlink", "truncate", "write") and why_w:
-            issue, sev = "%s on an attacker-replaceable path (redirect via symlink)" % op, "medium"
-        elif op == "readlink" and why_w:
-            issue, sev = "resolves a symlink in an attacker-writable dir", "medium"
+        elif op in ("unlink", "truncate", "write"):
+            if why_r:
+                issue, sev = "%s on an attacker-replaceable path (redirect via symlink)" % op, "medium"
+            elif why_w:
+                issue, sev = "%s on a world-writable file it cannot symlink-swap (tamper only)" % op, "low"
+        elif op == "readlink" and why_r:
+            # resolving a link the attacker controls; a system link to a writable dir is not that
+            issue, sev = "resolves an attacker-controllable symlink", "medium"
         if issue:
             key = (op, path, issue)
             if key in seen:
