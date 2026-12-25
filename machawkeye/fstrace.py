@@ -172,7 +172,7 @@ def attacker_writable(path: str, who: system.Principal) -> str:
     same as being able to redirect the path with a symlink -- use :func:`attacker_can_replace` for
     TOCTOU / symlink-swap claims, since a world-writable *file* in a root-owned dir (``/dev/*``) is
     content-writable but cannot be swapped."""
-    if not path or not path.startswith("/") or is_protected(path):
+    if not path or not path.startswith("/") or sip_blocks_write(path):
         return ""
     if os.path.lexists(path):
         ok, why = system.can_write_file(path, who)
@@ -189,7 +189,7 @@ def attacker_can_replace(path: str, who: system.Principal) -> str:
     """Why the attacker can swap ``path`` for a symlink or recreate it: the *parent directory* is
     writable (or the path is missing and can be created). Writing an existing file's bytes is not
     enough -- a symlink/TOCTOU swap needs control of the directory entry. '' if not."""
-    if not path or not path.startswith("/") or who.uid == 0 or is_protected(path):
+    if not path or not path.startswith("/") or who.uid == 0 or sip_blocks_write(path):
         return ""
     if not os.path.lexists(path):
         ok, why = system.can_create(path, who)
@@ -219,6 +219,23 @@ def is_protected(path: str) -> bool:
     except (OSError, AttributeError):
         pass
     return path.startswith(PROTECTED_PREFIXES) and not path.startswith(UNPROTECTED_PREFIXES)
+
+
+def sip_blocks_write(path: str) -> bool:
+    """SIP certainly stops a normal user from writing ``path``.
+
+    Stricter than :func:`is_protected`, which rates impact by prefix: most of /private/var/db is NOT
+    under SIP, so there only the restricted flag (on the path or its closest existing ancestor) counts.
+    Guessing "protected" here would hide a real lead."""
+    if path.startswith(("/private/var/db/", "/var/db/")):
+        cur = path
+        while cur and cur != "/":
+            try:
+                return bool(getattr(os.lstat(cur), "st_flags", 0) & SF_RESTRICTED)
+            except OSError:
+                cur = os.path.dirname(cur)
+        return False
+    return is_protected(path)
 
 
 def _attacker_link(path: str, who: system.Principal) -> bool:

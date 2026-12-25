@@ -537,6 +537,16 @@ class FsTraceTest(unittest.TestCase):
         finally:
             system.can_write_file = orig
 
+    def test_writable_var_db_path_is_still_reported(self):
+        # /private/var/db is only partly under SIP: a prefix match must not hide a writable path there
+        who = system.Principal(54321, {54321}, "attacker")
+        p = "/private/var/db/mhe-test-vendor/state.conf"
+        with mock.patch.object(system, "can_create", lambda path, w: (True, "writable ancestor")):
+            self.assertEqual(fstrace.attacker_writable(p, who), "writable ancestor")
+            restricted = types.SimpleNamespace(st_flags=fstrace.SF_RESTRICTED)
+            with mock.patch.object(fstrace.os, "lstat", lambda path: restricted):
+                self.assertEqual(fstrace.attacker_writable(p, who), "")
+
     def test_write_and_open_agree_on_a_non_swappable_file(self):
         # a root log at 0666 in a root-owned dir: the open (append) and the write of the same file must
         # not disagree -- both are tamper-only, neither is a symlink redirect.
