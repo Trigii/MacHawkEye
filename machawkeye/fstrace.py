@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import shutil
 import signal
 import subprocess
@@ -202,6 +203,14 @@ def attacker_can_replace(path: str, who: system.Principal) -> str:
     return ""
 
 
+def _is_device(path: str) -> bool:
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return stat.S_ISCHR(mode) or stat.S_ISBLK(mode)
+
+
 def is_protected(path: str) -> bool:
     """SIP-protected (restricted flag, or a protected root)."""
     try:
@@ -289,14 +298,18 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
                 # file or device node in a root-owned dir): byte tampering, not a symlink race
                 issue, sev = "writes a world-writable file it cannot symlink-swap (tamper only)", "low"
         elif op == "open" and why_w:
-            if not os.path.lexists(path) and why_r:
-                # the file does not exist yet and the attacker controls the directory: they can
-                # pre-create it so the daemon reads attacker-planted content
-                issue, sev = "reads a path the attacker can pre-create (config / input injection)", "medium"
+            fl = r.get("flags", [])
+            exists = os.path.lexists(path)
+            if _is_device(path):
+                # /dev/random, /dev/tty...: world-writable by design, carries no planted content
+                issue, sev = "opens a world-writable device node (not attacker-planted input)", "low"
+            elif exists and ("NOFOLLOW" in fl or "NOFOLLOW_ANY" in fl):
+                # typically an indexer reading the user's own data; the content is still theirs
+                issue, sev = "reads an attacker-writable file with O_NOFOLLOW (no symlink redirect; content is attacker-controlled)", "low"
             else:
-                # an existing file: the user's own data a root service merely reads, or a world-
-                # writable device/file in a root-owned dir. Reading it is not attacker-planted config.
-                issue, sev = "reads an existing attacker-writable file (tamper only, not planted config)", "low"
+                # missing (pre-create it) or existing (edit it): the attacker picks what is read
+                issue, sev = "reads a file the attacker can %s (config / input injection)" % (
+                    "modify" if exists else "pre-create"), "medium"
         elif op == "create" and why_w:
             issue, sev = "creates a file in an attacker-writable dir (pre-create / symlink race)", "high"
         elif op in ("rename", "link"):

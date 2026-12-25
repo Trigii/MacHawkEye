@@ -77,7 +77,15 @@ def can_write_file(path: str, who: Principal) -> Tuple[bool, str]:
         st = os.lstat(path)
     except OSError:
         return False, ""
-    if _mode_allows_write(st, who):
+    if stat.S_ISLNK(st.st_mode):
+        # a symlink's own mode bits (usually 0777/0755) grant nothing: what counts is the target's
+        # mode, or being able to swap the link through its parent directory (checked below)
+        try:
+            if _mode_allows_write(os.stat(path), who):
+                return True, "symlink target writable"
+        except OSError:
+            pass
+    elif _mode_allows_write(st, who):
         return True, "file writable"
     parent = os.path.dirname(path) or "/"
     try:

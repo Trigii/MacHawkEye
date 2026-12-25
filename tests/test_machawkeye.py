@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 from contextlib import redirect_stdout
 
@@ -496,43 +497,46 @@ class FsTraceTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
         self.assertFalse(os.path.exists(state["canary_dir"]))
 
-    def test_read_of_existing_attacker_writable_file_is_not_config_injection(self):
-        # Two noise cases a root service produces: (a) mds reading your own existing Chrome/Claude
-        # files, (b) storagekitd reading an existing world-writable device node like /dev/random.
-        # An existing file the attacker cannot swap the directory entry of is tamper-only, not
-        # planted config, so it must not be a medium "config injection" lead.
-        who = system.Principal(501, {20}, "attacker")
-        act = {"fs": [{"op": "open", "path": "/Users/u/Library/App/Cookies-journal",
-                       "flags": ["READ", "NOFOLLOW_ANY"], "euid": 0}], "children": [], "parents": []}
-        ow, orr, olex = fstrace.attacker_writable, fstrace.attacker_can_replace, fstrace.os.path.lexists
-        fstrace.attacker_writable = lambda p, w: "file writable"
-        fstrace.attacker_can_replace = lambda p, w: "dir writable"   # even if the dir is writable,
-        fstrace.os.path.lexists = lambda p: True                      # the file already exists
-        try:
-            flagged = fstrace.assess(act, who, True)
-        finally:
-            fstrace.attacker_writable, fstrace.attacker_can_replace = ow, orr
-            fstrace.os.path.lexists = olex
-        self.assertEqual(flagged[0]["severity"], "low")
-        self.assertIn("not planted config", flagged[0]["issue"])
+    def _assess_read(self, path, *flags):
+        who = system.Principal(54321, {54321}, "attacker")
+        act = {"fs": [{"op": "open", "path": path, "flags": ["READ"] + list(flags), "euid": 0}],
+               "children": [], "parents": []}
+        with mock.patch.object(fstrace, "WORLD_WRITABLE", ()):   # the fixture itself lives in /tmp
+            return fstrace.assess(act, who, True)
 
-    def test_read_of_attacker_precreatable_path_is_config_injection(self):
-        # The genuine case: a root daemon reads a path that does NOT exist yet in a directory the
-        # attacker controls -> they can pre-create the file so the daemon reads planted content.
-        who = system.Principal(501, {20}, "attacker")
-        act = {"fs": [{"op": "open", "path": "/tmp/svc/config.plist",
-                       "flags": ["READ"], "euid": 0}], "children": [], "parents": []}
-        ow, orr, olex = fstrace.attacker_writable, fstrace.attacker_can_replace, fstrace.os.path.lexists
-        fstrace.attacker_writable = lambda p, w: "file writable"
-        fstrace.attacker_can_replace = lambda p, w: "dir writable"
-        fstrace.os.path.lexists = lambda p: False                     # the path does not exist yet
+    def test_read_severity_follows_who_controls_the_content(self):
+        base = tempfile.mkdtemp()
         try:
-            flagged = fstrace.assess(act, who, True)
+            os.chmod(base, 0o755)
+            conf = os.path.join(base, "svc.conf")
+            open(conf, "w").close()
+            os.chmod(conf, 0o644)
+            self.assertEqual(self._assess_read(conf), [])                       # not writable: no lead
+            os.chmod(conf, 0o666)
+            hit = self._assess_read(conf)[0]                                    # existing but editable
+            self.assertEqual((hit["severity"], "modify" in hit["issue"]), ("medium", True))
+            self.assertEqual(self._assess_read(conf, "NOFOLLOW_ANY")[0]["severity"], "low")
+            os.chmod(base, 0o777)
+            hit = self._assess_read(os.path.join(base, "missing.conf"))[0]
+            self.assertEqual((hit["severity"], "pre-create" in hit["issue"]), ("medium", True))
         finally:
-            fstrace.attacker_writable, fstrace.attacker_can_replace = ow, orr
-            fstrace.os.path.lexists = olex
-        self.assertEqual(flagged[0]["severity"], "medium")
-        self.assertIn("pre-create", flagged[0]["issue"])
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertEqual(self._assess_read("/dev/null")[0]["severity"], "low")  # device node
+
+    def test_symlink_mode_bits_do_not_make_it_writable(self):
+        who = system.Principal(54321, {54321}, "attacker")
+        base = tempfile.mkdtemp()
+        try:
+            os.chmod(base, 0o755)
+            target, link = os.path.join(base, "t"), os.path.join(base, "l")
+            open(target, "w").close()
+            os.chmod(target, 0o644)
+            os.symlink(target, link)
+            self.assertEqual(system.can_write_file(link, who), (False, ""))
+            os.chmod(target, 0o666)
+            self.assertTrue(system.can_write_file(link, who)[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
 
     def test_observed_decoy_candidates_only_safe_paths(self):
         who = system.Principal(501, {20}, "attacker")
