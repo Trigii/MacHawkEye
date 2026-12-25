@@ -330,13 +330,13 @@ class Ctx:
             res = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe)
             # second pass: if the target ran and touched attacker-replaceable paths we didn't plant
             # on, re-trace with canaries on the paths it actually used (this is what catches mds).
-            if probe is not None and res.get("target_pids") and not res.get("error"):
+            if probe is not None and fstrace.ran(res) and not res.get("error"):
                 observed = fstrace.observed_decoy_candidates(res, self.who)
                 planted = {p.get("path") for p in (res.get("probe_tmp") or [])}
                 observed = [p for p in observed if p not in planted]
                 if observed:
                     res2 = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe, observed_paths=observed)
-                    if res2.get("target_pids") and not res2.get("error"):
+                    if fstrace.ran(res2) and not res2.get("error"):
                         res = res2
             self._trace = res
         return self._trace
@@ -652,10 +652,10 @@ def check_sip_heritable(ctx: Ctx) -> None:
     elif res["children"]:
         ctx.add("trace", "Children observed with eslogger", INFO,
                 "%d children, none obviously attacker-controlled" % len(res["children"]), {"children": kids})
-    elif res["target_pids"]:
+    elif fstrace.ran(res):
         ctx.add("trace", "Children observed with eslogger", INFO, "target ran but spawned nothing")
     else:
-        ctx.add("trace", "Children observed with eslogger", MANUAL, "target did not run during the trace: find a trigger",
+        ctx.add("trace", "Children observed with eslogger", MANUAL, fstrace.empty_reason(res),
                 {"trigger": res.get("trigger")})
 
 
@@ -700,7 +700,7 @@ def check_fs_activity(ctx: Ctx) -> None:
                 "%d file operations, none in attacker-writable locations" % len(res["fs"]), ev)
     else:
         ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL,
-                "the target did not run during the trace: find a trigger", ev,
+                fstrace.empty_reason(res), ev,
                 commands=["sudo machawkeye triggers %s --auto" % ctx.path,
                           "sudo machawkeye watch -t 600   # then use the Mac normally"])
     probe = res.get("probe_tmp")
@@ -734,7 +734,7 @@ def check_fs_activity(ctx: Ctx) -> None:
                     "touched the planted paths but did not follow them (safe handling)", pev)
         elif probe:
             extra = ""
-            if res.get("target_pids"):
+            if fstrace.ran(res):
                 # it ran but never touched our planted paths: the code that uses them was simply not
                 # exercised by this trigger -- inconclusive, not proof the path is unreachable.
                 extra = (" The target ran but never touched the planted path(s), so the code that uses "

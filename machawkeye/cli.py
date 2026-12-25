@@ -438,10 +438,16 @@ def cmd_fstrace(a) -> int:
         print("error: " + res["error"], file=sys.stderr)
         return 1
     flagged = fstrace.assess(res, who, a.privileged)
+    empty = fstrace.empty_reason(res)
+    if empty:
+        print("warning: %s. This says nothing about whether the target is safe." % empty, file=sys.stderr)
     if a.json:
         print(json.dumps({"flagged": flagged, "activity": fstrace.summarize_paths(res, 1000),
                           "children": res["children"], "probe_tmp": res.get("probe_tmp"),
-                          "target_pids": res["target_pids"], "trigger": res.get("trigger")}, indent=2, default=str))
+                          "target_pids": res["target_pids"], "seed_pids": res.get("seed_pids", []),
+                          "parents": res.get("parents", []), "trigger": res.get("trigger"),
+                          "events": res.get("events", 0), "events_subscribed": res.get("events_subscribed", []),
+                          "eslogger_stderr": res.get("eslogger_stderr", ""), "empty_reason": empty}, indent=2, default=str))
         return 0
     print(ui.bold("events: ") + "%d from eslogger (%s)" % (res.get("events", 0), " ".join(res.get("events_subscribed", []))))
     if res.get("eslogger_stderr", "").strip():

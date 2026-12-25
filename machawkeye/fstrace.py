@@ -531,6 +531,31 @@ def log_paths(messages: List[str]) -> List[str]:
     return out[:200]
 
 
+def started(res: Dict[str, Any]) -> bool:
+    """The trace saw the target being executed (a copy that was already running does not count)."""
+    return bool(res.get("parents")) or bool(set(res.get("target_pids") or ()) - set(res.get("seed_pids") or ()))
+
+
+def ran(res: Dict[str, Any]) -> bool:
+    """The trace saw the target do anything at all."""
+    return started(res) or bool(res.get("fs") or res.get("children"))
+
+
+def empty_reason(res: Dict[str, Any]) -> str:
+    """Why a trace holds no activity of the target ('' if it does). An empty trace proves nothing."""
+    if res.get("fs") or res.get("children"):
+        return ""
+    if not res.get("events"):
+        return "eslogger delivered no events at all: the trace is invalid (sudo / Full Disk Access?)"
+    if started(res):
+        return "the target started but no file activity of it was recorded"
+    if res.get("seed_pids"):
+        return ("the target was already running (pid %s) and stayed idle, so it was never started during the "
+                "trace; starting a job that is already up does nothing"
+                % ", ".join(str(p) for p in res["seed_pids"]))
+    return "the target did not run during the trace: find a trigger"
+
+
 def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal,
               run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None,
               dump: Optional[str] = None, events: Optional[List[str]] = None,
@@ -608,6 +633,7 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
         with open(dump, "w") as fh:
             fh.writelines(lines)
     res = parse(lines, target, seed)
+    res["seed_pids"] = sorted(seed)
     msgs = []
     for ll in log_lines:
         try:

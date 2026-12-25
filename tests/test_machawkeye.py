@@ -524,6 +524,18 @@ class FsTraceTest(unittest.TestCase):
             shutil.rmtree(base, ignore_errors=True)
         self.assertEqual(self._assess_read("/dev/null")[0]["severity"], "low")  # device node
 
+    def test_idle_running_target_is_not_reported_as_having_run(self):
+        # a daemon already up before the trace: its pid is known, but nothing it did was seen
+        idle = dict(fstrace.parse([self.ev("/usr/bin/other", 9, "open", {"file": {"path": "/x"}, "fflag": 1})],
+                                  self.TGT, {318}), seed_pids=[318])
+        self.assertEqual(idle["target_pids"], [318])
+        self.assertFalse(fstrace.started(idle) or fstrace.ran(idle))
+        self.assertIn("already running (pid 318)", fstrace.empty_reason(idle))
+        self.assertIn("no events at all", fstrace.empty_reason(dict(fstrace.parse([], self.TGT), seed_pids=[])))
+        live = dict(fstrace.parse(self.lines(), self.TGT), seed_pids=[])
+        self.assertTrue(fstrace.started(live) and fstrace.ran(live))
+        self.assertEqual(fstrace.empty_reason(live), "")
+
     def test_system_link_to_writable_dir_is_not_an_attacker_link(self):
         # macOS: /tmp -> private/tmp (1777). The target is writable, but the link is not the attacker's.
         who = system.Principal(54321, {54321}, "attacker")

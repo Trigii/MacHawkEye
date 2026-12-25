@@ -249,7 +249,7 @@ def auto(con, key: str, seconds: int = 12, who: Optional[system.Principal] = Non
     info["always_running"] = always_on
     if cands and not always_on:
         base = fstrace.run_trace(path, min(seconds, 8), None, who, demote, events=["exec", "fork"])
-        self_starts = bool(base.get("target_pids")) and not base.get("error")
+        self_starts = fstrace.started(base) and not base.get("error")
         info["self_starts"] = self_starts
     for c in cands:
         if always_on:
@@ -259,7 +259,7 @@ def auto(con, key: str, seconds: int = 12, who: Optional[system.Principal] = Non
                           "already up, so any start during a trace is coincidental", "parents": []})
             continue
         res = fstrace.run_trace(path, seconds, c["cmd"], who, demote, events=["exec", "fork"])
-        started = bool(res.get("target_pids")) and not res.get("error")
+        started = fstrace.started(res) and not res.get("error")
         # credit the candidate only if the target does not start on its own
         ok = started and not self_starts
         tried.append({"cmd": c["cmd"], "source": c["source"], "started_target": started, "credited": ok,
