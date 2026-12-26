@@ -24,7 +24,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import cli, db, diff, fstrace, macho, queries, report, rules, system, verify, views  # noqa: E402
+from machawkeye import (cli, codescan, correlate, db, diff, fstrace, macho, queries, report, rules, system,  # noqa: E402
+                        verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -1402,6 +1403,135 @@ class CorrelateTest(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class CodeScanTest(unittest.TestCase):
+    """How the code opens a fixed temp path, read from arm64 instructions."""
+    OPEN, HELPER, CODE, TEXT = 0x9000, 0x9100, 0x1000, 0x2000  # stub, internal function, code and string addresses
+
+    def uses(self, build, path="/tmp/x"):
+        """``build(emit, here)`` writes the instructions; returns (calls that got the path, lost references)."""
+        words = []
+        build(lambda *w: words.extend(w), lambda: self.CODE + 4 * len(words))
+        fn = codescan._Function(words, self.CODE, {self.TEXT: path}, {self.OPEN: "_open"})
+        fn.run()
+        got = [codescan.classify(None, name, 0, st, path) for _pc, name, st in fn.calls if 0 in st and st[0][1]]
+        return got, bool(fn.blind or fn.lost or set(fn.sites) - fn.used)
+
+    def path_in(self, reg, pc):  # adr reg, TEXT
+        off = self.TEXT - pc
+        return 0x10000000 | (off & 3) << 29 | (off >> 2) << 5 | reg
+
+    @staticmethod
+    def flags(value, reg=1):  # movz + movk
+        return [0x52800000 | (value & 0xFFFF) << 5 | reg, 0x72A00000 | (value >> 16) << 5 | reg]
+
+    @staticmethod
+    def call(target, pc):
+        return 0x94000000 | ((target - pc) >> 2) & 0x3FFFFFF
+
+    def one_open(self, flags):
+        def build(emit, here):
+            emit(self.path_in(0, here()), *self.flags(flags))
+            emit(self.call(self.OPEN, here()), 0xD65F03C0)  # ret
+        return build
+
+    def test_open_flags_decide_the_verdict(self):
+        for flags, kind, nested in ((0x601, "write", "write"),            # O_WRONLY|O_CREAT|O_TRUNC
+                                    (0xE01, "safe", "write"),             # + O_EXCL
+                                    (0x701, "nofollow", "write"),         # + O_NOFOLLOW: a hard link still works
+                                    (0x20000601, "nofollow", "nofollow"),  # + O_NOFOLLOW_ANY
+                                    (0x20000A01, "safe", "safe"),
+                                    (0x0, "read", "read"),
+                                    (0x100000, "unknown", "unknown")):    # O_DIRECTORY
+            got, lost = self.uses(self.one_open(flags))
+            self.assertEqual(([k for k, _ in got], lost), ([kind], False), hex(flags))
+            got, _ = self.uses(self.one_open(flags), "/tmp/dir/x")  # someone else may own /tmp/dir
+            self.assertEqual([k for k, _ in got], [nested], hex(flags))
+
+    def test_flags_chosen_at_run_time_are_not_guessed(self):
+        def build(emit, here):
+            emit(self.path_in(0, here()), *self.flags(0xE01))
+            emit(0x34000000 | 3 << 5 | 2)     # cbz w2, +12: skips the next two instructions
+            emit(*self.flags(0x601))
+            emit(self.call(self.OPEN, here()), 0xD65F03C0)
+        got, _ = self.uses(build)
+        self.assertEqual([k for k, _ in got], ["unknown"])
+
+    def test_references_that_escape_are_reported(self):
+        def stored(emit, here):
+            emit(self.path_in(8, here()), 0xF90003E8, 0xD65F03C0)  # str x8, [sp]
+        self.assertEqual(self.uses(stored), ([], True))
+
+        def handed_over(emit, here):
+            emit(self.path_in(0, here()))
+            emit(self.call(self.HELPER, here()), 0xD65F03C0)
+        self.assertEqual([k for k, _ in self.uses(handed_over)[0]], ["unknown"])
+
+    def test_rule_lowers_only_what_is_understood(self):
+        def severity(**verdicts):
+            uses = {"/tmp/" + p: {"verdict": v, "unresolved": 0, "uses": [
+                {"kind": "write" if v == "write" else "safe", "call": "open()", "at": "0x1"}]}
+                for p, v in verdicts.items() if v}
+            f = {"path": "/usr/libexec/x", "run_as_root": True, "imports": {}, "tmp_uses": uses,
+                 "interesting_strings": ["/tmp/" + p for p in verdicts]}
+            return [x for x in rules.evaluate(f) if x.rule == "FS-TMP-RACE"][0]
+        self.assertEqual(severity(a="safe", b="safe").severity, "low")
+        self.assertEqual(severity(a="safe", b="limited").severity, "medium")
+        self.assertEqual(severity(a="safe", b="unknown").severity, "high")
+        self.assertEqual(severity(a="safe", b=None).severity, "high")  # no code reference found
+        found = severity(a="safe", b="write")
+        self.assertEqual(found.severity, "high")
+        self.assertIn("/tmp/b: open() (a planted link can redirect the write)", found.detail)
+
+    def test_redirectable_write_is_an_easier_door(self):
+        def finding(**use):
+            return {"evidence": {"uses": {"/tmp/a": {"verdict": "write", "uses": [dict(use, call="open()")]}}}}
+        self.assertTrue(correlate._redirectable_write(finding(kind="write")))
+        self.assertFalse(correlate._redirectable_write(finding(kind="write", gated=True)))
+        self.assertFalse(correlate._redirectable_write(finding(kind="safe")))
+        self.assertFalse(correlate._redirectable_write({"evidence": {}}))
+
+    SOURCE = """
+        int open(const char *, int, ...); int close(int); int access(const char *, int);
+        int snprintf(char *, unsigned long, const char *, ...); int os_variant_has_internal_content(const char *);
+        #define NEW __attribute__((noinline)) void
+        NEW a(void) { close(open("/tmp/follows", 0x601, 0600)); }
+        NEW b(void) { close(open("/var/tmp/exclusive", 0xe01, 0600)); }
+        NEW c(int n) { char p[99]; snprintf(p, 99, "%s.%d", "/tmp/built", n); close(open(p, 0x601, 0600)); }
+        const char *const table[] = {"/tmp/in_table", "/tmp/other"};
+        NEW d(int n) { close(open(table[n], 0xe01, 0600)); close(open("/tmp/in_table", 0xe01, 0600)); }
+        NEW e(void) { if (os_variant_has_internal_content("x")) close(open("/tmp/gated", 0x601, 0600)); }
+        NEW f(void) { access("/tmp/checked", 0); }
+        NEW g(int n) { access(n ? "run /tmp/checked2" : "/tmp/checked2", 0); }
+        int main(int n, char **v) { a(); b(); c(n); d(n); e(); f(); g(n); return 0; }
+    """
+
+    def test_compiled_binary(self):
+        lld = shutil.which("ld64.lld") or shutil.which("ld64.lld-18")
+        if not shutil.which("clang") or not (sys.platform == "darwin" or lld):
+            self.skipTest("no compiler for macOS binaries")
+        tmp = tempfile.mkdtemp(prefix="mhe_code_")
+        try:
+            src, obj, out = (os.path.join(tmp, n) for n in ("t.c", "t.o", "t"))
+            with open(src, "w") as fh:
+                fh.write(self.SOURCE)
+            cc = ["clang", "-target", "arm64-apple-macos13", "-Os", "-w", "-fno-builtin"]
+            subprocess.check_call(cc + ["-c", src, "-o", obj])
+            if sys.platform == "darwin":
+                subprocess.check_call(cc + ["-Wl,-undefined,dynamic_lookup", obj, "-o", out])
+            else:
+                subprocess.check_call([lld, "-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-undefined",
+                                       "dynamic_lookup", "-fixup_chains", "-e", "_main", "-o", out, obj])
+            uses = macho.parse(out).preferred.tmp_uses
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual({p: u["verdict"] for p, u in uses.items()}, {
+            "/tmp/follows": "write", "/var/tmp/exclusive": "safe", "/tmp/built": "unknown", "/tmp/in_table": "unknown",
+            "/tmp/other": "unknown", "/tmp/gated": "write", "/tmp/checked": "safe", "/tmp/checked2": "unknown"})
+        self.assertEqual(uses["/tmp/follows"]["uses"][0]["call"], "open(O_WRONLY|O_CREAT|O_TRUNC)")
+        self.assertTrue(uses["/tmp/gated"]["uses"][0]["gated"])
+        self.assertNotIn("gated", uses["/tmp/follows"]["uses"][0])
 
 
 class RulesUnitTest(unittest.TestCase):

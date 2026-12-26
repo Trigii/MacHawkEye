@@ -17,6 +17,7 @@ import os
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Tuple
 
+from .codescan import SHARED_ROOTS, is_fixed_shared_path
 from .knowledge import (BOUNTY, DANGEROUS_SELECTOR_WORDS, REFERENCES, TCC_SERVICES, entitlement_truthy,
                         lookup_entitlement, tcc_services_in_entitlements)
 
@@ -537,6 +538,21 @@ def r_sip_flag_ops(f):
         BOUNTY["logic"] if f.get("is_apple") else BOUNTY["third_party"], [REFERENCES["sip"]])
 
 
+USE_TEXT = {"write": "a planted link can redirect the write", "limited": "reads it, or refuses symlinks only",
+            "safe": "does not follow a planted file or link"}
+
+
+def _describe_uses(uses: Dict[str, Any]) -> str:
+    """One sentence per path whose use was read in the code, the most promising first."""
+    out = []
+    for path, u in sorted(uses.items(), key=lambda x: (list(USE_TEXT) + ["unknown"]).index(x[1]["verdict"])):
+        if u["verdict"] in USE_TEXT:
+            calls = sorted({c["call"] + (" after an internal-build or installer check" if c.get("gated") else "")
+                            for c in u["uses"] if u["verdict"] != "write" or c["kind"] == "write"})
+            out.append("%s: %s (%s)" % (path, ", ".join(calls[:3]), USE_TEXT[u["verdict"]]))
+    return " Read in the code: %s." % "; ".join(out[:6]) if out else ""
+
+
 @rule("FS-TMP-RACE", "Privileged binary uses predictable paths in world-writable directories")
 def r_tmp(f):
     ents = f.get("entitlements") or {}
@@ -544,14 +560,12 @@ def r_tmp(f):
     root = f.get("run_as_root") or (f.get("suid") and f.get("uid") == 0)
     if not (root or heritable or f.get("prize_score", 0) >= 60):
         return
-    shared = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
-    paths = [s for s in f.get("interesting_strings") or [] if s.startswith(shared)]
+    paths = [s for s in f.get("interesting_strings") or [] if s.startswith(SHARED_ROOTS)]
     launchd_out = sorted({p for j in f.get("launchd_jobs") or [] if j.get("user") == "root"
-                          for p in j.get("output_paths") or [] if p.startswith(shared)})
+                          for p in j.get("output_paths") or [] if p.startswith(SHARED_ROOTS)})
     if not paths and not launchd_out:
         return
-    predictable = [p for p in paths if "XXX" not in p and "%" not in p and p.rstrip("/") not in
-                   ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users/Shared")]
+    predictable = [p for p in paths if is_fixed_shared_path(p)]
     templates = [p for p in paths if "XXX" in p]
     unsafe_tmp = [s for s in (f.get("imports") or {}).get("tempfile", []) if s in ("_mktemp", "_tmpnam", "_tempnam")]
     who = "SIP-heritable" if heritable else ("root" if root else "entitled")
@@ -561,6 +575,14 @@ def r_tmp(f):
         sev = "medium"
     else:
         sev = "low"
+    uses = {p: u for p, u in (f.get("tmp_uses") or {}).items() if p in predictable}
+    # what the code does with each path only lowers the severity when every path is fully understood
+    verdicts = {uses[p]["verdict"] if p in uses else "unknown" for p in predictable}
+    if verdicts and not launchd_out and not unsafe_tmp:
+        if verdicts <= {"safe"}:
+            sev = "low"
+        elif verdicts <= {"safe", "limited"}:
+            sev = "medium"
     yield Finding(
         "FS-TMP-RACE", "%s process uses %s paths in world-writable dirs (symlink / pre-create race)"
         % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable or launchd_out else "temp"),
@@ -569,8 +591,9 @@ def r_tmp(f):
         "primitives: a planted symlink or attacker-owned directory can redirect its writes%s."
         % (who, " into SIP-protected locations" if heritable else "")
         + (" launchd also sends the job's output to %s: launchd opens those files, not the program, so test "
-           "separately whether it follows a symlink there." % ", ".join(launchd_out) if launchd_out else ""),
-        {"predictable": predictable[:25], "launchd_output": launchd_out, "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
+           "separately whether it follows a symlink there." % ", ".join(launchd_out) if launchd_out else "")
+        + _describe_uses(uses),
+        {"predictable": predictable[:25], "uses": uses, "launchd_output": launchd_out, "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
         "sudo machawkeye verify <id> --trace 30 --trigger-cmd '<trigger>' --probe-tmp   "
         "(plants canary symlinks on the predictable paths and checks if they are followed; use a VM snapshot)",
         _bounty(f, "logic"), [REFERENCES["sip"]] if heritable else [])

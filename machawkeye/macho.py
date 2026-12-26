@@ -26,6 +26,8 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from . import codescan
+
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
@@ -263,6 +265,7 @@ class Slice:
     objc_markers: List[str] = field(default_factory=list)
     interesting_strings: List[str] = field(default_factory=list)
     path_strings: List[str] = field(default_factory=list)
+    tmp_uses: Dict[str, Any] = field(default_factory=dict)  # shared temp path -> how the code opens it
     signature: Optional[CodeSignature] = None
     errors: List[str] = field(default_factory=list)
 
@@ -627,6 +630,12 @@ def _parse_slice(buf, sl: Slice, deep: bool = True) -> None:
     if "__TEXT,__cstring" in sec:
         sl.interesting_strings = _interesting_strings(buf, base, sec["__TEXT,__cstring"])
         sl.path_strings = _path_strings(buf, base, sec["__TEXT,__cstring"])
+        fixed = [p for p in sl.interesting_strings if codescan.is_fixed_shared_path(p)]
+        if fixed and cputype == codescan.CPU_ARM64 and sl.is_64:
+            try:
+                sl.tmp_uses = codescan.path_uses(buf, base, fixed)
+            except Exception as exc:  # optional detail: never lose the binary over it
+                sl.errors.append("codescan: %s" % exc)
 
 
 def _ver(v: int) -> str:

@@ -75,6 +75,14 @@ DOORS: Dict[str, Dict[str, Any]] = {
 CONTEXT_RULES = {"SIP-HERITABLE-SPAWN", "PLATFORM-NO-LAUNCH-CONSTRAINTS", "INFO-PRIVILEGED-SHELL",
                  "INFO-DYLD-ENV-CMD", "INFO-UNSIGNED-ROOT"}
 
+REDIRECTABLE_WRITE = 10  # extra ease when the code shows a temp path opened for writing through links
+
+
+def _redirectable_write(finding: Dict[str, Any]) -> bool:
+    uses = (finding.get("evidence") or {}).get("uses") or {}
+    return any(c["kind"] == "write" and not c.get("gated") for u in uses.values() for c in u["uses"])
+
+
 CONF_ORDER = ["confirmed", "high", "medium", "low", "none"]
 
 
@@ -400,7 +408,8 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
         entries: List[Entry] = []
         for f in findings:
             d = DOORS[f["rule"]]
-            entries.append(Entry(f["id"], f["rule"], d["label"], f["title"], f["severity"], d["ease"], d["kind"],
+            ease = d["ease"] + (REDIRECTABLE_WRITE if _redirectable_write(f) else 0)
+            entries.append(Entry(f["id"], f["rule"], d["label"], f["title"], f["severity"], ease, d["kind"],
                                  f.get("verdict") or "", (f.get("detail") or "")[:300]))
         entries.extend(_refuted_doors(con, bid, {e.finding_id for e in entries}))
         for e in entries:

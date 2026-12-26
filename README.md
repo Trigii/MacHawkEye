@@ -130,7 +130,7 @@ percentage, rate and ETA once the total is known.
 | `AUTH-WEAK-RULE` | authorizationdb rights of a component granted to everyone |
 | `FS-LAUNCHD-WRITABLE` | writable launchd plist, program, missing-but-creatable program or script argument (daemon → root) |
 | `FS-WRITABLE-PRIV-BINARY` | user-writable SUID / root / TCC-holding binary (notes path-based TCC grants) |
-| `FS-TMP-RACE` | root process with hardcoded `/tmp`, `/Users/Shared` paths (symlink / TOCTOU) |
+| `FS-TMP-RACE` | root process with hardcoded `/tmp`, `/Users/Shared` paths (symlink / TOCTOU); on arm64 it reads the open flags in the code (see [How temp paths are opened](#how-temp-paths-are-opened)) |
 | `SUID-NONAPPLE` | third-party setuid-root binaries, with `system()`/rpath/`LC_DYLD_ENVIRONMENT` notes |
 | `SIP-HERITABLE-SPAWN` | `com.apple.rootless.install.heritable` + spawns children → children inherit the SIP bypass |
 | `SANDBOX-EXCEPTIONS` | sandbox temporary exceptions (mach-lookup, files, raw SBPL) |
@@ -237,6 +237,23 @@ sudo machawkeye fstrace /usr/libexec/somed -t 30 --trigger-cmd '<trigger>' --pro
 ```
 
 The flagged operations appear in the dashboard's verification panel and in the bounty draft.
+
+## How temp paths are opened
+
+A fixed path in `/tmp` is only useful if the program opens it in a way a planted link can redirect. For arm64
+binaries the scan finds the code that loads each path, follows it to the call that receives it and reads the
+constant flags. No disassembler is needed.
+
+| Verdict | What the code does | Effect |
+|---|---|---|
+| `write` | writes through links, e.g. `open(O_WRONLY\|O_CREAT\|O_TRUNC)`, `fopen("w")`, `writeToFile:atomically:` | the path goes up in `machawkeye paths` |
+| `limited` | only reads it, or refuses symlinks (`O_NOFOLLOW`), which does not stop a hard link | medium |
+| `safe` | only creates it exclusively (`O_CREAT\|O_EXCL`), or checks or deletes it | low |
+| `unknown` | the use could not be followed completely | severity unchanged |
+
+`limited` and `safe` need every reference to the path to be understood. A path that is stored in memory, built with
+a format string or passed to another function stays `unknown`. "After an internal-build or installer check" means that
+such a check runs before the call; the tool does not work out which side of it the call is on.
 
 ## SIP inheritance graph
 
