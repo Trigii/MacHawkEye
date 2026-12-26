@@ -126,7 +126,7 @@ percentage, rate and ETA once the total is known.
 | `INJ-ELECTRON` | Electron fuses `RunAsNode`, `NODE_OPTIONS`, `--inspect`, ASAR integrity → JS injection inheriting the app's TCC |
 | `XPC-CLIENT-CHECK` | privileged XPC server that validates clients by **PID** (PID-reuse race) or not at all; lists `...withReply:` methods that look dangerous |
 | `XPC-PRIV-METHODS` | root helper exposing powerful methods (check the code requirement it enforces) |
-| `IPC-TCC-DEPUTY` | TCC-entitled binary with mach services / URL schemes / AppleScript / document handlers (confused deputy) |
+| `IPC-TCC-DEPUTY` | TCC-entitled binary with mach services / URL schemes / AppleScript / document handlers (confused deputy); low when the only input is mach services and the code can check an entitlement of the client |
 | `AUTH-WEAK-RULE` | authorizationdb rights of a component granted to everyone |
 | `FS-LAUNCHD-WRITABLE` | writable launchd plist, program, missing-but-creatable program or script argument (daemon → root) |
 | `FS-WRITABLE-PRIV-BINARY` | user-writable SUID / root / TCC-holding binary (notes path-based TCC grants) |

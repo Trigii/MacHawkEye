@@ -401,7 +401,11 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
         inherits = bool(pivots)
         job = None if b else _job_for_plist(con, target)
         if job is not None:
-            bucket, caps, pscore = "root", ["root (launchd %s)" % (job.get("domain") or "daemon")], 80
+            domain = job.get("domain") or "daemon"
+            if "daemon" in domain:
+                bucket, caps, pscore = "root", ["root (launchd %s)" % domain], 80
+            else:  # agents run as the user who logs in, never as root
+                bucket, caps, pscore = "user session", ["code in every user's session (launchd %s)" % domain], 30
         else:
             bucket, caps, pscore = _prize(facts, run_as_root, suid_root, inherits)
 

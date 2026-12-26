@@ -1328,6 +1328,19 @@ class CorrelateTest(unittest.TestCase):
         self.assertTrue(any("RunAtLoad" in h or "launchd" in h for h in p.reachability["how"]))
         self.assertTrue(p.reachability["trigger"])
 
+    def test_writable_agent_plist_is_not_root(self):
+        """Agents run as the user who logs in: a writable agent plist gives their session, not root."""
+        db_copy = os.path.join(self.tmp, "agent.db")
+        shutil.copy(self.db, db_copy)
+        con = db.connect(db_copy)
+        try:
+            con.execute("UPDATE launchd_jobs SET domain='agent', user='(console user)' "
+                        "WHERE plist_path LIKE '%com.vendor.updater.plist'")
+            p = next(p for p in correlate.attack_paths(con) if p.target.endswith("com.vendor.updater.plist"))
+        finally:
+            con.close()
+        self.assertEqual((p.prize, p.prize_score), ("user session", 30))
+
     def test_floro_sip_inheritance_pivot(self):
         """system_installd -> shove: the reference SIP-inheritance chain is spliced as a pivot."""
         p = next((v for k, v in self.by_target.items() if k.endswith("/Resources/shove")), None)
@@ -1590,6 +1603,22 @@ class RulesUnitTest(unittest.TestCase):
         self.assertTrue(f["lib_validation_off"])
         self.assertFalse(f["dyld_env_allowed"])
         self.assertEqual(f["prizes"][0]["cap"], "TCC Full Disk Access")
+
+    def test_deputy_that_checks_its_clients_is_low(self):
+        def severity(**facts):
+            f = dict({"path": "/usr/libexec/x", "mach_services": ["com.x"], "imports": {},
+                      "entitlements": {"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"]}}, **facts)
+            return [x for x in rules.evaluate(f) if x.rule == "IPC-TCC-DEPUTY"][0].severity
+        self.assertEqual(severity(), "medium")
+        self.assertEqual(severity(imports={"client_entitlement": ["_xpc_connection_copy_entitlement_value"]}), "low")
+        self.assertEqual(severity(objc_markers=["valueForEntitlement:"]), "low")
+        # may only read its own entitlements
+        self.assertEqual(severity(imports={"sec_task": ["_SecTaskCopyValueForEntitlement"]}), "medium")
+        self.assertEqual(severity(imports={"sec_task": ["_SecTaskCopyValueForEntitlement",
+                                                        "_SecTaskCreateWithAuditToken"]}), "low")
+        # another way in that no entitlement protects
+        self.assertEqual(severity(objc_markers=["valueForEntitlement:"], is_bundle_main=True,
+                                  bundle_info={"url_schemes": ["x"]}), "medium")
 
     def test_rules_never_crash_on_minimal_facts(self):
         f = {"path": "/x"}

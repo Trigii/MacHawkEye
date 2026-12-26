@@ -381,6 +381,14 @@ def r_xpc(f):
             _bounty(f, "logic"), [REFERENCES["xpc"]])
 
 
+def checks_client_entitlement(f) -> bool:
+    """True if the code can ask for an entitlement of the client that connects to it."""
+    imports = f.get("imports") or {}
+    task = imports.get("sec_task") or []  # SecTaskCopyValue... alone may read the program's own entitlements
+    return bool("client_entitlement" in imports or "valueForEntitlement:" in (f.get("objc_markers") or [])
+                or ("_SecTaskCreateWithAuditToken" in task and len(task) > 1))
+
+
 @rule("IPC-TCC-DEPUTY", "TCC-entitled binary exposing IPC / URL / document surface")
 def r_tcc_deputy(f):
     if f["tcc_prize_score"] < 50:
@@ -397,11 +405,14 @@ def r_tcc_deputy(f):
         surface["document_types"] = b["document_types"][:20]
     if not surface:
         return
+    guarded = set(surface) == {"mach_services"} and checks_client_entitlement(f)
     yield Finding(
-        "IPC-TCC-DEPUTY", "TCC confused-deputy surface -> " + _prize_summary(f), "medium", "ipc",
+        "IPC-TCC-DEPUTY", "TCC confused-deputy surface -> " + _prize_summary(f), "low" if guarded else "medium", "ipc",
         "Holds valuable TCC access and accepts input from other processes. Look for actions that read/write "
-        "files, take screenshots, or run scripts on behalf of the caller.",
-        {"surface": surface, "prizes": [p for p in f["prizes"] if p["source"].startswith("tcc")][:8]},
+        "files, take screenshots, or run scripts on behalf of the caller."
+        + (" Rated low because its only input is mach services and the code can check an entitlement of the client, "
+           "which normal programs do not have. Confirm that every service does it." if guarded else ""),
+        {"surface": surface, "client_entitlement_check": checks_client_entitlement(f), "prizes": [p for p in f["prizes"] if p["source"].startswith("tcc")][:8]},
         "Fuzz the URL handlers (open 'scheme://...'), Apple Events dictionary (sdef), and XPC methods for "
         "file paths controlled by the caller.", _bounty(f, "tcc"), [REFERENCES["tcc"]])
 
