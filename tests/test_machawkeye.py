@@ -934,6 +934,22 @@ class FloroTraceTest(unittest.TestCase):
                  self.ev("/x/d", 41, "setmode", body)]
         self.assertEqual(fstrace.assess(fstrace.parse(lines, "/x/d"), self.who, True)[0]["severity"], "critical")
 
+    def test_admin_only_access_is_labelled(self):
+        shared = os.path.join(self.tmp, "Shared")
+        os.makedirs(shared)
+        path = os.path.join(shared, "key")
+        open(path, "w").close()
+        gid = os.stat(path).st_gid
+        who = system.Principal(fakesys.ATTACKER_UID + 7, {gid}, "admin")
+        lines = [self.ev("/x/d", 41, "open", {"file": {"path": path}, "fflag": 1})]
+        for mode, admin_only in ((0o664, True), (0o666, False)):
+            os.chmod(shared, 0o755)
+            os.chmod(path, mode)
+            with mock.patch.object(system, "ADMIN_GID", gid), mock.patch.object(fstrace, "WORLD_WRITABLE", ()):
+                f = fstrace.assess(fstrace.parse(lines, "/x/d"), who, True)[0]
+            self.assertEqual((f["severity"], f["admin_only"], f["why"]), ("medium", admin_only, "file writable"))
+            self.assertEqual("[only as an admin user]" in f["issue"], admin_only)
+
     def test_no_symlink_no_critical(self):
         os.unlink(self.link)
         os.makedirs(self.link)                                            # a real dir, not a link

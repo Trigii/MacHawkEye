@@ -28,6 +28,9 @@ IS_MACOS = sys.platform == "darwin"
 # --------------------------------------------------------------------------
 # Identity of the attacker we model (the unprivileged user)
 # --------------------------------------------------------------------------
+ADMIN_GID = 80  # macOS "admin" group
+
+
 @dataclass
 class Principal:
     uid: int
@@ -59,6 +62,11 @@ class Principal:
             return cls(uid, set(os.getgrouplist(pw.pw_name, pw.pw_gid)), pw.pw_name)
         except KeyError:
             return cls(uid, {20}, "uid%d" % uid)  # 20 = staff on macOS
+
+
+def without_admin(who: Principal) -> Principal:
+    """The same user outside the admin group: what a standard account could do."""
+    return Principal(who.uid, set(who.gids) - {ADMIN_GID}, who.name)
 
 
 def _mode_allows_write(st: os.stat_result, who: Principal) -> bool:

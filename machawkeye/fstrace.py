@@ -281,6 +281,7 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
     out: List[Dict[str, Any]] = []
     seen = set()
     links = attacker_symlinks(activity, who)
+    standard = system.without_admin(who)
     for r in activity.get("fs", []):
         op, path = r["op"], r.get("path", "")
         priv = r.get("euid") == 0 or privileged_process
@@ -354,7 +355,14 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
             if key in seen:
                 continue
             seen.add(key)
-            out.append(dict(r, issue=issue, severity=sev, attacker_writable=why_w, via_symlink=via))
+            why = why_w or why_r
+            # an admin can write many root-read folders that a standard user cannot: say so, it decides impact
+            admin_only = bool(why and not via and system.ADMIN_GID in who.gids and not (
+                attacker_writable(path, standard) or attacker_can_replace(path, standard)))
+            if admin_only:
+                issue += " [only as an admin user]"
+            out.append(dict(r, issue=issue, severity=sev, attacker_writable=why_w, via_symlink=via, why=why,
+                            admin_only=admin_only))
     if privileged_process or any(r.get("euid") == 0 for r in activity.get("fs", [])):
         for lp in activity.get("log_paths", []):
             w = attacker_writable(lp, who)

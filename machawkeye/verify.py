@@ -931,7 +931,8 @@ def checklist_md(v: Dict[str, Any]) -> List[str]:
             out.append("  - %s `%s %s`%s (euid %s, flags %s)" % (
                 fl["severity"].upper(), fl["op"], fl.get("path"),
                 (" <- `%s`" % fl["source"]) if fl.get("source") else "", fl.get("euid"),
-                ",".join(fl.get("flags") or []) or "-") + ": " + fl["issue"])
+                ",".join(fl.get("flags") or []) or "-") + ": " + fl["issue"]
+                + (" (why: %s)" % fl["why"] if fl.get("why") else ""))
         for r in (c.get("evidence") or {}).get("results") or []:
             if r.get("planted"):
                 out.append("  - planted `%s`: touched=%s followed=%s decoy-writes=%s" % (
