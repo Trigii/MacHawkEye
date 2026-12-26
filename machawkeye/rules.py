@@ -153,6 +153,26 @@ def _prize_summary(f, n=4) -> str:
     return ", ".join(caps[:n]) or "nothing obvious"
 
 
+# Capabilities an unprivileged attacker effectively already has against a binary they run as
+# themselves: being able to debug/JIT a process in your own session is not an escalation. They only
+# become a prize when the binary runs with privilege (root/suid/daemon), which adds its own prize.
+_SELF_ONLY_CAPS = {"debugger", "debugger (private)", "jit", "allow-unsigned"}
+
+
+def _escalation_score(f) -> int:
+    """Prize score counting only capabilities that cross a privilege boundary.
+
+    Injecting into a binary gains you whatever that binary can do. If its only 'prize' is that it is
+    debuggable/JIT-capable and it runs as you, injecting yields code execution you already have, so
+    it is not an escalation. ``run_as_root``/``suid`` add a real prize, so privileged targets keep a
+    high score."""
+    ps = [p for p in (f.get("prizes") or []) if p.get("cap") not in _SELF_ONLY_CAPS]
+    if not ps:
+        return 0
+    ws = sorted((p["weight"] for p in ps), reverse=True)
+    return min(100, ws[0] + sum(3 for _ in ws[1:4]))
+
+
 def _bounty(f, kind="logic") -> str:
     return BOUNTY[kind] if f.get("is_apple") else BOUNTY["third_party"]
 
@@ -167,12 +187,19 @@ def _tcc_or_logic(f) -> str:
 @rule("INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES honored and library validation off on a valuable binary")
 def r_dyld_insert(f):
     if f["dyld_env_allowed"] and f["lib_validation_off"] and f["launch_prize_score"] >= 30:
-        p = f["launch_prize_score"]
+        # severity follows what you actually gain: a debuggable user binary with no privileged
+        # launcher yields code execution you already have, so it is not critical. run_as_root/suid
+        # add a real prize that keeps the escalation score (and severity) high.
+        esc = _escalation_score(f)
+        dead_end = esc == 0 and not (f.get("run_as_root") or f.get("suid"))
+        note = ("" if not dead_end else " This binary runs as the current user and exposes no "
+                "capability beyond code execution you already have, so injection is not an escalation "
+                "unless a more privileged process runs it.")
         yield Finding(
-            "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f), _sev_from_prize(p, "critical"),
-            "injection",
+            "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f),
+            _sev_from_prize(esc), "injection",
             "dyld will load an attacker dylib through DYLD_INSERT_LIBRARIES and library validation will not "
-            "reject it. Code runs with this binary's entitlements/TCC grants (%s)." % _prize_summary(f),
+            "reject it. Code runs with this binary's entitlements/TCC grants (%s).%s" % (_prize_summary(f), note),
             {"dyld_env": f["dyld_env_reasons"], "library_validation": f["lib_validation_off_reasons"],
              "prizes": f["prizes"][:6]},
             "cc -dynamiclib -o /tmp/mhe.dylib poc.c  (constructor that logs getpid()/writes a marker)\n"
@@ -225,7 +252,7 @@ def r_relocation(f):
 
 @rule("INJ-DLOPEN", "dlopen/NSBundle loading with LV off on a valuable binary")
 def r_dlopen(f):
-    if (f["lib_validation_off"] and "dlopen" in (f.get("imports") or {}) and f["prize_score"] >= 50
+    if (f["lib_validation_off"] and "dlopen" in (f.get("imports") or {}) and _escalation_score(f) >= 50
             and not any(d.get("hijackable") for d in f.get("dylibs") or [])):
         yield Finding(
             "INJ-DLOPEN", "Runtime dlopen with LV off -> " + _prize_summary(f), "medium", "injection",
@@ -240,8 +267,12 @@ def r_dlopen(f):
 @rule("INJ-TASK-PORT", "get-task-allow on a valuable binary")
 def r_task_port(f):
     if f["get_task_allow"] and f["prize_score"] >= 30:
-        # platform binaries: XNU hands non-platform callers only a restricted task port (verified on macOS 26/27)
-        sev = "low" if f.get("platform_binary") else _sev_from_prize(f["prize_score"], "critical")
+        # platform binaries: XNU hands non-platform callers only a restricted task port (verified on
+        # macOS 26/27). Otherwise severity follows the escalation value: taking the task port of a
+        # debuggable user binary that runs as you is not a privilege gain.
+        esc = _escalation_score(f)
+        sev = "low" if (f.get("platform_binary") or (esc == 0 and not (f.get("run_as_root") or f.get("suid")))) \
+            else _sev_from_prize(esc, "high")
         yield Finding(
             "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f)
             + (" (platform binary: likely restricted port)" if f.get("platform_binary") else ""),
@@ -423,14 +454,29 @@ def r_launchd(f):
 def r_writable_binary(f):
     if not f.get("writable"):
         return
-    if f.get("suid") or f.get("run_as_root") or f["prize_score"] >= 50:
-        sev = "critical" if (f.get("suid") or f.get("run_as_root")) else "high"
+    suid_root = bool(f.get("suid") or f.get("run_as_root"))
+    if suid_root or f["prize_score"] >= 50:
         tcc_path = [g for g in f.get("tcc_grants") or [] if g.get("client_type") == 1]
         note = ""
-        if f["prize_score"] >= 50 and not (f.get("suid") or f.get("run_as_root")):
-            note = (" TCC grants are usually pinned to the code requirement (csreq): replacing the binary breaks "
-                    "them unless the grant is path-based without csreq%s." % (" (path-based grants found!)"
-                                                                               if tcc_path else ""))
+        if suid_root:
+            sev = "critical"  # replacing a root/setuid binary runs your code as root
+        else:
+            # A non-privileged app only escalates if its capability survives the swap. A TCC grant
+            # pinned to the code requirement (signed + hardened runtime, no path-based entry) is
+            # reset by macOS the moment the binary changes, and hardened runtime + library
+            # validation block injecting a payload into the launch -- so without a path-based grant
+            # or an injection vector, replacing the binary is a dead end, not a TCC bypass.
+            injectable = bool(f.get("lib_validation_off") or f.get("get_task_allow")
+                              or f.get("dyld_env_allowed") or not f.get("signed") or f.get("adhoc"))
+            if tcc_path:
+                sev, note = "high", " Path-based TCC grant found: it survives a binary swap."
+            elif injectable:
+                sev, note = "high", (" No hardened runtime / library validation: a payload can be "
+                                     "injected at the next launch.")
+            else:
+                sev, note = "low", (" TCC grants here are pinned to the code requirement (csreq): "
+                                    "replacing the binary resets them, and hardened runtime + library "
+                                    "validation block injection, so this is not a usable TCC bypass.")
         yield Finding(
             "FS-WRITABLE-PRIV-BINARY", "Writable privileged binary -> " + _prize_summary(f), sev, "filesystem",
             "The file (or its directory) is writable by the current user: %s.%s" % (f.get("writable_reason"), note),
@@ -500,7 +546,9 @@ def r_tmp(f):
         return
     shared = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
     paths = [s for s in f.get("interesting_strings") or [] if s.startswith(shared)]
-    if not paths:
+    launchd_out = sorted({p for j in f.get("launchd_jobs") or [] if j.get("user") == "root"
+                          for p in j.get("output_paths") or [] if p.startswith(shared)})
+    if not paths and not launchd_out:
         return
     predictable = [p for p in paths if "XXX" not in p and "%" not in p and p.rstrip("/") not in
                    ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users/Shared")]
@@ -509,18 +557,20 @@ def r_tmp(f):
     who = "SIP-heritable" if heritable else ("root" if root else "entitled")
     if predictable and (heritable or root):
         sev = "high"
-    elif predictable or unsafe_tmp:
+    elif predictable or unsafe_tmp or launchd_out:
         sev = "medium"
     else:
         sev = "low"
     yield Finding(
         "FS-TMP-RACE", "%s process uses %s paths in world-writable dirs (symlink / pre-create race)"
-        % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable else "temp"),
+        % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable or launchd_out else "temp"),
         sev, "filesystem",
         "Fixed paths in /tmp, /var/tmp or /Users/Shared used by a %s process are symlink, pre-creation and TOCTOU "
         "primitives: a planted symlink or attacker-owned directory can redirect its writes%s."
-        % (who, " into SIP-protected locations" if heritable else ""),
-        {"predictable": predictable[:25], "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
+        % (who, " into SIP-protected locations" if heritable else "")
+        + (" launchd also sends the job's output to %s: launchd opens those files, not the program, so test "
+           "separately whether it follows a symlink there." % ", ".join(launchd_out) if launchd_out else ""),
+        {"predictable": predictable[:25], "launchd_output": launchd_out, "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
         "sudo machawkeye verify <id> --trace 30 --trigger-cmd '<trigger>' --probe-tmp   "
         "(plants canary symlinks on the predictable paths and checks if they are followed; use a VM snapshot)",
         _bounty(f, "logic"), [REFERENCES["sip"]] if heritable else [])

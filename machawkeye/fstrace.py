@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import shutil
 import signal
 import subprocess
@@ -165,8 +166,13 @@ def parse(lines: List[str], target: str, seed_pids: Optional[Set[int]] = None) -
 # Assessment
 # --------------------------------------------------------------------------
 def attacker_writable(path: str, who: system.Principal) -> str:
-    """Why the attacker can create / replace ``path`` (or its parent), '' if not."""
-    if not path or not path.startswith("/"):
+    """Why the attacker can write ``path``'s bytes, or create it if missing; '' if not.
+
+    This is content-writability: enough to poison a file the target reads or loads. It is NOT the
+    same as being able to redirect the path with a symlink -- use :func:`attacker_can_replace` for
+    TOCTOU / symlink-swap claims, since a world-writable *file* in a root-owned dir (``/dev/*``) is
+    content-writable but cannot be swapped."""
+    if not path or not path.startswith("/") or sip_blocks_write(path):
         return ""
     if os.path.lexists(path):
         ok, why = system.can_write_file(path, who)
@@ -179,6 +185,32 @@ def attacker_writable(path: str, who: system.Principal) -> str:
     return ""
 
 
+def attacker_can_replace(path: str, who: system.Principal) -> str:
+    """Why the attacker can swap ``path`` for a symlink or recreate it: the *parent directory* is
+    writable (or the path is missing and can be created). Writing an existing file's bytes is not
+    enough -- a symlink/TOCTOU swap needs control of the directory entry. '' if not."""
+    if not path or not path.startswith("/") or who.uid == 0 or sip_blocks_write(path):
+        return ""
+    if not os.path.lexists(path):
+        ok, why = system.can_create(path, who)
+        return why if ok else ("world-writable temp directory" if path.startswith(WORLD_WRITABLE) else "")
+    parent = os.path.dirname(path.rstrip("/")) or "/"
+    ok, why = system.can_write_file(parent, who)
+    if ok:
+        return "parent dir writable (%s)" % why
+    if path.startswith(WORLD_WRITABLE):
+        return "world-writable temp directory"
+    return ""
+
+
+def _is_device(path: str) -> bool:
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return stat.S_ISCHR(mode) or stat.S_ISBLK(mode)
+
+
 def is_protected(path: str) -> bool:
     """SIP-protected (restricted flag, or a protected root)."""
     try:
@@ -189,6 +221,23 @@ def is_protected(path: str) -> bool:
     return path.startswith(PROTECTED_PREFIXES) and not path.startswith(UNPROTECTED_PREFIXES)
 
 
+def sip_blocks_write(path: str) -> bool:
+    """SIP certainly stops a normal user from writing ``path``.
+
+    Stricter than :func:`is_protected`, which rates impact by prefix: most of /private/var/db is NOT
+    under SIP, so there only the restricted flag (on the path or its closest existing ancestor) counts.
+    Guessing "protected" here would hide a real lead."""
+    if path.startswith(("/private/var/db/", "/var/db/")):
+        cur = path
+        while cur and cur != "/":
+            try:
+                return bool(getattr(os.lstat(cur), "st_flags", 0) & SF_RESTRICTED)
+            except OSError:
+                cur = os.path.dirname(cur)
+        return False
+    return is_protected(path)
+
+
 def _attacker_link(path: str, who: system.Principal) -> bool:
     """A symlink the (unprivileged) attacker planted or could plant: owned by them, or in a dir they can write.
     System links such as /var -> private/var or /tmp are root-owned in root-owned dirs and never count."""
@@ -197,7 +246,8 @@ def _attacker_link(path: str, who: system.Principal) -> bool:
     st = os.lstat(path)
     if st.st_uid == who.uid:
         return True
-    return system.can_write_file(path, who)[0]
+    # control of the link itself, not of its target: on macOS /tmp points at a world-writable directory
+    return system.can_swap_entry(path, who)[0]
 
 
 def attacker_symlinks(activity: Dict[str, Any], who: system.Principal) -> Dict[str, str]:
@@ -231,12 +281,14 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
     out: List[Dict[str, Any]] = []
     seen = set()
     links = attacker_symlinks(activity, who)
+    standard = system.without_admin(who)
     for r in activity.get("fs", []):
         op, path = r["op"], r.get("path", "")
         priv = r.get("euid") == 0 or privileged_process
         if not priv:
             continue
-        why_w = attacker_writable(path, who)
+        why_w = attacker_writable(path, who)          # can write the file's bytes / create it
+        why_r = attacker_can_replace(path, who)        # can symlink-swap / recreate the path
         issue, sev = "", ""
         real = os.path.realpath(path) if path else path  # /var -> /private/var etc.
         via = next((s for s, t in links.items() if any(x == t or x.startswith(t.rstrip("/") + "/")
@@ -247,21 +299,41 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
             sev = "critical" if (op in META_OPS or is_protected(links[via])) else "high"
         elif op in META_OPS and is_protected(path):
             issue = "%s on SIP-protected %s%s" % (op, path, " (%s)" % r.get("value") if r.get("value") else "")
-            sev = "high" if privileged_process else "medium"
-        elif op in META_OPS and why_w:
+            if op in ("setmode", "setowner", "setacl"):
+                # a daemon keeping its own protected files private; only a path the attacker steers makes it
+                # a lead, and that is the symlink branch above. Dropping flags / xattrs stays a primitive.
+                issue, sev = issue + ": routine unless you can steer the path", "low"
+            else:
+                sev = "high" if privileged_process else "medium"
+        elif op in META_OPS and why_r:
             issue, sev = "%s on an attacker-replaceable path: plant a symlink to redirect it" % op, "high"
         elif op in ("exec", "mmap") and why_w:
             issue, sev = "loads code from an attacker-writable path", "critical"
-        elif op == "open" and why_w and ("WRITE" in r.get("flags", []) or "CREAT" in r.get("flags", [])):
+        elif op == "open" and (why_r or why_w) and ("WRITE" in r.get("flags", []) or "CREAT" in r.get("flags", [])):
             fl = r.get("flags", [])
             if "NOFOLLOW" in fl or "NOFOLLOW_ANY" in fl:
                 issue, sev = "writes in attacker-writable dir (O_NOFOLLOW set: check parent dirs / hard links)", "low"
             elif "EXCL" in fl and "CREAT" in fl:
                 issue, sev = "creates with O_EXCL in attacker-writable dir (pre-create = DoS only)", "low"
+            elif why_r:
+                issue, sev = "opens for write without O_NOFOLLOW/O_EXCL on a replaceable path: symlink target", "high"
             else:
-                issue, sev = "opens for write without O_NOFOLLOW/O_EXCL in attacker-writable dir: symlink target", "high"
+                # content-writable but the directory entry can't be swapped (e.g. a world-writable
+                # file or device node in a root-owned dir): byte tampering, not a symlink race
+                issue, sev = "writes a world-writable file it cannot symlink-swap (tamper only)", "low"
         elif op == "open" and why_w:
-            issue, sev = "reads a file the attacker can plant (config / input injection)", "medium"
+            fl = r.get("flags", [])
+            exists = os.path.lexists(path)
+            if _is_device(path):
+                # /dev/random, /dev/tty...: world-writable by design, carries no planted content
+                issue, sev = "opens a world-writable device node (not attacker-planted input)", "low"
+            elif exists and ("NOFOLLOW" in fl or "NOFOLLOW_ANY" in fl):
+                # typically an indexer reading the user's own data; the content is still theirs
+                issue, sev = "reads an attacker-writable file with O_NOFOLLOW (no symlink redirect; content is attacker-controlled)", "low"
+            else:
+                # missing (pre-create it) or existing (edit it): the attacker picks what is read
+                issue, sev = "reads a file the attacker can %s (config / input injection)" % (
+                    "modify" if exists else "pre-create"), "medium"
         elif op == "create" and why_w:
             issue, sev = "creates a file in an attacker-writable dir (pre-create / symlink race)", "high"
         elif op in ("rename", "link"):
@@ -270,16 +342,27 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
                 issue, sev = "%s from an attacker-controllable source to %s" % (op, path), "high"
             elif why_w:
                 issue, sev = "%s into an attacker-writable dir" % op, "medium"
-        elif op in ("unlink", "truncate", "write") and why_w:
-            issue, sev = "%s on an attacker-replaceable path (redirect via symlink)" % op, "medium"
-        elif op == "readlink" and why_w:
-            issue, sev = "resolves a symlink in an attacker-writable dir", "medium"
+        elif op in ("unlink", "truncate", "write"):
+            if why_r:
+                issue, sev = "%s on an attacker-replaceable path (redirect via symlink)" % op, "medium"
+            elif why_w:
+                issue, sev = "%s on a world-writable file it cannot symlink-swap (tamper only)" % op, "low"
+        elif op == "readlink" and why_r:
+            # resolving a link the attacker controls; a system link to a writable dir is not that
+            issue, sev = "resolves an attacker-controllable symlink", "medium"
         if issue:
             key = (op, path, issue)
             if key in seen:
                 continue
             seen.add(key)
-            out.append(dict(r, issue=issue, severity=sev, attacker_writable=why_w, via_symlink=via))
+            why = why_w or why_r
+            # an admin can write many root-read folders that a standard user cannot: say so, it decides impact
+            admin_only = bool(why and not via and system.ADMIN_GID in who.gids and not (
+                attacker_writable(path, standard) or attacker_can_replace(path, standard)))
+            if admin_only:
+                issue += " [only as an admin user]"
+            out.append(dict(r, issue=issue, severity=sev, attacker_writable=why_w, via_symlink=via, why=why,
+                            admin_only=admin_only))
     if privileged_process or any(r.get("euid") == 0 for r in activity.get("fs", [])):
         for lp in activity.get("log_paths", []):
             w = attacker_writable(lp, who)
@@ -308,30 +391,76 @@ def probe_candidates(paths: List[str]) -> List[str]:
     return out[:20]
 
 
-def plant(paths: List[str], who: system.Principal) -> Dict[str, Any]:
-    """Plant one canary symlink per candidate path (plus attacker-owned decoy parent dirs)."""
+def observed_decoy_candidates(activity: Dict[str, Any], who: system.Principal) -> List[str]:
+    """Paths a prior trace saw the target reach that the attacker can safely redirect.
+
+    A statically predicted temp path is often not the one the daemon really uses (mds writes under
+    attacker-writable dirs we did not guess). Harvest the paths it actually touched where the
+    *directory entry* is attacker-controllable and the path does not yet exist, so planting a canary
+    symlink there replaces nothing and lives only in a dir the user can already write."""
+    out: List[str] = []
+    for r in activity.get("fs", []):
+        for p in (r.get("path", ""), r.get("source", "")):
+            if not p or p in out or os.path.lexists(p):
+                continue
+            if attacker_can_replace(p, who):
+                out.append(p)
+    return out[:20]
+
+
+def _fingerprint(st: "os.stat_result") -> List[Any]:
+    """Enough of a canary's state to tell a write/metadata change from a read."""
+    return [st.st_size, st.st_mtime, st.st_mode, st.st_uid, getattr(st, "st_flags", 0)]
+
+
+def _plant_ok(p: str, who: system.Principal) -> bool:
+    """Safe to plant a canary symlink at ``p``: it does not exist yet, and the attacker can already
+    write its directory (a world-writable temp dir, or a dir they own). Never replaces a file."""
+    if not p or not p.startswith("/") or os.path.lexists(p) or "XXX" in p or "%" in p or "*" in p:
+        return False
+    if not system.can_reach(p, who):
+        return False  # root could plant inside a locked folder, the attacker could not
+    if p.startswith(WORLD_WRITABLE):
+        return True
+    parent = os.path.dirname(p.rstrip("/")) or "/"
+    return who.uid != 0 and os.path.isdir(parent) and system.can_write_file(parent, who)[0]
+
+
+def plant(paths: List[str], who: system.Principal, extra: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Plant one canary symlink per candidate path (plus attacker-owned decoy parent dirs).
+
+    ``paths`` are statically predicted temp paths; ``extra`` are paths a prior trace observed the
+    target reach (from :func:`observed_decoy_candidates`). Every candidate passes :func:`_plant_ok`,
+    so a canary is only ever created where the user can already write and never over an existing
+    file."""
+    candidates = list(probe_candidates(paths))
+    for p in (extra or []):
+        if p not in candidates:
+            candidates.append(p)
+    candidates = [p for p in candidates if _plant_ok(p, who)][:20]
     canary_dir = tempfile.mkdtemp(prefix="mhe-canary-", dir="/tmp" if os.path.isdir("/tmp") else None)
     owned = os.getuid() == 0 and who.uid != 0
     planted: List[Dict[str, Any]] = []
-    for i, p in enumerate(probe_candidates(paths)):
+    for i, p in enumerate(candidates):
         canary = os.path.join(canary_dir, "canary-%d" % i)
         with open(canary, "w") as fh:
             fh.write("machawkeye canary for %s\n" % p)
-        st = os.stat(canary)
-        entry: Dict[str, Any] = {"path": p, "canary": canary, "canary_stat": [st.st_size, st.st_mtime],
-                                 "decoy_dirs": []}
         if owned:
             os.chown(canary, who.uid, -1)
-        root = next(w for w in WORLD_WRITABLE if p.startswith(w)).rstrip("/")
-        cur = root
+        entry: Dict[str, Any] = {"path": p, "canary": canary, "canary_stat": _fingerprint(os.stat(canary)),
+                                 "decoy_dirs": []}
+        tmproot = next((w for w in WORLD_WRITABLE if p.startswith(w)), None)
         try:
-            for part in p[len(root) + 1:].split("/")[:-1]:  # decoy directories, owned by the attacker
-                cur = os.path.join(cur, part)
-                if not os.path.lexists(cur):
-                    os.mkdir(cur, 0o755)
-                    entry["decoy_dirs"].append(cur)
-                    if owned:
-                        os.lchown(cur, who.uid, -1)
+            if tmproot:  # build the attacker-owned decoy directories leading to the temp path
+                cur = tmproot.rstrip("/")
+                for part in p[len(cur) + 1:].split("/")[:-1]:
+                    cur = os.path.join(cur, part)
+                    if not os.path.lexists(cur):
+                        os.mkdir(cur, 0o755)
+                        entry["decoy_dirs"].append(cur)
+                        if owned:
+                            os.lchown(cur, who.uid, -1)
+            # an observed path's parent already exists and is attacker-writable: plant directly
             os.symlink(canary, p)
             if owned:
                 os.lchown(p, who.uid, -1)
@@ -339,7 +468,10 @@ def plant(paths: List[str], who: system.Principal) -> Dict[str, Any]:
             entry["error"] = str(exc)
         planted.append(entry)
     if owned:
-        os.chown(canary_dir, who.uid, -1)
+        try:
+            os.chown(canary_dir, who.uid, -1)
+        except OSError:
+            pass
     return {"canary_dir": canary_dir, "planted": planted}
 
 
@@ -349,14 +481,21 @@ def check_and_cleanup(state: Dict[str, Any], activity: Dict[str, Any], who: syst
     for pl in state["planted"]:
         res: Dict[str, Any] = {"path": pl["path"], "planted": "error" not in pl, "error": pl.get("error", "")}
         if "error" not in pl:
+            before = pl["canary_stat"]
+            wrote = meta = False
             try:
-                st = os.stat(pl["canary"])
-                modified = [st.st_size, st.st_mtime] != pl["canary_stat"]
+                now = _fingerprint(os.stat(pl["canary"]))
+                wrote = now[:2] != before[:2]      # size / mtime -> content written through the link
+                meta = now[2:] != before[2:]        # mode / owner / flags -> metadata changed
             except OSError:
-                modified = True  # replaced / removed through the link
-            res["canary_modified"] = modified
+                wrote = True  # the canary was replaced or removed through the link
+            res["canary_modified"] = wrote or meta
+            res["wrote_through_link"] = wrote
+            res["metadata_changed_through_link"] = meta
             res["process_touched_path"] = pl["path"] in touched or pl["canary"] in touched
-            res["followed_symlink"] = pl["canary"] in touched or modified
+            res["followed_symlink"] = pl["canary"] in touched or wrote or meta
+            # followed but only read: not a write/metadata primitive on its own
+            res["read_only"] = res["followed_symlink"] and not (wrote or meta)
             foreign = []
             for d in pl["decoy_dirs"][:1]:  # the outermost decoy dir contains the others
                 for dirpath, dirnames, filenames in os.walk(d):
@@ -428,10 +567,41 @@ def log_paths(messages: List[str]) -> List[str]:
     return out[:200]
 
 
+def started(res: Dict[str, Any]) -> bool:
+    """The trace saw the target being executed (a copy that was already running does not count)."""
+    return bool(res.get("parents")) or bool(set(res.get("target_pids") or ()) - set(res.get("seed_pids") or ()))
+
+
+def ran(res: Dict[str, Any]) -> bool:
+    """The trace saw the target do anything at all."""
+    return started(res) or bool(res.get("fs") or res.get("children"))
+
+
+def empty_reason(res: Dict[str, Any]) -> str:
+    """Why a trace holds no activity of the target ('' if it does). An empty trace proves nothing."""
+    if res.get("fs") or res.get("children"):
+        return ""
+    if not res.get("events"):
+        return "eslogger delivered no events at all: the trace is invalid (sudo / Full Disk Access?)"
+    if started(res):
+        return "the target started but no file activity of it was recorded"
+    if res.get("seed_pids"):
+        return ("the target was already running (pid %s) and stayed idle, so it was never started during the "
+                "trace; starting a job that is already up does nothing"
+                % ", ".join(str(p) for p in res["seed_pids"]))
+    trig = res.get("trigger") or {}
+    if trig.get("as_root") and (trig.get("error") or trig.get("rc")):
+        why = (trig.get("error") or trig.get("stderr") or trig.get("stdout") or "rc %s" % trig.get("rc")).strip()
+        return "the target did not run: `%s` failed (%s)" % (trig["cmd"], why.splitlines()[-1][:160])
+    return "the target did not run during the trace: find a trigger"
+
+
 def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal,
               run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None,
               dump: Optional[str] = None, events: Optional[List[str]] = None,
-              with_log: bool = True) -> Dict[str, Any]:
+              with_log: bool = True, observed_paths: Optional[List[str]] = None,
+              start_job: Optional[str] = None) -> Dict[str, Any]:
+    """``start_job``: launchd service to start (as root, without ``-k``) if the target is not running."""
     es = _which("eslogger")
     if not (system.IS_MACOS and es):
         return {"error": "eslogger not available (macOS 13+)"}
@@ -469,7 +639,7 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
         time.sleep(0.1)
     time.sleep(1.0)
     first_seen = len(lines)
-    state = plant(probe_paths, who) if probe_paths else None
+    state = plant(probe_paths, who, extra=observed_paths) if (probe_paths or observed_paths) else None
     trig: Dict[str, Any] = {}
     t0 = time.time()
     if trigger:
@@ -480,6 +650,14 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
             trig = {"cmd": trigger, "rc": tp.returncode, "stdout": tp.stdout[-500:], "stderr": tp.stderr[-500:]}
         except (OSError, subprocess.SubprocessError) as exc:
             trig = {"cmd": trigger, "error": str(exc)}
+    elif start_job and not seed:
+        cmd = ["launchctl", "kickstart", start_job]
+        try:
+            tp = subprocess.run(cmd, capture_output=True, text=True, timeout=max(5, seconds))
+            trig = {"cmd": " ".join(cmd), "as_root": True, "rc": tp.returncode, "stdout": tp.stdout[-500:],
+                    "stderr": tp.stderr[-500:]}
+        except (OSError, subprocess.SubprocessError) as exc:
+            trig = {"cmd": " ".join(cmd), "as_root": True, "error": str(exc)}
     while time.time() - t0 < seconds and proc.poll() is None:
         time.sleep(0.2)
     # SIGINT lets eslogger flush its (block-buffered, piped) stdout before exiting
@@ -505,6 +683,7 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
         with open(dump, "w") as fh:
             fh.writelines(lines)
     res = parse(lines, target, seed)
+    res["seed_pids"] = sorted(seed)
     msgs = []
     for ll in log_lines:
         try:

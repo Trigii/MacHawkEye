@@ -7,6 +7,14 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from machawkeye.cli import main  # noqa: E402
 
-sys.exit(main())
+# The guard is required, not cosmetic: the scanner analyses binaries with a
+# ProcessPoolExecutor, and on macOS (and anywhere the start method is "spawn")
+# every worker re-imports this launcher as __main__. Without the guard each
+# worker would re-run main() -> a fresh full scan -> its own pool, and crash
+# with "An attempt has been made to start a new process before the current
+# process has finished its bootstrapping phase." (python -m machawkeye is safe
+# because machawkeye/__main__.py already guards it.)
+if __name__ == "__main__":
+    from machawkeye.cli import main
+    sys.exit(main())

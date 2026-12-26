@@ -31,6 +31,8 @@ HELP = """
   queries                       list saved queries
   sql <SELECT ...>              raw SQL against the scan DB
   triage <finding id> <status> [notes]   mark a finding (new|investigating|confirmed|false-positive|reported)
+  paths [sev] [-v]              correlated attack paths: door -> pivots -> prize, ranked
+  auto [--active] [-v]          correlate (and, with --active on a live Mac, verify) the top paths
   verify <id|path> [--probe] [--trace N] [--trigger-cmd CMD] [--probe-tmp]
                                 re-check a finding live, checklist + adjusted severity
   sipgraph [root]               SIP inheritance graph (what heritable binaries spawn, recursively)
@@ -246,6 +248,22 @@ class Shell(cmd.Cmd):
             verify.save(self.con, v, opts)
             verify.print_verification(v, ui)
             print()
+
+    def do_paths(self, arg):
+        """paths [min-severity] [-v]   correlated attack paths (door -> pivots -> prize)."""
+        from . import correlate
+        parts = shlex.split(arg)
+        sev = next((p for p in parts if p in SEVERITY_ORDER), "medium")
+        paths = correlate.attack_paths(self.con, min_severity=sev, limit=60)
+        correlate.render_text(paths, ui, limit=60, verbose="-v" in parts or "--verbose" in parts)
+
+    def do_auto(self, arg):
+        """auto [--active]   correlate (and, with --active on a live Mac, verify) attack paths."""
+        from . import auto, correlate
+        parts = shlex.split(arg)
+        res = auto.run(self.con, {"active": "--active" in parts, "min_severity": "medium", "limit": 60},
+                       log=lambda s: print(ui.dim("[*] " + s)))
+        correlate.render_text(res["paths"], ui, limit=60, verbose="-v" in parts or "--verbose" in parts)
 
     def do_sipgraph(self, arg):
         from . import cli

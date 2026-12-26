@@ -156,8 +156,9 @@ PREFERRED_ARCHS = ("arm64e", "arm64", "x86_64", "arm64_32", "i386", "arm")
 INTERESTING_STRING_RE = re.compile(
     rb"(?:/private)?/(?:tmp|var/tmp)/[\x21-\x7e]*"
     rb"|/Users/Shared/[\x21-\x7e]*"
-    rb"|/bin/(?:ba|z)?sh(?: -c)?"
-    rb"|/usr/bin/osascript|/usr/bin/python3?|/usr/bin/perl|/usr/bin/ruby"
+    # a shebang keeps its "#!": it is text of a script the program writes, not a program it runs
+    rb"|(?:#! ?)?/bin/(?:ba|z)?sh(?: -c)?"
+    rb"|(?:#! ?)?(?:/usr/bin/osascript|/usr/bin/python3?|/usr/bin/perl|/usr/bin/ruby)"
     rb"|DYLD_[A-Z_]+"
     rb"|/Library/PrivilegedHelperTools/[\x21-\x7e]*"
     rb"|com\.apple\.rootless[\w.]*"

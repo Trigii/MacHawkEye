@@ -20,7 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 IS_MACOS = sys.platform == "darwin"
@@ -28,11 +28,15 @@ IS_MACOS = sys.platform == "darwin"
 # --------------------------------------------------------------------------
 # Identity of the attacker we model (the unprivileged user)
 # --------------------------------------------------------------------------
+ADMIN_GID = 80  # macOS "admin" group
+
+
 @dataclass
 class Principal:
     uid: int
     gids: Set[int]
     name: str
+    base: str = "/"  # folder checks start below this one: the root of a copied filesystem being analysed
 
     @classmethod
     def current(cls) -> "Principal":
@@ -61,6 +65,11 @@ class Principal:
             return cls(uid, {20}, "uid%d" % uid)  # 20 = staff on macOS
 
 
+def without_admin(who: Principal) -> Principal:
+    """The same user outside the admin group: what a standard account could do."""
+    return replace(who, gids=set(who.gids) - {ADMIN_GID})
+
+
 def _mode_allows_write(st: os.stat_result, who: Principal) -> bool:
     if who.uid == 0:
         return True
@@ -71,24 +80,99 @@ def _mode_allows_write(st: os.stat_result, who: Principal) -> bool:
     return bool(st.st_mode & stat.S_IWOTH)
 
 
+def _acl_allows_search(path: str, who: Principal) -> bool:
+    for line in get_acl(path).splitlines():
+        part = line.split(":")  # tag:uuid:name:id:allow[,flags]:perm,perm
+        if len(part) < 6 or not part[4].startswith("allow"):
+            continue
+        ids = {who.uid} if part[0] == "user" else who.gids
+        if part[3] in {str(i) for i in ids} and {"search", "execute"} & set(part[5].split(",")):
+            return True
+    return False
+
+
+def _can_enter(path: str, st: os.stat_result, who: Principal) -> bool:
+    """Search permission on a folder. Its owner counts even without the bit: they can chmod it back."""
+    if who.uid in (0, st.st_uid):
+        return True
+    bit = stat.S_IXGRP if st.st_gid in who.gids else stat.S_IXOTH
+    return bool(st.st_mode & bit) or _acl_allows_search(path, who)
+
+
+def _parents(path: str, base: str) -> List[str]:
+    """Folders above ``path``, outermost first, without ``base`` and what is above it."""
+    base, out = base.rstrip("/"), []
+    p = os.path.dirname(path)
+    while p not in ("", "/", base):
+        out.append(p)
+        p = os.path.dirname(p)
+    return out[::-1] if p == base or not base else []
+
+
+def can_reach(path: str, who: Principal) -> bool:
+    """Can ``who`` get to ``path`` at all? A 0666 file inside somebody else's 0700 folder is out of
+    reach, whatever its own mode says. A locked folder does not count when ``who`` can swap it, or a
+    folder above it, for one of their own."""
+    if who.uid == 0:
+        return True
+    path = os.path.abspath(path)
+    real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+    for chain, base in {(path, who.base), (real, os.path.realpath(who.base))}:
+        for d in _parents(chain, base):
+            if _swappable(d, who):
+                break
+            try:
+                st = os.stat(d)
+            except OSError:
+                break  # does not exist yet: nothing locked from here down
+            if not _can_enter(d, st, who):
+                return False
+    return True
+
+
 def can_write_file(path: str, who: Principal) -> Tuple[bool, str]:
     """Can ``who`` modify or replace ``path``? Returns (bool, reason)."""
+    ok, why = _writable(path, who)
+    return (True, why) if ok and can_reach(path, who) else (False, "")
+
+
+def _writable(path: str, who: Principal) -> Tuple[bool, str]:
+    """:func:`can_write_file` judged only by the entry and its folder, not by the way there."""
     try:
         st = os.lstat(path)
     except OSError:
         return False, ""
-    if _mode_allows_write(st, who):
+    if stat.S_ISLNK(st.st_mode):
+        # a symlink's own mode bits (usually 0777/0755) grant nothing: what counts is the target's
+        # mode, or being able to swap the link through its parent directory (checked below)
+        try:
+            if _mode_allows_write(os.stat(path), who):
+                return True, "symlink target writable"
+        except OSError:
+            pass
+    elif _mode_allows_write(st, who):
         return True, "file writable"
     parent = os.path.dirname(path) or "/"
-    try:
-        pst = os.stat(parent)
-    except OSError:
-        return False, ""
-    if _mode_allows_write(pst, who):
-        sticky = bool(pst.st_mode & stat.S_ISVTX)
-        if not sticky or st.st_uid == who.uid:
-            return True, "parent dir writable (%s)" % parent
+    return (True, "parent dir writable (%s)" % parent) if _swappable(path, who) else (False, "")
+
+
+def can_swap_entry(path: str, who: Principal) -> Tuple[bool, str]:
+    """Can ``who`` delete/rename the existing entry ``path`` itself (a file, or a symlink and not its
+    target) and put something else there? Needs a writable parent, and ownership if it is sticky."""
+    if _swappable(path, who) and can_reach(path, who):
+        return True, "parent dir writable (%s)" % (os.path.dirname(path) or "/")
     return False, ""
+
+
+def _swappable(path: str, who: Principal) -> bool:
+    parent = os.path.dirname(path) or "/"
+    try:
+        st, pst = os.lstat(path), os.stat(parent)
+    except OSError:
+        return False
+    if not _mode_allows_write(pst, who) or not _can_enter(parent, pst, who):
+        return False
+    return not pst.st_mode & stat.S_ISVTX or who.uid in (0, st.st_uid)
 
 
 def can_create(path: str, who: Principal) -> Tuple[bool, str]:
@@ -104,7 +188,8 @@ def can_create(path: str, who: Principal) -> Tuple[bool, str]:
                 st = os.stat(p)
             except OSError:
                 return False, ""
-            if stat.S_ISDIR(st.st_mode) and _mode_allows_write(st, who):
+            if (stat.S_ISDIR(st.st_mode) and _mode_allows_write(st, who) and _can_enter(p, st, who)
+                    and can_reach(p, who)):
                 return True, "writable ancestor %s" % p
             # an existing non-writable dir: could the user replace it?
             ok, why = can_write_file(p, who)
@@ -398,6 +483,8 @@ def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = ""
         "bundle": bundle,
         "env": pl.get("EnvironmentVariables") or {},
         "sockets": list((pl.get("Sockets") or {}).keys()) if isinstance(pl.get("Sockets"), dict) else [],
+        # launchd opens these itself, as the job's user, before the program starts
+        "output_paths": [str(pl[k]) for k in ("StandardOutPath", "StandardErrorPath") if pl.get(k)],
         "watch_paths": [str(x) for x in (pl.get("WatchPaths") or [])],
         "start_interval": int(pl["StartInterval"]) if isinstance(pl.get("StartInterval"), int) else 0,
         "start_calendar": bool(pl.get("StartCalendarInterval")),
