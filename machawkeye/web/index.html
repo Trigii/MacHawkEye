@@ -270,9 +270,9 @@ async function paths() {
 function pathCard(p, n) {
   const confMark = p.verdict === "confirmed" ? h("span", {class: "pill critical"}, "CONFIRMED")
     : (p.verdict === "false-positive" ? h("span", {class: "pill low"}, "false-positive") : null);
-  const doors = p.entries.map(e => h("span", {class: "tag chip", title: e.title,
+  const doors = p.entries.map(e => h("span", {class: "tag chip", title: e.outcome_text ? e.title + "\nlive test: " + e.outcome_text : e.title,
     onclick: () => go("binary", encodeURIComponent(p.target))},
-    e.rule + (e.verdict === "confirmed" ? " ✓" : (e.verdict === "false-positive" ? " ✗" : ""))));
+    e.rule + (e.verdict === "confirmed" ? " ✓" : (e.verdict === "false-positive" ? " ✗" : (e.note ? " (" + e.note + ")" : "")))));
   const pivots = (p.pivots || []).map(st => h("div", {class: "mono muted"}, "↳ " + st.label + " (" + st.confidence + ")"));
   const cmds = h("pre", {style: "margin:6px 0 0"}, (p.next_commands || []).join("\n"));
   return h("div", {class: "panel"},

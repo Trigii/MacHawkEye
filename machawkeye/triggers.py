@@ -273,6 +273,24 @@ def auto(con, key: str, seconds: int = 12, who: Optional[system.Principal] = Non
     return info
 
 
+def idle_job(con, path: str, uid: int) -> Optional[str]:
+    """launchctl service target of a job we may start to trace ``path``, or None.
+
+    Only jobs that already start on their own (boot, interval) or for any client that connects
+    (MachServices) qualify, and callers start them without ``-k``: a running service is never restarted."""
+    if os.path.basename(path) in UNSAFE_CLI:
+        return None
+    b = con.execute("SELECT id, path, realpath FROM binaries WHERE path=?", (path,)).fetchone()
+    if not b:
+        return None
+    for j in sorted(_jobs_for(con, dict(b)), key=lambda j: "daemon" not in (j.get("domain") or "")):
+        if not j.get("label") or not (j.get("run_at_load") or j.get("keep_alive") or j.get("start_interval")
+                                      or j.get("mach_services")):
+            continue
+        return ("system/%s" if "daemon" in (j.get("domain") or "") else "gui/%d/%%s" % uid) % j["label"]
+    return None
+
+
 def best(con, path: str) -> Optional[str]:
     try:
         r = con.execute("SELECT cmd FROM triggers WHERE path=? AND verified=1 ORDER BY ts DESC LIMIT 1",

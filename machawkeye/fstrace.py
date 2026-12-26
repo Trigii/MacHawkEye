@@ -574,13 +574,19 @@ def empty_reason(res: Dict[str, Any]) -> str:
         return ("the target was already running (pid %s) and stayed idle, so it was never started during the "
                 "trace; starting a job that is already up does nothing"
                 % ", ".join(str(p) for p in res["seed_pids"]))
+    trig = res.get("trigger") or {}
+    if trig.get("as_root") and (trig.get("error") or trig.get("rc")):
+        why = (trig.get("error") or trig.get("stderr") or trig.get("stdout") or "rc %s" % trig.get("rc")).strip()
+        return "the target did not run: `%s` failed (%s)" % (trig["cmd"], why.splitlines()[-1][:160])
     return "the target did not run during the trace: find a trigger"
 
 
 def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Principal,
               run_as_kwargs: Dict[str, Any], probe_paths: Optional[List[str]] = None,
               dump: Optional[str] = None, events: Optional[List[str]] = None,
-              with_log: bool = True, observed_paths: Optional[List[str]] = None) -> Dict[str, Any]:
+              with_log: bool = True, observed_paths: Optional[List[str]] = None,
+              start_job: Optional[str] = None) -> Dict[str, Any]:
+    """``start_job``: launchd service to start (as root, without ``-k``) if the target is not running."""
     es = _which("eslogger")
     if not (system.IS_MACOS and es):
         return {"error": "eslogger not available (macOS 13+)"}
@@ -629,6 +635,14 @@ def run_trace(target: str, seconds: int, trigger: Optional[str], who: system.Pri
             trig = {"cmd": trigger, "rc": tp.returncode, "stdout": tp.stdout[-500:], "stderr": tp.stderr[-500:]}
         except (OSError, subprocess.SubprocessError) as exc:
             trig = {"cmd": trigger, "error": str(exc)}
+    elif start_job and not seed:
+        cmd = ["launchctl", "kickstart", start_job]
+        try:
+            tp = subprocess.run(cmd, capture_output=True, text=True, timeout=max(5, seconds))
+            trig = {"cmd": " ".join(cmd), "as_root": True, "rc": tp.returncode, "stdout": tp.stdout[-500:],
+                    "stderr": tp.stderr[-500:]}
+        except (OSError, subprocess.SubprocessError) as exc:
+            trig = {"cmd": " ".join(cmd), "as_root": True, "error": str(exc)}
     while time.time() - t0 < seconds and proc.poll() is None:
         time.sleep(0.2)
     # SIGINT lets eslogger flush its (block-buffered, piped) stdout before exiting

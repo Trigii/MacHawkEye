@@ -118,6 +118,53 @@ def latest(con, finding_id: int) -> Optional[Dict[str, Any]]:
     return d
 
 
+# What a live trace showed, short enough for one line of a list. A trace that never saw the target proves
+# nothing, so "no data" must not read like "ruled out".
+OUTCOMES = {"confirmed": "confirmed", "refuted": "ruled out", "lead": "operations to review",
+            "safe": "handled planted paths safely", "not-reached": "ran, temp path not reached",
+            "nothing": "ran, nothing attacker-writable", "no-data": "no usable trace"}
+
+
+def outcome(verdict: str, checks: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    """How the live trace stored in ``checks`` ended (code + one-line text); None if nothing was traced."""
+    by = {c.get("id"): c for c in checks}
+    fs, probe = by.get("fs") or {}, by.get("probe_tmp") or {}
+    flagged = (fs.get("evidence") or {}).get("flagged") or []
+    review = [x for x in flagged if x.get("severity") in ("critical", "high", "medium")]
+    if verdict in (CONFIRMED, REFUTED):
+        code, text = verdict, ""
+    elif not fs or "not traced" in (fs.get("detail") or ""):
+        return None
+    elif fs.get("status") == MANUAL:
+        code, text = "no-data", fs.get("detail") or "no file activity was recorded"
+    elif review:
+        code, text = "lead", "%d operation(s) to review, first: %s %s (%s)" % (
+            len(review), review[0].get("op"), review[0].get("path"), review[0].get("issue"))
+    elif any(r.get("read_only") for r in (probe.get("evidence") or {}).get("results") or []):
+        code, text = "lead", probe.get("detail") or ""
+    elif probe.get("status") == REFUTED:
+        code, text = "safe", probe.get("detail") or ""
+    elif probe.get("status") == MANUAL:
+        code, text = "not-reached", "it ran but never touched the temp path, so that code was not exercised"
+    else:
+        code, text = "nothing", fs.get("detail") or ""
+    return {"code": code, "text": text or OUTCOMES[code]}
+
+
+def outcomes(con) -> Dict[int, Dict[str, str]]:
+    """finding id -> outcome of its latest live trace."""
+    out: Dict[int, Dict[str, str]] = {}
+    try:
+        rows = con.execute("SELECT finding_id, verdict, checks FROM verifications ORDER BY id").fetchall()
+    except Exception:  # table missing on a read-only / old database
+        return out
+    for r in rows:
+        o = outcome(r["verdict"], json.loads(r["checks"] or "[]"))
+        if o:
+            out[r["finding_id"]] = o
+    return out
+
+
 def original_severity(con, finding: Dict[str, Any]) -> str:
     """Severity the scanner assigned, before any verification adjusted it."""
     try:
@@ -327,7 +374,11 @@ class Ctx:
                 if not trig and inh:
                     trig = triggers.best(self.con, inh["root_path"])
                 self.used_trigger = trig
-            res = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe)
+            job = None
+            if not trig and self.opts.get("start_job"):
+                from . import triggers
+                job = triggers.idle_job(self.con, self.path, self.who.uid)
+            res = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe, start_job=job)
             # second pass: if the target ran and touched attacker-replaceable paths we didn't plant
             # on, re-trace with canaries on the paths it actually used (this is what catches mds).
             if probe is not None and fstrace.ran(res) and not res.get("error"):
@@ -335,7 +386,8 @@ class Ctx:
                 planted = {p.get("path") for p in (res.get("probe_tmp") or [])}
                 observed = [p for p in observed if p not in planted]
                 if observed:
-                    res2 = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe, observed_paths=observed)
+                    res2 = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe, observed_paths=observed,
+                                             start_job=job)
                     if fstrace.ran(res2) and not res2.get("error"):
                         res = res2
             self._trace = res

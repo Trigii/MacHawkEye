@@ -16,12 +16,15 @@ command:
 
 Only step 4 touches the live system, it is opt-in (``--active``), and it reuses
 :mod:`verify`'s existing *harmless* tests: nothing is modified, spawned
-processes start suspended and are killed, canary symlinks are cleaned up. On a
+processes start suspended and are killed, canary symlinks are cleaned up. A traced
+service that is not running is started with ``launchctl kickstart`` (never ``-k``: a
+running one is not restarted). On a
 non-macOS host or an offline sysroot the active step is skipped automatically,
 so steps 1-3, 5-6 (the correlation brain) run anywhere and in CI.
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any, Callable, Dict, List, Optional
 
 from . import correlate, db, system, views
@@ -34,7 +37,7 @@ def _active_opts_for(entry) -> Optional[Dict[str, Any]]:
     if entry.rule == "INJ-TASK-PORT":
         return {"probe": True, "trace": 0, "trigger_cmd": None, "probe_tmp": False}
     if entry.kind in ("fs-write", "race", "env") or entry.rule.startswith("SIP-"):
-        return {"probe": False, "trace": 30, "trigger_cmd": None, "probe_tmp": True}
+        return {"probe": False, "trace": 30, "trigger_cmd": None, "probe_tmp": True, "start_job": True}
     return None  # ipc / inject-dylib / dyld-insert etc.: no safe unattended active test yet
 
 
@@ -116,6 +119,8 @@ def run(con, opts: Dict[str, Any], log: Optional[Callable[[str], None]] = None) 
                                                         "probe" if vopts.get("probe") else "trace"))
                     v = verify.verify_finding(con, f, vopts)
                     verify.save(con, v, vopts)
+                    o = verify.outcome(v.verdict, [asdict(c) for c in v.checks])
+                    log("    -> %s" % (o["text"] if o else v.summary))
                     verified += 1
             except Exception as exc:
                 log("  verify failed for #%s: %s" % (entry.finding_id, exc))

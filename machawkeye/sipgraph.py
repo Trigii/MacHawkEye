@@ -196,6 +196,15 @@ class Graph:
         return sorted(out.values(), key=lambda e: (CONF_ORDER[e["kind"]], e["child"]))
 
 
+def known_starter(con, path: str) -> bool:
+    """Does anything we know of start ``path``: a launchd job, a mach client, an app, a CLI, an XPC host?"""
+    if "/XPCServices/" in path or ".app/Contents/MacOS/" in path or "/bin/" in path or "/sbin/" in path:
+        return True
+    return bool(con.execute(
+        "SELECT 1 FROM binaries b WHERE b.path=? AND (EXISTS (SELECT 1 FROM launchd_jobs j WHERE j.binary_id=b.id "
+        "OR j.program=b.path) OR EXISTS (SELECT 1 FROM mach_services m WHERE m.binary_id=b.id))", (path,)).fetchone())
+
+
 def roots(con) -> List[str]:
     rows = con.execute("SELECT b.path FROM binaries b JOIN entitlements e ON e.binary_id=b.id "
                        "WHERE e.key='com.apple.rootless.install.heritable' AND e.value NOT IN ('false', '0') "
@@ -249,7 +258,9 @@ def build(con, include_low: bool = False, write: bool = True, sysroot: Optional[
 def _inheritor_findings(g: Graph, inheritors: Dict[str, Dict[str, Any]]) -> List[Tuple[str, Any]]:
     out: List[Tuple[str, Any]] = []
     for path, inh in inheritors.items():
-        src = {"root": inh["root"], "depth": inh["depth"], "via": inh["via"], "confidence": inh["confidence"]}
+        started = inh["confidence"] == "confirmed" or known_starter(g.con, inh["root"])
+        src = {"root": inh["root"], "depth": inh["depth"], "via": inh["via"], "confidence": inh["confidence"],
+               "root_has_known_starter": started}
         if inh["node_kind"] == "script":
             sc = g.scripts.get(path, {})
             if sc.get("writable"):
@@ -284,6 +295,10 @@ def _inheritor_findings(g: Graph, inheritors: Dict[str, Dict[str, Any]]) -> List
                 "sudo machawkeye verify <id> --trace 60 (look at the child's args / env / cwd).",
                 rules.BOUNTY["logic"], [rules.REFERENCES["sip"]]))
         for x in found:
+            if not started and x.rule != "SIP-INHERITOR-WRITABLE" and x.severity in ("critical", "high"):
+                x.severity = "medium"  # running the child yourself gives no SIP rights: its root must run first
+                x.detail += (" Nothing we know of starts %s (no launchd job, mach service or direct launch), "
+                             "so first find who runs it." % os.path.basename(inh["root"]))
             if sev_cap and rules.SEVERITY_ORDER.index(x.severity) < rules.SEVERITY_ORDER.index(sev_cap):
                 x.severity = sev_cap  # weak edge: cap until a trace confirms it
             x.evidence = dict(x.evidence, inherited_from=src)

@@ -39,7 +39,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import views
+from . import verify, views
 from .rules import SEVERITY_ORDER, SEVERITY_SCORE
 
 # --------------------------------------------------------------------------
@@ -106,6 +106,8 @@ class Entry:
     verdict: str = ""
     detail: str = ""
     note: str = ""        # e.g. "equivalent copy tested elsewhere" for a sibling of a verified door
+    outcome: str = ""     # how its live trace ended (verify.OUTCOMES), "" if it was never traced
+    outcome_text: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -380,6 +382,7 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
     uid = meta.get("principal_uid")
     uid = uid if isinstance(uid, int) else None
     paths: List[AttackPath] = []
+    outcomes = verify.outcomes(con)
     for target, findings in _group_findings(con, min_severity).items():
         b = views.binary(con, target)
         facts = (b or {}).get("facts") or {}
@@ -400,10 +403,22 @@ def attack_paths(con, min_severity: str = "medium", limit: int = 200,
             entries.append(Entry(f["id"], f["rule"], d["label"], f["title"], f["severity"], d["ease"], d["kind"],
                                  f.get("verdict") or "", (f.get("detail") or "")[:300]))
         entries.extend(_refuted_doors(con, bid, {e.finding_id for e in entries}))
+        for e in entries:
+            o = outcomes.get(e.finding_id)
+            if o:
+                e.outcome, e.outcome_text = o["code"], o["text"]
+                if e.verdict not in ("confirmed", "false-positive"):
+                    e.note = "tested: " + verify.OUTCOMES[o["code"]]
         entries.sort(key=lambda e: (-_confirm_rank(e.verdict), -e.ease,
                                      SEVERITY_ORDER.index(e.severity) if e.severity in SEVERITY_ORDER else 9))
 
         reach = _reachability(con, target, bid, uid)
+        if pivots and pivots[0].evidence.get("root"):
+            # started by hand the target inherits nothing: what counts is how the root of the chain starts
+            root = pivots[0].evidence["root"]
+            rb = con.execute("SELECT id FROM binaries WHERE path=?", (root,)).fetchone()
+            reach = _reachability(con, root, rb[0] if rb else None, uid)
+            reach["how"] = ["via %s: %s" % (os.path.basename(root), h) for h in reach["how"]]
         if job is not None:
             reach = _reachability_from_job(job, reach, uid)
 
@@ -565,12 +580,17 @@ def annotate_siblings(paths: List[AttackPath]) -> None:
 def summary(paths: List[AttackPath]) -> Dict[str, Any]:
     by_sev: Dict[str, int] = {}
     confirmed = refuted_doors = 0
+    outcomes: Dict[str, int] = {}
     for p in paths:
+        for e in p.entries:
+            if e.outcome:
+                outcomes[e.outcome] = outcomes.get(e.outcome, 0) + 1
         by_sev[p.severity] = by_sev.get(p.severity, 0) + 1
         if p.verdict == "confirmed":
             confirmed += 1
         refuted_doors += sum(1 for e in p.entries if e.verdict == "false-positive")
     return {"total": len(paths), "confirmed": confirmed, "refuted_doors": refuted_doors,
+            "tested": sum(outcomes.values()), "outcomes": outcomes,
             "by_severity": {s: by_sev.get(s, 0) for s in SEVERITY_ORDER if by_sev.get(s)}}
 
 
@@ -584,6 +604,9 @@ def render_text(paths: List[AttackPath], ui, limit: int = 40, verbose: bool = Fa
         verified.append("%d confirmed" % s["confirmed"])
     if s["refuted_doors"]:
         verified.append("%d door%s tested & ruled out" % (s["refuted_doors"], "" if s["refuted_doors"] == 1 else "s"))
+    open_tests = [(k, n) for k, n in s["outcomes"].items() if k not in ("confirmed", "refuted")]
+    if open_tests:
+        verified.append("%d tested without a verdict" % sum(n for _, n in open_tests))
     print(ui.bold("Attack paths: ") + "%d (%s)  %s" % (
         s["total"], ", ".join(verified) if verified else "none verified yet",
         "  ".join("%s %d" % (ui.sev(k).strip(), v) for k, v in s["by_severity"].items())))
@@ -608,6 +631,14 @@ def render_text(paths: List[AttackPath], ui, limit: int = 40, verbose: bool = Fa
             for c in p.next_commands:
                 print("        " + ui.dim("$ " + c))
         print()
+    tested = [(p, e) for p in paths for e in p.entries if e.outcome]
+    if tested:
+        print(ui.bold("Live tests: ") + ", ".join(
+            "%d %s" % (n, verify.OUTCOMES[k]) for k, n in sorted(s["outcomes"].items(), key=lambda x: -x[1])))
+        for p, e in tested:
+            print("  #%-5d %-28s %s" % (e.finding_id, os.path.basename(p.target)[:28], e.outcome_text))
+        if s["outcomes"].get("no-data"):
+            print(ui.dim("  a test with no usable trace rules nothing out: the target has to run while it is traced"))
 
 
 def render_markdown(paths: List[AttackPath], limit: int = 100) -> str:

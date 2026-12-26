@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -773,6 +774,112 @@ class SipGraphTest(unittest.TestCase):
         self.assertIn("SIP-FLAG-OPS", out)
 
 
+class SipRootStarterTest(unittest.TestCase):
+    """A SIP chain only matters if something starts its root; running the last binary by hand gives nothing."""
+
+    def build(self, with_job):
+        from machawkeye import correlate, sipgraph
+        tmp = tempfile.mkdtemp(prefix="mhe_root_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = os.path.join(tmp, "fs")
+        apple = dict(platform=0x0e, cs_flags=fakesys.RUNTIME, cms_cns=fakesys.APPLE_CHAIN)
+        fakesys.w(root, "/usr/libexec/trampoline", mb.build(
+            imports=["_posix_spawn", "_getuid"], identifier="com.apple.trampoline",
+            entitlements={"com.apple.rootless.install.heritable": True},
+            cstrings=["#!/bin/zsh\n", "/usr/libexec/attach_image"], **apple))
+        fakesys.w(root, "/usr/libexec/attach_image", mb.build(
+            imports=["_posix_spawn"], identifier="com.apple.attach", cstrings=["/bin/bash"], **apple))
+        for sh in ("bash", "zsh"):
+            fakesys.w(root, "/bin/" + sh, mb.build(identifier="com.apple." + sh, **apple))
+        if with_job:
+            fakesys.plist(root, "/System/Library/LaunchDaemons/com.apple.trampoline.plist",
+                          {"Label": "com.apple.trampoline", "Program": "/usr/libexec/trampoline", "RunAtLoad": True})
+        dbp = os.path.join(tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=root, output=dbp, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        con = db.connect(dbp)
+        self.addCleanup(con.close)
+        sipgraph.build(con)
+        edges = {(a.replace(root, ""), b.replace(root, "")) for a, b in
+                 con.execute("SELECT parent_path, child_path FROM spawn_edges")}
+        sev = dict(con.execute("SELECT replace(path, ?, ''), severity FROM findings "
+                               "WHERE rule='SIP-INHERITOR-INTERPRETER'", (root,)))
+        path = next(p for p in correlate.attack_paths(con) if p.target.endswith("/bin/bash"))
+        return edges, sev, path
+
+    def test_shebang_is_not_a_child(self):
+        edges, sev, _ = self.build(with_job=False)
+        self.assertIn(("/usr/libexec/trampoline", "/usr/libexec/attach_image"), edges)
+        self.assertIn(("/usr/libexec/attach_image", "/bin/bash"), edges)
+        self.assertFalse([e for e in edges if e[1] == "/bin/zsh"], "a '#!/bin/zsh' string is not a spawned program")
+        self.assertNotIn("/bin/zsh", sev)
+
+    def test_chain_is_weighed_by_what_starts_its_root(self):
+        _, sev, path = self.build(with_job=False)
+        self.assertEqual(sev["/bin/bash"], "medium")
+        self.assertEqual(path.reachability["confidence"], "low")
+        self.assertTrue(path.reachability["how"][0].startswith("via trampoline: no launchd job"))
+        _, sev, path = self.build(with_job=True)
+        self.assertEqual(sev["/bin/bash"], "high")
+        self.assertEqual(path.reachability["confidence"], "high")
+        self.assertIn("RunAtLoad", path.reachability["how"][0])
+
+
+class StartIdleJobTest(unittest.TestCase):
+    """auto --active starts an idle launchd job to trace it, and never restarts one that is running."""
+
+    def trace(self, running, rc=0):
+        tmp = tempfile.mkdtemp(prefix="mhe_job_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        calls = os.path.join(tmp, "calls")
+        with open(os.path.join(tmp, "launchctl"), "w") as fh:
+            fh.write("#!/bin/sh\necho \"$@\" >> '%s'\necho 'Could not find service' >&2\nexit %d\n" % (calls, rc))
+        os.chmod(os.path.join(tmp, "launchctl"), 0o755)
+        es = [sys.executable, "-u", "-c", "import time\nprint('{}')\ntime.sleep(60)"]
+        procs = {os.path.realpath("/usr/libexec/d"): [{"pid": 7}]} if running else {}
+        with mock.patch.object(fstrace.system, "IS_MACOS", True), mock.patch("os.getuid", return_value=0), \
+                mock.patch.object(fstrace, "_which", return_value="eslogger"), \
+                mock.patch.object(fstrace, "supported_events", return_value=["exec"]), \
+                mock.patch.object(fstrace.system, "running_processes", return_value=procs), \
+                mock.patch.object(fstrace, "_start", side_effect=lambda *_: subprocess.Popen(
+                    es, stdout=subprocess.PIPE, stderr=subprocess.PIPE)), \
+                mock.patch.dict(os.environ, {"PATH": tmp + os.pathsep + os.environ["PATH"]}):
+            res = fstrace.run_trace("/usr/libexec/d", 1, None, system.Principal(501, {20}, "a"), {}, with_log=False,
+                                    start_job="system/com.apple.d")
+        if not os.path.exists(calls):
+            return res, []
+        with open(calls) as fh:
+            return res, fh.read().splitlines()
+
+    def test_starts_only_an_idle_job(self):
+        res, calls = self.trace(running=False)
+        self.assertEqual(calls, ["kickstart system/com.apple.d"])      # no -k: never kills a running service
+        self.assertTrue(res["trigger"]["as_root"])
+        self.assertEqual(self.trace(running=True)[1], [])
+
+    def test_failed_start_is_reported(self):
+        res, _ = self.trace(running=False, rc=113)
+        self.assertIn("kickstart system/com.apple.d` failed (Could not find service)", fstrace.empty_reason(res))
+
+    def test_which_jobs_qualify(self):
+        from machawkeye import triggers
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.executescript(db.SCHEMA)
+
+        def job(path, **details):
+            bid = con.execute("INSERT INTO binaries(path, realpath) VALUES (?, ?)", (path, path)).lastrowid
+            if details:
+                con.execute("INSERT INTO launchd_jobs(binary_id, program, details) VALUES (?, ?, ?)",
+                            (bid, path, json.dumps(details)))
+            return triggers.idle_job(con, path, 501)
+        self.assertEqual(job("/x/svc", label="a", domain="system-daemon", mach_services=["a.m"]), "system/a")
+        self.assertEqual(job("/x/agent", label="b", domain="system-agent", run_at_load=True), "gui/501/b")
+        self.assertIsNone(job("/x/calendar", label="c", domain="system-daemon", start_calendar=True))
+        self.assertIsNone(job("/sbin/shutdown", label="d", domain="system-daemon", mach_services=["d.m"]))
+        self.assertIsNone(job("/x/nojob"))
+        con.close()
+
+
 class FloroTraceTest(unittest.TestCase):
     """Runtime side of the Floro pattern, from synthetic eslogger events + real symlinks on disk."""
 
@@ -1017,6 +1124,65 @@ class CorrelateTest(unittest.TestCase):
         trace_path = types.SimpleNamespace(entries=[e_trace])
         self.assertIsNone(auto._pick_active_door(trace_path, is_root=False))
         self.assertIsNotNone(auto._pick_active_door(trace_path, is_root=True))
+
+    @staticmethod
+    def _trace_checks(fs_status, fs_detail, probe=None, flagged=(), results=()):
+        out = [{"id": "fs", "status": fs_status, "detail": fs_detail, "evidence": {"flagged": list(flagged)}}]
+        if probe:
+            out.append({"id": "probe_tmp", "status": probe, "detail": "probe", "evidence": {"results": list(results)}})
+        return out
+
+    def test_trace_outcome_separates_no_data_from_a_real_result(self):
+        from machawkeye import verify
+        T, M, I, R = self._trace_checks, verify.MANUAL, verify.INFO, verify.REFUTED
+        idle = "the target did not run during the trace: find a trigger"
+        medium = {"severity": "medium", "op": "open", "path": "/tmp/x", "issue": "editable"}
+        low = dict(medium, severity="low")
+        cases = [("no-data", T(M, idle, M)), ("not-reached", T(I, "ops", M)), ("safe", T(I, "ops", R)),
+                 ("lead", T(I, "ops", M, [medium])), ("not-reached", T(I, "ops", M, [low])),
+                 ("lead", T(I, "ops", M, results=[{"read_only": True}])), ("nothing", T(I, "ops", I))]
+        for code, checks in cases:
+            self.assertEqual(verify.outcome(M, checks)["code"], code)
+        self.assertEqual(verify.outcome(M, cases[0][1])["text"], idle)
+        self.assertEqual(verify.outcome(verify.CONFIRMED, cases[0][1])["code"], "confirmed")
+        # never traced: no outcome at all, so nothing is counted as tested
+        self.assertIsNone(verify.outcome(M, []))
+        self.assertIsNone(verify.outcome(M, T(M, "not traced (add --trace SECONDS)")))
+
+    def test_auto_reports_how_each_trace_ended(self):
+        from machawkeye import auto, correlate, triggers, ui, verify, views
+        con = sqlite3.connect(":memory:")
+        self.con.commit()
+        self.con.backup(con)
+        con.row_factory = sqlite3.Row
+        idle = "the target did not run during the trace: find a trigger"
+
+        def fake_verify(_con, f, _opts):
+            v = verify.Verification(f["id"], f["rule"], f["path"], f["severity"], f["severity"])
+            v.checks = [verify.Check("fs", "fs", verify.MANUAL, idle, {"flagged": []})]
+            return v
+        live = views.overview(con)
+        live["meta"]["sysroot"] = "/"
+        lines = []
+        with mock.patch.object(auto.system, "IS_MACOS", True), mock.patch("os.getuid", return_value=0), \
+                mock.patch.object(auto.views, "overview", return_value=live), \
+                mock.patch.object(triggers, "auto"), mock.patch.object(auto, "_active_opts_for",
+                                                                       return_value={"trace": 1}), \
+                mock.patch.object(verify, "verify_finding", side_effect=fake_verify):
+            res = auto.run(con, {"active": True, "active_limit": 2}, log=lines.append)
+        self.assertEqual(res["verified"], 2)
+        self.assertEqual(sum(idle in x for x in lines), 2, "each verification must log how it ended")
+        self.assertEqual(res["summary"]["outcomes"], {"no-data": 2})
+        self.assertEqual(res["summary"]["refuted_doors"], 0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            correlate.render_text(res["paths"], ui)
+        out = buf.getvalue()
+        self.assertIn("2 tested without a verdict", out)
+        self.assertNotIn("none verified yet", out)
+        self.assertIn("rules nothing out", out)
+        self.assertIn("tested: no usable trace", correlate.render_markdown(res["paths"]))
+        con.close()
 
     def test_refuted_door_rolls_up_and_counts_without_closing_a_live_path(self):
         from machawkeye import correlate

@@ -85,7 +85,9 @@ it. With `--active` (live Mac, `sudo`) the orchestrator **runs those commands it
 (`triggers --auto`), runs the right harmless probe for the door (a suspended-spawn `task_for_pid` for task-port doors, a
 read-only `eslogger` trace with canary symlinks for filesystem / race / SIP doors), stores the verdict, and
 re-correlates so confirmed paths rise and refuted ones drop. Active tests are opt-in and never modify the system
-(spawned processes start suspended and are killed, canary symlinks are cleaned up). Without `--active`, or on a
+(spawned processes start suspended and are killed, canary symlinks are cleaned up). A traced service that is
+not running is started with `launchctl kickstart`, never `-k`, so nothing already running is restarted. The list
+ends with how each live test finished: a test whose target never ran rules nothing out. Without `--active`, or on a
 non-macOS host / offline sysroot, steps 1–3 and the ranking still run — that is the correlation brain, and it needs no
 Mac.
 
