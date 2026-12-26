@@ -79,7 +79,11 @@ SAME_PATH = {"_objc_retain": 0, "_objc_autorelease": 0, "_objc_retainAutorelease
              "_objc_unsafeClaimAutoreleasedReturnValue": 0,
              "-fileURLWithPath:": 2, "-fileURLWithPath:isDirectory:": 2, "-initFileURLWithPath:": 2,
              "-initFileURLWithPath:isDirectory:": 2, "-stringWithUTF8String:": 2, "-initWithUTF8String:": 2,
-             "-path": 0, "-UTF8String": 0, "-fileSystemRepresentation": 0, "-copy": 0}
+             "-path": 0, "-UTF8String": 0, "-fileSystemRepresentation": 0, "-copy": 0, "_strdup": 0}
+FORGET = ("_objc_release", "_CFRelease", "_free")
+# selectors that only look at the string they are sent to
+LOOKS = {"length", "hash", "isEqualToString:", "isEqual:", "hasPrefix:", "hasSuffix:"}
+ARITY = {"___error": 0, "_getpid": 0, "_geteuid": 0, "_getuid": 0, "_time": 1}  # more registers are leftovers
 RETAIN_REG = re.compile(r"_objc_(retain|release)_x(\d+)$")
 CXX_OPEN = re.compile(r"__ZNSt3__1\d+basic_(filebuf|[io]?fstream)I.*4openEPKcj$")
 GATE_CALLS = re.compile(r"_os_variant_|_csr_check|.*(internalbuild|isinternal|appleinternal|has_?internal)", re.I)
@@ -368,7 +372,9 @@ class _Function:
             keep = st.get(int(reg.group(2))) if reg.group(1) == "retain" else None
         elif name in SAME_PATH:
             keep = st.get(SAME_PATH[name])
-        elif self.record and name not in ("_objc_release", "_CFRelease"):
+        elif self.record and name not in FORGET:
+            for r in range(ARITY.get(name, 8), 8):
+                st.pop(r, None)
             for r in range(8):
                 if r in st:
                     self.used |= st[r][1]
@@ -529,6 +535,7 @@ def classify(img: _Image, name: str, arg: int, st: State, path: str) -> Tuple[st
     kind = ""
     if name.startswith("-"):
         kind = SELECTORS.get(name[1:], "") if arg == SELECTOR_ARG.get(name[1:], 2) else ""
+        kind = "passive" if arg == 0 and name[1:] in LOOKS else kind
     elif name in CALLS:
         kind = CALLS[name].get(arg, "")
     if kind == "delete":  # in a folder someone else owns, it could delete another file

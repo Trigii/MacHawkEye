@@ -1518,7 +1518,13 @@ class CodeScanTest(unittest.TestCase):
         NEW void h(void) { if (!access("/tmp/folder", 0)) close(open("/tmp/folder/file", 0x601, 0600)); }
         NEW int helper(const char *p, int flags) { int fd = open(p, flags, 0600); close(fd); return fd * 2; }
         NEW void i(void) { helper("/tmp/helper_safe", 0xe01); helper("/tmp/helper_write", 0x601); }
-        int main(int n, char **v) { a(); b(); c(n); d(n); e(); f(); g(n); h(); i(); return 0; }
+        int *__error(void); char *strdup(const char *); void free(void *);
+        NEW int fresh(const char *p) {
+            *__error() = 0;  // p is still in its argument register here
+            char *q = strdup(p); int fd = open(q, 0xe01, 0600); free(q); return fd + 1;
+        }
+        NEW void j(void) { fresh("/tmp/copied"); }
+        int main(int n, char **v) { a(); b(); c(n); d(n); e(); f(); g(n); h(); i(); j(); return 0; }
     """
     OBJC = """
         __attribute__((objc_root_class)) @interface NSObject @end
@@ -1563,7 +1569,7 @@ class CodeScanTest(unittest.TestCase):
             "/tmp/follows": "write", "/var/tmp/exclusive": "safe", "/tmp/built": "unknown", "/tmp/in_table": "unknown",
             "/tmp/other": "unknown", "/tmp/gated": "write", "/tmp/checked": "safe", "/tmp/checked2": "unknown",
             "/tmp/folder": "unknown", "/tmp/folder/file": "write",
-            "/tmp/helper_safe": "safe", "/tmp/helper_write": "write"})
+            "/tmp/helper_safe": "safe", "/tmp/helper_write": "write", "/tmp/copied": "safe"})
         self.assertEqual(uses["/tmp/follows"]["uses"][0]["call"], "open(O_WRONLY|O_CREAT|O_TRUNC)")
         self.assertTrue(uses["/tmp/gated"]["uses"][0]["gated"])
         self.assertNotIn("gated", uses["/tmp/follows"]["uses"][0])
