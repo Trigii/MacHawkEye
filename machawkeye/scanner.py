@@ -205,6 +205,7 @@ def _worker(args):
 
 def collect_context(opts: ScanOptions, progress: Progress) -> system.SystemContext:
     who = system.Principal.for_uid(opts.as_uid) if opts.as_uid is not None else system.Principal.current()
+    who.base = opts.sysroot or "/"
     ctx = system.SystemContext(principal=who)
     progress.start("1/4 context", "processes, TCC, auth.db, launchd")
     progress.log("modelling attacker as user '%s' (uid %d)" % (ctx.principal.name, ctx.principal.uid))

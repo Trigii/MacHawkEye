@@ -195,9 +195,9 @@ def save(con, v: Verification, options: Dict[str, Any]) -> None:
 # --------------------------------------------------------------------------
 def _meta_principal(meta: Dict[str, Any]) -> system.Principal:
     uid = meta.get("principal_uid")
-    if isinstance(uid, int):
-        return system.Principal.for_uid(uid)
-    return system.Principal.current()
+    who = system.Principal.for_uid(uid) if isinstance(uid, int) else system.Principal.current()
+    who.base = meta.get("sysroot") or "/"
+    return who
 
 
 def _offline(meta: Dict[str, Any]) -> bool:

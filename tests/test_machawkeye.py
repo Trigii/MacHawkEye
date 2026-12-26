@@ -500,8 +500,8 @@ class FsTraceTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
         self.assertFalse(os.path.exists(state["canary_dir"]))
 
-    def _assess_read(self, path, *flags):
-        who = system.Principal(54321, {54321}, "attacker")
+    def _assess_read(self, path, *flags, base="/"):
+        who = system.Principal(54321, {54321}, "attacker", base)
         act = {"fs": [{"op": "open", "path": path, "flags": ["READ"] + list(flags), "euid": 0}],
                "children": [], "parents": []}
         with mock.patch.object(fstrace, "WORLD_WRITABLE", ()):   # the fixture itself lives in /tmp
@@ -514,13 +514,13 @@ class FsTraceTest(unittest.TestCase):
             conf = os.path.join(base, "svc.conf")
             open(conf, "w").close()
             os.chmod(conf, 0o644)
-            self.assertEqual(self._assess_read(conf), [])                       # not writable: no lead
+            self.assertEqual(self._assess_read(conf, base=base), [])                       # not writable: no lead
             os.chmod(conf, 0o666)
-            hit = self._assess_read(conf)[0]                                    # existing but editable
+            hit = self._assess_read(conf, base=base)[0]                                    # existing but editable
             self.assertEqual((hit["severity"], "modify" in hit["issue"]), ("medium", True))
-            self.assertEqual(self._assess_read(conf, "NOFOLLOW_ANY")[0]["severity"], "low")
+            self.assertEqual(self._assess_read(conf, "NOFOLLOW_ANY", base=base)[0]["severity"], "low")
             os.chmod(base, 0o777)
-            hit = self._assess_read(os.path.join(base, "missing.conf"))[0]
+            hit = self._assess_read(os.path.join(base, "missing.conf"), base=base)[0]
             self.assertEqual((hit["severity"], "pre-create" in hit["issue"]), ("medium", True))
         finally:
             shutil.rmtree(base, ignore_errors=True)
@@ -552,8 +552,8 @@ class FsTraceTest(unittest.TestCase):
     def test_write_and_open_agree_on_a_non_swappable_file(self):
         # a root log at 0666 in a root-owned dir: the open (append) and the write of the same file must
         # not disagree -- both are tamper-only, neither is a symlink redirect.
-        who = system.Principal(54321, {54321}, "attacker")
         base = os.path.realpath(tempfile.mkdtemp())
+        who = system.Principal(54321, {54321}, "attacker", base)
         try:
             os.chmod(base, 0o755)                       # root-owned dir: entry cannot be swapped
             log = os.path.join(base, "svc.log")
@@ -583,8 +583,8 @@ class FsTraceTest(unittest.TestCase):
 
     def test_system_link_to_writable_dir_is_not_an_attacker_link(self):
         # macOS: /tmp -> private/tmp (1777). The target is writable, but the link is not the attacker's.
-        who = system.Principal(54321, {54321}, "attacker")
         base = os.path.realpath(tempfile.mkdtemp())
+        who = system.Principal(54321, {54321}, "attacker", base)
         try:
             os.chmod(base, 0o755)
             shared, link = os.path.join(base, "private_tmp"), os.path.join(base, "tmp")
@@ -616,8 +616,8 @@ class FsTraceTest(unittest.TestCase):
         self.assertEqual(list(rules.r_tmp(dict(f, launchd_jobs=[dict(job, user="tris")]))), [])
 
     def test_symlink_mode_bits_do_not_make_it_writable(self):
-        who = system.Principal(54321, {54321}, "attacker")
         base = tempfile.mkdtemp()
+        who = system.Principal(54321, {54321}, "attacker", base)
         try:
             os.chmod(base, 0o755)
             target, link = os.path.join(base, "t"), os.path.join(base, "l")
@@ -627,6 +627,40 @@ class FsTraceTest(unittest.TestCase):
             self.assertEqual(system.can_write_file(link, who), (False, ""))
             os.chmod(target, 0o666)
             self.assertTrue(system.can_write_file(link, who)[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_file_inside_a_locked_folder_is_out_of_reach(self):
+        # ARDAgent: root reads .../Remote Desktop/Client/publickey, and Client is drwx------ root
+        base = os.path.realpath(tempfile.mkdtemp())
+        who = system.Principal(54321, {54321}, "attacker", base)
+        outer, locked = os.path.join(base, "outer"), os.path.join(base, "outer", "Client")
+        key, missing = os.path.join(locked, "sub", "publickey"), os.path.join(locked, "sub", "new")
+        try:
+            os.makedirs(os.path.dirname(key))
+            open(key, "w").close()
+            os.chmod(key, 0o666)
+            os.chmod(os.path.dirname(key), 0o777)
+            os.chmod(outer, 0o755)
+            read = lambda: self._assess_read(key, base=base)  # noqa: E731
+            os.chmod(locked, 0o755)
+            self.assertEqual((read()[0]["severity"], system.can_create(missing, who)[0]), ("medium", True))
+            self.assertTrue(fstrace._plant_ok(missing, who))
+            os.chmod(locked, 0o700)
+            self.assertEqual(read(), [])
+            self.assertEqual(system.can_write_file(key, who), (False, ""))
+            self.assertEqual(system.can_create(missing, who), (False, ""))
+            self.assertFalse(fstrace._plant_ok(missing, who))
+            link = os.path.join(base, "link")                       # the way in is judged behind a link too
+            os.symlink(locked, link)
+            self.assertFalse(system.can_reach(os.path.join(link, "sub", "publickey"), who))
+            os.chmod(outer, 0o777)                                  # the locked folder itself can be swapped
+            self.assertEqual(read()[0]["severity"], "medium")
+            os.chmod(outer, 0o1777)                                 # not when the folder above is sticky
+            self.assertEqual(read(), [])
+            acl = "!#acl 1\nuser:0000:attacker:54321:allow:read,search"
+            with mock.patch.object(system, "get_acl", lambda p: acl if p == locked else ""):
+                self.assertEqual(read()[0]["severity"], "medium")
         finally:
             shutil.rmtree(base, ignore_errors=True)
 
@@ -892,7 +926,7 @@ class FloroTraceTest(unittest.TestCase):
         self.link = os.path.join(self.apps, "Install macOS Test.app")
         os.symlink(self.protected, self.link)
         if os.getuid() == 0:  # model the unprivileged attacker who planted the link
-            self.who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker")
+            self.who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker", self.tmp)
             os.lchown(self.link, fakesys.ATTACKER_UID, 20)
         else:
             self.who = system.Principal.for_uid(os.getuid())
@@ -940,7 +974,7 @@ class FloroTraceTest(unittest.TestCase):
         path = os.path.join(shared, "key")
         open(path, "w").close()
         gid = os.stat(path).st_gid
-        who = system.Principal(fakesys.ATTACKER_UID + 7, {gid}, "admin")
+        who = system.Principal(fakesys.ATTACKER_UID + 7, {gid}, "admin", self.tmp)
         lines = [self.ev("/x/d", 41, "open", {"file": {"path": path}, "fflag": 1})]
         for mode, admin_only in ((0o664, True), (0o666, False)):
             os.chmod(shared, 0o755)

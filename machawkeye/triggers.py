@@ -117,6 +117,7 @@ def discover(con, key: str, who: Optional[system.Principal] = None, deep: bool =
     if who is None:
         uid = meta.get("principal_uid")
         who = system.Principal.for_uid(uid) if isinstance(uid, int) else system.Principal.current()
+        who.base = SYSROOT["v"]
     path = b["path"]
     cands: List[Dict[str, Any]] = []
 

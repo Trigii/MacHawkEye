@@ -418,6 +418,8 @@ def _plant_ok(p: str, who: system.Principal) -> bool:
     write its directory (a world-writable temp dir, or a dir they own). Never replaces a file."""
     if not p or not p.startswith("/") or os.path.lexists(p) or "XXX" in p or "%" in p or "*" in p:
         return False
+    if not system.can_reach(p, who):
+        return False  # root could plant inside a locked folder, the attacker could not
     if p.startswith(WORLD_WRITABLE):
         return True
     parent = os.path.dirname(p.rstrip("/")) or "/"
