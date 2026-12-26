@@ -1413,10 +1413,13 @@ class CodeScanTest(unittest.TestCase):
         """``build(emit, here)`` writes the instructions; returns (calls that got the path, lost references)."""
         words = []
         build(lambda *w: words.extend(w), lambda: self.CODE + 4 * len(words))
-        fn = codescan._Function(words, self.CODE, {self.TEXT: path}, {self.OPEN: "_open"})
+        code = types.SimpleNamespace(tracked={self.TEXT: path}, names={self.OPEN: "_open"}, gates=frozenset(),
+                                     lows={self.TEXT & 0xFFF: {path}}, pointers={}, selectors={},
+                                     paths_at=lambda a: {path} if a == self.TEXT else set())
+        fn = codescan._Function(words, self.CODE, code)
         fn.run()
-        got = [codescan.classify(None, name, 0, st, path) for _pc, name, st in fn.calls if 0 in st and st[0][1]]
-        return got, bool(fn.blind or fn.lost or set(fn.sites) - fn.used)
+        got = [codescan.classify(None, name, 0, st, path) for _pc, name, _to, st in fn.calls if 0 in st and st[0][1]]
+        return got, bool(fn.suspects or fn.lost or set(fn.sites) - fn.used)
 
     def path_in(self, reg, pc):  # adr reg, TEXT
         off = self.TEXT - pc
@@ -1468,6 +1471,14 @@ class CodeScanTest(unittest.TestCase):
             emit(self.call(self.HELPER, here()), 0xD65F03C0)
         self.assertEqual([k for k, _ in self.uses(handed_over)[0]], ["unknown"])
 
+        def half_seen(emit, here):  # add x0, x8, #low bits of the string, with x8 unknown
+            emit(0x91000000 | (self.TEXT & 0xFFF) << 10 | 8 << 5)
+        self.assertEqual(self.uses(half_seen), ([], True))
+
+        def copied(emit, here):  # ldr q0, [x8]: the text itself is read, as an inlined strcpy does
+            emit(self.path_in(8, here()), 0x3DC00100, 0xD65F03C0)
+        self.assertEqual(self.uses(copied), ([], True))
+
     def test_rule_lowers_only_what_is_understood(self):
         def severity(**verdicts):
             uses = {"/tmp/" + p: {"verdict": v, "unresolved": 0, "uses": [
@@ -1495,43 +1506,73 @@ class CodeScanTest(unittest.TestCase):
     SOURCE = """
         int open(const char *, int, ...); int close(int); int access(const char *, int);
         int snprintf(char *, unsigned long, const char *, ...); int os_variant_has_internal_content(const char *);
-        #define NEW __attribute__((noinline)) void
-        NEW a(void) { close(open("/tmp/follows", 0x601, 0600)); }
-        NEW b(void) { close(open("/var/tmp/exclusive", 0xe01, 0600)); }
-        NEW c(int n) { char p[99]; snprintf(p, 99, "%s.%d", "/tmp/built", n); close(open(p, 0x601, 0600)); }
+        #define NEW __attribute__((noinline))
+        NEW void a(void) { close(open("/tmp/follows", 0x601, 0600)); }
+        NEW void b(void) { close(open("/var/tmp/exclusive", 0xe01, 0600)); }
+        NEW void c(int n) { char p[99]; snprintf(p, 99, "%s.%d", "/tmp/built", n); close(open(p, 0x601, 0600)); }
         const char *const table[] = {"/tmp/in_table", "/tmp/other"};
-        NEW d(int n) { close(open(table[n], 0xe01, 0600)); close(open("/tmp/in_table", 0xe01, 0600)); }
-        NEW e(void) { if (os_variant_has_internal_content("x")) close(open("/tmp/gated", 0x601, 0600)); }
-        NEW f(void) { access("/tmp/checked", 0); }
-        NEW g(int n) { access(n ? "run /tmp/checked2" : "/tmp/checked2", 0); }
-        int main(int n, char **v) { a(); b(); c(n); d(n); e(); f(); g(n); return 0; }
+        NEW void d(int n) { close(open(table[n], 0xe01, 0600)); close(open("/tmp/in_table", 0xe01, 0600)); }
+        NEW void e(void) { if (os_variant_has_internal_content("x")) close(open("/tmp/gated", 0x601, 0600)); }
+        NEW void f(void) { access("/tmp/checked", 0); }
+        NEW void g(int n) { access(n ? "run /tmp/checked2" : "/tmp/checked2", 0); }
+        NEW void h(void) { if (!access("/tmp/folder", 0)) close(open("/tmp/folder/file", 0x601, 0600)); }
+        NEW int helper(const char *p, int flags) { int fd = open(p, flags, 0600); close(fd); return fd * 2; }
+        NEW void i(void) { helper("/tmp/helper_safe", 0xe01); helper("/tmp/helper_write", 0x601); }
+        int main(int n, char **v) { a(); b(); c(n); d(n); e(); f(); g(n); h(); i(); return 0; }
+    """
+    OBJC = """
+        __attribute__((objc_root_class)) @interface NSObject @end
+        @interface NSString : NSObject @end
+        @interface NSURL : NSObject + (NSURL *)fileURLWithPath:(NSString *)p; @end
+        @interface NSData : NSObject
+        + (NSData *)dataWithContentsOfFile:(NSString *)p;
+        - (signed char)writeToURL:(NSURL *)u atomically:(signed char)a;
+        - (signed char)writeToFile:(NSString *)p atomically:(signed char)a;
+        @end
+        int main(void) {
+            NSData *d = [NSData dataWithContentsOfFile:@"/tmp/read"];
+            [d writeToFile:@"/tmp/file" atomically:1];
+            return [d writeToURL:[NSURL fileURLWithPath:@"/tmp/url"] atomically:1];
+        }
     """
 
-    def test_compiled_binary(self):
+    def compiled(self, source, ext):
         lld = shutil.which("ld64.lld") or shutil.which("ld64.lld-18")
         if not shutil.which("clang") or not (sys.platform == "darwin" or lld):
             self.skipTest("no compiler for macOS binaries")
         tmp = tempfile.mkdtemp(prefix="mhe_code_")
         try:
-            src, obj, out = (os.path.join(tmp, n) for n in ("t.c", "t.o", "t"))
+            src, obj, out = (os.path.join(tmp, n) for n in ("t" + ext, "t.o", "t"))
             with open(src, "w") as fh:
-                fh.write(self.SOURCE)
-            cc = ["clang", "-target", "arm64-apple-macos13", "-Os", "-w", "-fno-builtin"]
+                fh.write(source)
+            cc = ["clang", "-target", "arm64-apple-macos13", "-Os", "-w"]
+            cc.append("-fobjc-arc" if ext == ".m" else "-fno-builtin")
             subprocess.check_call(cc + ["-c", src, "-o", obj])
             if sys.platform == "darwin":
-                subprocess.check_call(cc + ["-Wl,-undefined,dynamic_lookup", obj, "-o", out])
+                subprocess.check_call(cc + ["-Wl,-undefined,dynamic_lookup", "-framework", "Foundation", obj, "-o", out])
             else:
                 subprocess.check_call([lld, "-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-undefined",
                                        "dynamic_lookup", "-fixup_chains", "-e", "_main", "-o", out, obj])
-            uses = macho.parse(out).preferred.tmp_uses
+            return macho.parse(out).preferred.tmp_uses
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_compiled_c(self):
+        uses = self.compiled(self.SOURCE, ".c")
         self.assertEqual({p: u["verdict"] for p, u in uses.items()}, {
             "/tmp/follows": "write", "/var/tmp/exclusive": "safe", "/tmp/built": "unknown", "/tmp/in_table": "unknown",
-            "/tmp/other": "unknown", "/tmp/gated": "write", "/tmp/checked": "safe", "/tmp/checked2": "unknown"})
+            "/tmp/other": "unknown", "/tmp/gated": "write", "/tmp/checked": "safe", "/tmp/checked2": "unknown",
+            "/tmp/folder": "unknown", "/tmp/folder/file": "write",
+            "/tmp/helper_safe": "safe", "/tmp/helper_write": "write"})
         self.assertEqual(uses["/tmp/follows"]["uses"][0]["call"], "open(O_WRONLY|O_CREAT|O_TRUNC)")
         self.assertTrue(uses["/tmp/gated"]["uses"][0]["gated"])
         self.assertNotIn("gated", uses["/tmp/follows"]["uses"][0])
+
+    def test_compiled_objc(self):
+        uses = self.compiled(self.OBJC, ".m")
+        self.assertEqual({p: (u["verdict"], u["uses"][0]["call"]) for p, u in uses.items()}, {
+            "/tmp/read": ("limited", "dataWithContentsOfFile:"), "/tmp/file": ("write", "writeToFile:atomically:"),
+            "/tmp/url": ("write", "writeToURL:atomically:")})
 
 
 class RulesUnitTest(unittest.TestCase):

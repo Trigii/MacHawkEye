@@ -9,24 +9,26 @@ and reads the constant flags of that call::
     /tmp/c   open(O_RDWR|O_CREAT|O_EXCL)         safe: fails if anything is already there
 
 Verdict per path: "write" (at least one redirectable write), "limited" (only reads and nofollow opens), "safe"
-(only exclusive creation and calls that do not follow links) or "unknown". "Limited"
-and "safe" are given only when *every* reference to the string is understood. Anything the analysis cannot
-follow (stored in memory, passed to another function, built with a format string, kept in a data table) leaves
+(only exclusive creation and calls that do not follow links) or "unknown". "limited" and "safe" are given only
+when *every* reference to the string is understood. Paths are followed into file URLs and internal functions.
+Anything the analysis cannot follow (stored in memory, built with a format string, kept in a data table) leaves
 "unknown", so a lead is never hidden by a guess.
 """
 from __future__ import annotations
 
+import re
 import struct
 import sys
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from typing import Any, Dict, List, Optional, Tuple
 
 LC_SEGMENT_64, LC_SYMTAB, LC_DYSYMTAB, LC_FUNCTION_STARTS = 0x19, 0x2, 0xB, 0x26
 CPU_ARM64 = 0x0100000C
 MAX_TEXT = 48_000_000
 MAX_FUNC_WORDS = 60_000
-MAX_FUNCS = 400
+MAX_FUNCS = 5000
+MAX_DEPTH = 3          # how many internal functions a path is followed into
 
 O_FLAGS = ((0x0008, "O_APPEND"), (0x0200, "O_CREAT"), (0x0400, "O_TRUNC"), (0x0800, "O_EXCL"),
            (0x0100, "O_NOFOLLOW"), (0x20000000, "O_NOFOLLOW_ANY"), (0x100000, "O_DIRECTORY"),
@@ -45,23 +47,42 @@ CALLS = {
     "_mkdir": {0: "mkdir"}, "_mkdirat": {1: "mkdir"}, "_mkpath_np": {0: "mkdir"},
     "_access": {0: "passive"}, "_faccessat": {1: "passive"}, "_stat": {0: "passive"}, "_lstat": {0: "passive"},
     "_stat$INODE64": {0: "passive"}, "_lstat$INODE64": {0: "passive"}, "_readlink": {0: "passive"},
-    "_unlink": {0: "passive"}, "_unlinkat": {1: "passive"}, "_rmdir": {0: "passive"}, "_remove": {0: "passive"},
+    "_unlink": {0: "delete"}, "_unlinkat": {1: "delete"}, "_rmdir": {0: "delete"}, "_remove": {0: "delete"},
     "_strcmp": {0: "passive", 1: "passive"}, "_strncmp": {0: "passive", 1: "passive"}, "_strlen": {0: "passive"},
     "_strcasecmp": {0: "passive", 1: "passive"}, "_CFEqual": {0: "passive", 1: "passive"},
 }
-SELECTORS = {
-    "fileExistsAtPath:": "passive", "fileExistsAtPath:isDirectory:": "passive", "isEqualToString:": "passive",
-    "hasPrefix:": "passive", "hasSuffix:": "passive", "removeItemAtPath:error:": "passive",
-    "dictionaryWithContentsOfFile:": "read", "initWithContentsOfFile:": "read", "dataWithContentsOfFile:": "read",
-    "arrayWithContentsOfFile:": "read", "contentsAtPath:": "read", "fileHandleForReadingAtPath:": "read",
-    "dataWithContentsOfFile:options:error:": "read", "stringWithContentsOfFile:encoding:error:": "read",
-    "contentsOfDirectoryAtPath:error:": "read",
-    "writeToFile:atomically:": "write", "writeToFile:options:error:": "write",
-    "writeToFile:atomically:encoding:error:": "write", "createFileAtPath:contents:attributes:": "write",
-    "fileHandleForWritingAtPath:": "write", "fileHandleForUpdatingAtPath:": "write",
-    "createDirectoryAtPath:withIntermediateDirectories:attributes:error:": "mkdir",
-}
-GATE_CALLS = ("_os_variant_", "_csr_check")
+# selector -> what happens to its first argument (x2), a path or a file URL
+SELECTORS = {sel: kind for kind, sels in {
+    "passive": """fileExistsAtPath: fileExistsAtPath:isDirectory: isReadableFileAtPath: isWritableFileAtPath:
+        isExecutableFileAtPath: isDeletableFileAtPath: attributesOfItemAtPath:error: isEqualToString: isEqual:
+        hasPrefix: hasSuffix:""",
+    "delete": "removeItemAtPath:error: removeItemAtURL:error:",
+    "read": """dictionaryWithContentsOfFile: initWithContentsOfFile: dataWithContentsOfFile: arrayWithContentsOfFile:
+        contentsAtPath: fileHandleForReadingAtPath: dataWithContentsOfFile:options:error:
+        stringWithContentsOfFile:encoding:error: contentsOfDirectoryAtPath:error: subpathsAtPath: enumeratorAtPath:
+        inputStreamWithFileAtPath: dictionaryWithContentsOfURL: dictionaryWithContentsOfURL:error:
+        initWithContentsOfURL: initWithContentsOfURL:error: dataWithContentsOfURL:
+        dataWithContentsOfURL:options:error: fileHandleForReadingFromURL:error:
+        contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:""",
+    "write": """writeToFile:atomically: writeToFile:options:error: writeToFile:atomically:encoding:error:
+        createFileAtPath:contents:attributes: fileHandleForWritingAtPath: fileHandleForUpdatingAtPath:
+        outputStreamToFileAtPath:append: writeToURL:atomically: writeToURL:options:error: writeToURL:error:
+        writeToURL:atomically:encoding:error: fileHandleForWritingToURL:error: setAttributes:ofItemAtPath:error:""",
+    "mkdir": """createDirectoryAtPath:withIntermediateDirectories:attributes:error:
+        createDirectoryAtURL:withIntermediateDirectories:attributes:error:""",
+}.items() for sel in sels.split()}
+SELECTOR_ARG = {"setAttributes:ofItemAtPath:error:": 3}
+# calls that return the same path (or a string / URL object for it): name -> argument
+SAME_PATH = {"_objc_retain": 0, "_objc_autorelease": 0, "_objc_retainAutorelease": 0, "_CFRetain": 0,
+             "_objc_autoreleaseReturnValue": 0, "_objc_retainAutoreleaseReturnValue": 0,
+             "_objc_retainAutoreleasedReturnValue": 0, "_objc_claimAutoreleasedReturnValue": 0,
+             "_objc_unsafeClaimAutoreleasedReturnValue": 0,
+             "-fileURLWithPath:": 2, "-fileURLWithPath:isDirectory:": 2, "-initFileURLWithPath:": 2,
+             "-initFileURLWithPath:isDirectory:": 2, "-stringWithUTF8String:": 2, "-initWithUTF8String:": 2,
+             "-path": 0, "-UTF8String": 0, "-fileSystemRepresentation": 0, "-copy": 0}
+RETAIN_REG = re.compile(r"_objc_(retain|release)_x(\d+)$")
+CXX_OPEN = re.compile(r"__ZNSt3__1\d+basic_(filebuf|[io]?fstream)I.*4openEPKcj$")
+GATE_CALLS = re.compile(r"_os_variant_|_csr_check|.*(internalbuild|isinternal|appleinternal|has_?internal)", re.I)
 GATE_STRINGS = (b"__OSINSTALL_ENVIRONMENT",)
 # longest first: a path is cut at the first root that matches
 SHARED_ROOTS = ("/private/var/tmp/", "/private/tmp/", "/var/tmp/", "/tmp/", "/Users/Shared/")
@@ -231,6 +252,12 @@ def _bitmask(w: int) -> Optional[int]:
     return out
 
 
+def _offset(w: int) -> int:
+    """Byte offset of a load or store with an unsigned immediate."""
+    size = 4 if (w >> 26) & 1 and (w >> 23) & 1 else w >> 30
+    return ((w >> 10) & 0xFFF) << size
+
+
 def _branch(w: int, pc: int) -> Optional[Tuple[str, int]]:
     """(kind, target) for direct branches; kind is "b", "bl" or "cond"."""
     if w & 0x7C000000 == 0x14000000:
@@ -251,20 +278,20 @@ NOREFS: frozenset = frozenset()
 class _Function:
     """Constant propagation over the basic blocks of one function."""
 
-    def __init__(self, words, start: int, tracked: Dict[int, str], names: Dict[int, str], gates=frozenset(),
-                 pointers: Optional[Dict[int, int]] = None):
-        self.words, self.start, self.end = words, start, start + 4 * len(words)
-        self.tracked, self.names, self.gates = tracked, names, gates
-        self.pointers = pointers or {}
-        self.lows = {a & 0xFFF for a in tracked}
-        self.sites: Dict[int, int] = {}       # loading instruction -> string address
+    def __init__(self, words, start: int, code: "_Code"):
+        self.words, self.start, self.end, self.code = words, start, start + 4 * len(words), code
+        self.tracked = code.tracked
+        self.sites: Dict[int, int] = {}       # loading instruction (or -1 - argument) -> string address
         self.lost: set = set()                # loads whose value went somewhere we cannot follow
         self.used: set = set()
-        self.calls: List[Tuple[int, str, State]] = []
-        self.blind = False                    # possible reference or control flow we cannot model
+        self.calls: List[Tuple[int, str, int, State]] = []  # address, name, target, registers
+        self.suspects: set = set()            # paths this function may load in a way we cannot confirm
+        self.switch = False                   # has an indirect jump: some states may be incomplete
         self.record = False
 
-    def run(self) -> None:
+    def run(self, args: Optional[State] = None) -> None:
+        args = args or {}
+        self.sites.update({-1 - r: v[0] for r, v in args.items() if v[1]})
         leaders, exits = {self.start}, {}
         for i, w in enumerate(self.words):
             pc = self.start + 4 * i
@@ -277,7 +304,7 @@ class _Function:
             elif w & 0xFE000000 == 0xD6000000 and (w >> 21) & 3 != 1:  # br / ret (not blr)
                 leaders.add(pc + 4)
                 exits[pc] = ("ret" if (w >> 21) & 3 == 2 else "br", 0)
-        self.blind = any(k == "br" for k, _ in exits.values())
+        self.switch = any(k == "br" for k, _ in exits.values())
         order = sorted(x for x in leaders if x < self.end)
         ends = dict(zip(order, order[1:] + [self.end]))
         succ = {}
@@ -289,7 +316,8 @@ class _Function:
                 nxt.append(target)
             succ[b] = nxt
         reached = {t for v in succ.values() for t in v}
-        into: Dict[int, State] = {b: {} for b in order if b == self.start or b not in reached}
+        into: Dict[int, State] = {b: {} for b in order if b not in reached}
+        into[self.start] = dict(args) if self.start not in reached else {}
         work = list(into)
         while work:
             b = work.pop()
@@ -322,7 +350,7 @@ class _Function:
                 self.sites[pc] = value
         else:
             refs = NOREFS
-        if value in self.gates:
+        if value in self.code.gates:
             st["gate"] = (1, NOREFS)
         st[reg] = (value, refs)
 
@@ -332,15 +360,24 @@ class _Function:
                 if r in st:
                     self.lost |= st[r][1]
 
-    def _call(self, st: State, pc: int, name: str) -> None:
-        if self.record:
+    def _call(self, st: State, pc: int, name: str, target: int = 0) -> None:
+        if name == "_objc_msgSend" and 1 in st:
+            name = "-" + self.code.selectors.get(st[1][0], "?")
+        keep, reg = None, RETAIN_REG.match(name)
+        if reg:
+            keep = st.get(int(reg.group(2))) if reg.group(1) == "retain" else None
+        elif name in SAME_PATH:
+            keep = st.get(SAME_PATH[name])
+        elif self.record and name not in ("_objc_release", "_CFRelease"):
             for r in range(8):
                 if r in st:
                     self.used |= st[r][1]
-            self.calls.append((pc, name, dict(st)))
+            self.calls.append((pc, name, target, dict(st)))
         for r in list(range(18)) + [30]:
             st.pop(r, None)
-        if name.startswith(GATE_CALLS):
+        if keep and keep[1]:
+            st[0] = keep
+        if GATE_CALLS.match(name):
             st["gate"] = (1, NOREFS)
 
     def _step(self, w: int, pc: int, st: State) -> None:
@@ -351,8 +388,9 @@ class _Function:
             imm = ((w >> 10) & 0xFFF) << (12 if (w >> 22) & 1 else 0)
             src = st.get(rn) if rn != 31 else None
             if src is None:
-                if rn != 31 and w >> 31 and imm in self.lows and not (w >> 30) & 1:
-                    self.blind = True  # may be the second half of a reference whose first half was lost
+                if rn != 31 and w >> 31 and not (w >> 30) & 1:
+                    # may be the second half of a reference whose first half was lost
+                    self.suspects |= self.code.lows.get(imm, set())
                 self._set(st, rd, None, pc)
             else:
                 self._lose(st, rn) if imm else None
@@ -391,9 +429,9 @@ class _Function:
         load = bool((w >> 22) & 1 if pair or exclusive else (w >> 22) & 3)
         known = None  # selector references: ldr x, [known address] or ldr x, <literal>
         if w & 0xFFC00000 == 0xF9400000 and rn in st:
-            known = self.pointers.get(st[rn][0] + ((w >> 10) & 0xFFF) * 8)
+            known = self.code.pointers.get(st[rn][0] + ((w >> 10) & 0xFFF) * 8)
         elif w & 0xFF000000 == 0x58000000:
-            known = self.pointers.get(pc + (_sext((w >> 5) & 0x7FFFF, 19) << 2))
+            known = self.code.pointers.get(pc + (_sext((w >> 5) & 0x7FFFF, 19) << 2))
         if known:
             st[rt] = (known, NOREFS)
             return
@@ -401,6 +439,8 @@ class _Function:
             if not vector:
                 st.pop(rt, None)
             return
+        if w & 0x3B000000 == 0x39000000 and rn in st:  # reads the text itself: an inlined copy or comparison
+            self.suspects |= self.code.paths_at(st[rn][0] + _offset(w))
         rt2 = (w >> 10) & 31
         if not vector:
             regs = (rt, rt2) if pair else (rt,)
@@ -425,7 +465,7 @@ class _Function:
         if br and br[0] == "cond":
             return
         if br and (br[0] == "bl" or not self.start <= br[1] < self.end):  # call or tail call
-            self._call(st, pc, self.names.get(br[1], "sub_%x" % br[1]))
+            self._call(st, pc, self.code.names.get(br[1], "sub_%x" % br[1]), br[1])
         elif w & 0xFFF00000 == 0xD5300000:  # mrs
             st.pop(w & 31, None)
         elif w & 0xFE000000 == 0xD6000000:
@@ -481,21 +521,71 @@ def classify(img: _Image, name: str, arg: int, st: State, path: str) -> Tuple[st
         if "x" in mode and not _nested(path):
             return "safe", text
         return ("read" if mode[0] == "r" and "+" not in mode else "write"), text
+    if arg == 1 and CXX_OPEN.match(name):
+        mode = st[2][0] if 2 in st else None
+        if mode is None:
+            return "unknown", "fstream.open(mode not constant)"
+        return ("write", "fstream.open(for writing)") if mode & 0x31 else ("read", "fstream.open(for reading)")
     kind = ""
-    if name == "_objc_msgSend" and 1 in st:
-        name = "-" + (img.cstr_at(st[1][0]) or b"?").decode("utf-8", "replace")
     if name.startswith("-"):
-        kind = SELECTORS.get(name[1:], "") if arg == 2 else ""
+        kind = SELECTORS.get(name[1:], "") if arg == SELECTOR_ARG.get(name[1:], 2) else ""
     elif name in CALLS:
         kind = CALLS[name].get(arg, "")
-    if kind == "passive" and _nested(path) and not name.startswith(("_str", "_CFEqual", "-is", "-has")):
-        kind = "unknown"
+    if kind == "delete":  # in a folder someone else owns, it could delete another file
+        kind = "unknown" if _nested(path) else "passive"
     return kind or "unknown", name[1:] if name[0] in "_-" else name
 
 
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
+class _Code:
+    """The code of one image, with what is needed to follow the tracked paths through it."""
+
+    def __init__(self, img: _Image, tracked: Dict[int, str], gates=frozenset()):
+        self.img, self.tracked, self.gates = img, tracked, gates
+        self.names, self.pointers = img.stubs(), img.selector_refs()
+        self.selectors = {a: (img.cstr_at(a) or b"?").decode("utf-8", "replace") for a in self.pointers.values()}
+        self.lo = img.sects["__TEXT,__text"][0]
+        self.words = _words(img.data("__TEXT,__text"))
+        self.funcs = img.functions(self.lo, self.lo + 4 * len(self.words))
+        self.lows: Dict[int, set] = {}
+        for a, p in tracked.items():
+            self.lows.setdefault(a & 0xFFF, set()).add(p)
+        self.text = [(a, a + len(p.encode("utf-8", "replace")) + 1, p) for a, p in tracked.items()]
+        self.done: set = set()
+
+    def paths_at(self, addr: int) -> set:
+        return {p for lo, hi, p in self.text if lo <= addr < hi}
+
+    def body(self, start: int):
+        n = bisect_left(self.funcs, start)
+        if n == len(self.funcs) or self.funcs[n] != start:
+            return None
+        end = self.funcs[n + 1] if n + 1 < len(self.funcs) else self.lo + 4 * len(self.words)
+        return self.words[(start - self.lo) >> 2:(end - self.lo) >> 2]
+
+    def loaders(self) -> Optional[List[int]]:
+        """Functions that may load a tracked string; None if some code belongs to no known function."""
+        pages = {x >> 12 for lo, hi, _p in self.text for x in (lo, hi - 1)}
+        near = set()
+        for i, w in enumerate(self.words):
+            if w & 0x1F000000 == 0x10000000 and _adr_target(w, self.lo + 4 * i) >> 12 in pages:
+                near.add(bisect_right(self.funcs, self.lo + 4 * i) - 1)
+        if -1 in near:
+            return None
+        inside = {x & 0xFFF for lo, hi, _p in self.text for x in range(lo, hi)}
+        out = []
+        for start in sorted(self.funcs[n] for n in near):
+            for i, w in enumerate(self.body(start)):
+                if ((w & 0xFF800000 == 0x91000000 and (w >> 10) & 0xFFF in self.lows)
+                        or (w & 0x9F000000 == 0x10000000 and _adr_target(w, start + 4 * i) in self.tracked)
+                        or (w & 0x3B000000 == 0x39000000 and _offset(w) in inside)):
+                    out.append(start)
+                    break
+        return out
+
+
 def path_uses(buf, base: int, paths: List[str]) -> Dict[str, Dict[str, Any]]:
     """{path: {"verdict": write|unknown|limited|safe, "uses": [...], "unresolved": n}} for one 64-bit arm slice."""
     img = _Image(buf, base)
@@ -505,30 +595,18 @@ def path_uses(buf, base: int, paths: List[str]) -> Dict[str, Dict[str, Any]]:
     tracked, gates = _find_strings(img, paths)
     if not tracked:
         return {}
-    elsewhere = _data_references(img, tracked) + _longer_strings(img, set(tracked.values()), set(paths))
-    words, lo = _words(img.data("__TEXT,__text")), text[0]
-    funcs = img.functions(lo, lo + text[1])
-    pages, hit = {a >> 12 for a in tracked}, set()
-    for i, w in enumerate(words):
-        if w & 0x1F000000 == 0x10000000 and _adr_target(w, lo + 4 * i) >> 12 in pages:
-            hit.add(bisect_right(funcs, lo + 4 * i) - 1)
     out = {p: {"verdict": "unknown", "uses": [], "unresolved": 0} for p in tracked.values()}
-    for p in elsewhere:
+    for p in _data_references(img, tracked) + _longer_strings(img, set(tracked.values()), set(paths)):
         out[p]["unresolved"] += 1
-    if -1 in hit or len(hit) > MAX_FUNCS:
-        return {p: dict(v, unresolved=v["unresolved"] + 1) for p, v in out.items()}
-    names, pointers = img.stubs(), img.selector_refs()
-    for n in sorted(hit):
-        end = funcs[n + 1] if n + 1 < len(funcs) else lo + text[1]
-        body = words[(funcs[n] - lo) >> 2:(end - lo) >> 2]
-        if len(body) > MAX_FUNC_WORDS:
-            for v in out.values():
-                v["unresolved"] += 1
-            continue
-        fn = _Function(body, funcs[n], tracked, names, gates, pointers)
-        fn.run()
-        _collect(img, fn, tracked, out)
-    for path, v in out.items():
+    code = _Code(img, tracked, gates)
+    loaders = code.loaders()
+    if loaders is None or len(loaders) > MAX_FUNCS:
+        for v in out.values():
+            v["unresolved"] += 1
+        loaders = (loaders or [])[:MAX_FUNCS]
+    for start in loaders:
+        _follow(code, start, {}, out)
+    for v in out.values():
         kinds = {u["kind"] for u in v["uses"]}
         if "write" in kinds:
             v["verdict"] = "write"
@@ -537,25 +615,46 @@ def path_uses(buf, base: int, paths: List[str]) -> Dict[str, Dict[str, Any]]:
     return out
 
 
-def _collect(img, fn: _Function, tracked: Dict[int, str], out: Dict[str, Dict[str, Any]]) -> None:
-    for pc, name, st in fn.calls:
-        for r in range(8):
-            if r in st and st[r][1]:
-                path = tracked[st[r][0]]
-                kind, text = classify(img, name, r, st, path)
-                use = {"kind": kind, "call": text, "at": "%#x" % pc}
-                if "gate" in st:
-                    use["gated"] = True
-                if use not in out[path]["uses"]:
-                    out[path]["uses"].append(use)
-    seen = set()
+def _follow(code: _Code, start: int, args: State, out: Dict[str, Dict[str, Any]], depth: int = 0) -> bool:
+    """Add to ``out`` what one function does with the paths it loads (or, below the first level, receives)."""
+    key = (start, frozenset(args.items()))
+    if key in code.done:
+        return True
+    body = code.body(start)
+    if body is None or depth > MAX_DEPTH:
+        return False
+    code.done.add(key)
+    if len(body) > MAX_FUNC_WORDS:
+        for v in out.values():
+            v["unresolved"] += 1
+        return True
+    fn = _Function(body, start, code)
+    fn.run(args)
+    for pc, name, target, st in fn.calls:
+        got = [r for r in range(8) if r in st and any(depth == 0 or s < 0 for s in st[r][1])]
+        if not got:
+            continue
+        if name.startswith("sub_"):
+            given = {r: (v[0], frozenset((-1 - r,)) if v[1] else NOREFS) for r, v in st.items()
+                     if r == "gate" or r in range(8)}
+            if "gate" in given:
+                given["gate"] = (1, NOREFS)
+            if _follow(code, target, given, out, depth + 1):
+                continue
+        for r in got:
+            path = code.tracked[st[r][0]]
+            kind, text = classify(code.img, name, r, st, path)
+            use = {"kind": kind, "call": text, "at": "%#x" % pc}
+            if "gate" in st:
+                use["gated"] = True
+            if use not in out[path]["uses"]:
+                out[path]["uses"].append(use)
     for site, addr in fn.sites.items():
-        seen.add(tracked[addr])
-        if site in fn.lost or site not in fn.used:
-            out[tracked[addr]]["unresolved"] += 1
-    if fn.blind:  # any tracked string could be involved, not only the ones seen here
-        for p in seen or out:
-            out[p]["unresolved"] += 1
+        if (depth == 0 or site < 0) and (fn.switch or site in fn.lost or site not in fn.used):
+            out[code.tracked[addr]]["unresolved"] += 1
+    for p in fn.suspects if depth == 0 else ():
+        out[p]["unresolved"] += 1
+    return True
 
 
 def _find_strings(img: _Image, paths: List[str]) -> Tuple[Dict[int, str], frozenset]:
@@ -586,16 +685,18 @@ def _find_strings(img: _Image, paths: List[str]) -> Tuple[Dict[int, str], frozen
 
 
 def _longer_strings(img: _Image, tracked: set, paths: set) -> List[str]:
-    """Paths that also appear inside a longer string, such as a shell command."""
+    """Paths that also appear inside a longer string: a shell command, or a file inside that folder."""
     raw, out = img.data("__TEXT,__cstring"), []
     for p in sorted(tracked):
         key = p.encode("utf-8", "replace")
         i = raw.find(key)
         while i >= 0:
             start, end = raw.rfind(b"\0", 0, i) + 1, raw.find(b"\0", i)
-            after = raw[i + len(key):i + len(key) + 1]
-            other_file = after.isalnum() or after in (b".", b"_", b"-")  # /tmp/a inside /tmp/a.log
-            if not other_file and raw[start:end if end >= 0 else None].decode("utf-8", "replace") not in paths:
+            after = raw[i + len(key):end if end >= 0 else None]
+            other_file = after[:1].isalnum() or after[:1] in (b".", b"_", b"-")  # /tmp/a inside /tmp/a.log
+            inside = after[:1] == b"/" and len(after) > 1  # the path is a folder and something in it is used
+            whole = raw[start:end if end >= 0 else None].decode("utf-8", "replace")
+            if inside or (not other_file and whole not in paths):
                 out.append(p)
                 break
             i = raw.find(key, i + 1)

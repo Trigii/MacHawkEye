@@ -251,8 +251,9 @@ constant flags. No disassembler is needed.
 | `safe` | only creates it exclusively (`O_CREAT\|O_EXCL`), or checks or deletes it | low |
 | `unknown` | the use could not be followed completely | severity unchanged |
 
-`limited` and `safe` need every reference to the path to be understood. A path that is stored in memory, built with
-a format string or passed to another function stays `unknown`. "After an internal-build or installer check" means that
+`limited` and `safe` need every reference to the path to be understood. The scan follows a path through file URLs and
+up to three levels of internal functions. A path that is stored in memory or built with a format string stays
+`unknown`. "After an internal-build or installer check" means that
 such a check runs before the call; the tool does not work out which side of it the call is on.
 
 ## SIP inheritance graph
