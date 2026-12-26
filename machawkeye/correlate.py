@@ -637,6 +637,9 @@ def render_text(paths: List[AttackPath], ui, limit: int = 40, verbose: bool = Fa
             "%d %s" % (n, verify.OUTCOMES[k]) for k, n in sorted(s["outcomes"].items(), key=lambda x: -x[1])))
         for p, e in tested:
             print("  #%-5d %-28s %s" % (e.finding_id, os.path.basename(p.target)[:28], e.outcome_text))
+        leads = [e.finding_id for _, e in tested if e.outcome == "lead"]
+        if leads:
+            print(ui.dim("  all operations of a test: machawkeye report --finding %d" % leads[0]))
         if s["outcomes"].get("no-data"):
             print(ui.dim("  a test with no usable trace rules nothing out: the target has to run while it is traced"))
 

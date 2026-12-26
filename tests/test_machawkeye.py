@@ -923,6 +923,17 @@ class FloroTraceTest(unittest.TestCase):
         sysf = [f for f in flagged if f["path"] == "/System/Library/Foo"][0]
         self.assertEqual(sysf["severity"], "high")                       # SIP path, no attacker link involved
 
+    def test_permission_change_on_own_protected_file_is_routine(self):
+        body = {"target": {"path": "/System/Library/Foo.db"}, "mode": 0o600}
+        flagged = fstrace.assess(fstrace.parse([self.ev("/x/d", 41, "setmode", body)], "/x/d"), self.who, True)
+        self.assertEqual([f["severity"] for f in flagged], ["low"])
+        # the same change through a link the attacker planted is still the real thing
+        body = {"target": {"path": self.protected}, "mode": 0o600}
+        lines = [self.ev("/usr/libexec/p", 40, "exec", {"target": {"executable": {"path": "/x/d"}, "audit_token":
+                                                                  {"pid": 41, "euid": 0}}, "args": ["d", self.link]}),
+                 self.ev("/x/d", 41, "setmode", body)]
+        self.assertEqual(fstrace.assess(fstrace.parse(lines, "/x/d"), self.who, True)[0]["severity"], "critical")
+
     def test_no_symlink_no_critical(self):
         os.unlink(self.link)
         os.makedirs(self.link)                                            # a real dir, not a link
@@ -1182,6 +1193,7 @@ class CorrelateTest(unittest.TestCase):
         self.assertNotIn("none verified yet", out)
         self.assertIn("rules nothing out", out)
         self.assertIn("tested: no usable trace", correlate.render_markdown(res["paths"]))
+        self.assertNotIn("report --finding", out)
         con.close()
 
     def test_refuted_door_rolls_up_and_counts_without_closing_a_live_path(self):

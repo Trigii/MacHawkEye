@@ -298,7 +298,12 @@ def assess(activity: Dict[str, Any], who: system.Principal, privileged_process: 
             sev = "critical" if (op in META_OPS or is_protected(links[via])) else "high"
         elif op in META_OPS and is_protected(path):
             issue = "%s on SIP-protected %s%s" % (op, path, " (%s)" % r.get("value") if r.get("value") else "")
-            sev = "high" if privileged_process else "medium"
+            if op in ("setmode", "setowner", "setacl"):
+                # a daemon keeping its own protected files private; only a path the attacker steers makes it
+                # a lead, and that is the symlink branch above. Dropping flags / xattrs stays a primitive.
+                issue, sev = issue + ": routine unless you can steer the path", "low"
+            else:
+                sev = "high" if privileged_process else "medium"
         elif op in META_OPS and why_r:
             issue, sev = "%s on an attacker-replaceable path: plant a symlink to redirect it" % op, "high"
         elif op in ("exec", "mmap") and why_w:
