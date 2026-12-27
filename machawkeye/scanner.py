@@ -3,6 +3,7 @@ join -> rules -> SQLite."""
 from __future__ import annotations
 
 import os
+import re
 import stat
 import sys
 import time
@@ -11,7 +12,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from . import __version__, db, macho, rules, system
+from . import __version__, db, macho, patterns, pkgscan, rules, system
 from .analyzer import analyze_file
 from .bundles import bundle_info, enclosing_bundle
 
@@ -420,6 +421,10 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
         w, why = system.can_write_file(p, ctx.principal)
         con.execute("INSERT OR REPLACE INTO scripts VALUES (?,?,?,?,?,?)",
                     (p, scripts.get(p, ""), system.owner_name(st.st_uid), oct(stat.S_IMODE(st.st_mode)), int(w), why))
+    if "SCRIPT-ROOT-UNSAFE" not in opts.disabled_rules:
+        for x in root_script_findings(ctx):
+            counts[x[1].severity] += 1
+            db.insert_findings(con, None, x[0], [x[1].to_dict()])
     try:
         from . import sipgraph
         g = sipgraph.build(con, sysroot=opts.sysroot)
@@ -447,6 +452,51 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
     progress.log("scan finished in %.1fs: %d binaries, findings %s -> %s"
                  % (elapsed, meta["binaries"], counts, opts.output))
     return meta
+
+
+SCRIPT_PATH_RE = re.compile(r"\"(/[^\"$`]+)\"|'(/[^']+)'|(?<![\w$}.~/\"'])(/(?:[\w.@+/-]|\\ )+)")
+SHELLS = ("/sh", "/bash", "/zsh", "/dash", "/ksh")
+
+
+def root_script_findings(ctx: system.SystemContext) -> List[Tuple[str, rules.Finding]]:
+    """Read the shell scripts that root launchd jobs run: known mistakes, and programs or files they name that
+    the attacker can replace."""
+    base = ctx.principal.base
+    jobs: Dict[str, List[Dict[str, Any]]] = {}
+    for j in ctx.launchd:
+        if j["user"] != "root" or "daemon" not in j["domain"]:
+            continue
+        shell = j["program"].endswith(SHELLS)
+        for p in [j["program"]] + ([a for a in j["program_args"][1:]] if shell else []):
+            p = system.rooted(base, p)
+            if p.startswith("/") and os.path.isfile(p):
+                jobs.setdefault(p, []).append(j)
+    out = []
+    for p, js in sorted(jobs.items()):
+        try:
+            with open(p, "rb") as fh:
+                data = fh.read(pkgscan.MAX_SCRIPT)
+        except OSError:
+            continue
+        head = data[:80].split(b"\n")[0]
+        if b"\x00" in data[:4096] or not (head.startswith(b"#!") and b"sh" in head or p.endswith((".sh", ".zsh", ".bash"))):
+            continue
+        text = data.decode("utf-8", "replace")
+        issues = pkgscan.lint(text, installer=False)
+        for n, line in pkgscan.code_lines(text):
+            for m in SCRIPT_PATH_RE.finditer(line):
+                named = (m.group(1) or m.group(2) or m.group(3)).replace("\\ ", " ")
+                if named.startswith(("/dev/", "/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")):
+                    continue  # the lint already covers shared folders
+                target = system.rooted(base, named)
+                ok, why = (system.can_write_file(target, ctx.principal) if os.path.isfile(target) else (False, ""))
+                if ok:
+                    issues.append({"kind": "writable-path", "severity": "high", "line": n, "code": line.strip()[:300],
+                                   "issue": "uses %s, which the attacker can change (%s)" % (named, why)})
+        issues = [i for i in issues if i["severity"] != "low"]
+        if issues:
+            out.append((p, patterns.script_finding(p, js, issues)))
+    return out
 
 
 def _analyze_serial(paths: List[str], principal, sysroot: str, progress: Progress, total: int,

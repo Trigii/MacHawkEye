@@ -716,7 +716,7 @@ def evaluate_job(j: Dict[str, Any]) -> List[Finding]:
     """Findings for a launchd job whose program was not analysed (script, missing binary...)."""
     f = {"path": j["plist_path"], "launchd_jobs": [j],
          "is_apple": j["plist_path"].startswith("/System/") or "/System/Library/" in j["plist_path"]}
-    return sorted(r_launchd(f), key=lambda x: -x.score)
+    return sorted(list(r_launchd(f)) + list(patterns.r_daemon_in_app(f)), key=lambda x: -x.score)
 
 
 def evaluate(f: Dict[str, Any], disabled: Iterable[str] = ()) -> List[Finding]:
@@ -759,6 +759,14 @@ GRAPH_RULES = [
 ]
 
 
+SCRIPT_RULES = [
+    ("SCRIPT-ROOT-UNSAFE", "Script run by a root launchd job uses paths the attacker controls"),
+]
+
+
 def rules_catalog() -> List[Dict[str, str]]:
     return [{"id": rid, "description": desc} for rid, desc, _ in RULES] + \
-        [{"id": rid, "description": desc} for rid, desc in GRAPH_RULES]
+        [{"id": rid, "description": desc} for rid, desc in GRAPH_RULES + SCRIPT_RULES]
+
+
+from . import patterns  # noqa: E402  (registers its rules; it needs everything above)

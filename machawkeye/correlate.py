@@ -69,11 +69,21 @@ DOORS: Dict[str, Dict[str, Any]] = {
                               "kind": "ipc"},
     "XPC-CLIENT-CHECK":      {"label": "call the under-validated XPC methods", "ease": 35, "kind": "ipc"},
     "XPC-PRIV-METHODS":      {"label": "call the privileged XPC methods", "ease": 30, "kind": "ipc"},
+    "FS-DAEMON-IN-APP":      {"label": "swap the app bundle the root daemon runs from", "ease": 70, "kind": "fs-write"},
+    "INJ-PLUGIN-DIR":        {"label": "drop a plug-in in the folder it loads from", "ease": 65, "kind": "inject"},
+    "XPC-SANDBOX-REACH":     {"label": "call the framework XPC service from a sandboxed app", "ease": 50, "kind": "ipc"},
+    "ENV-PATH-CONTROL":      {"label": "point its environment variables at your files", "ease": 45, "kind": "env"},
+    "XPC-WEAK-REQUIREMENT":  {"label": "connect from a program its loose requirement accepts", "ease": 40, "kind": "ipc"},
+    "XPC-PATH-CHECK":        {"label": "pass the client check with another file at your path", "ease": 35, "kind": "ipc"},
+    "XPC-UNSAFE-DECODE":     {"label": "send it a crafted archive or predicate", "ease": 30, "kind": "ipc"},
+    "IPC-MOUNT-RACE":        {"label": "swap the path between its check and its use", "ease": 30, "kind": "race"},
+    "INJ-SAVED-STATE":       {"label": "plant saved window state", "ease": 25, "kind": "inject"},
     "SANDBOX-EXCEPTIONS":    {"label": "abuse the sandbox exception once inside", "ease": 25, "kind": "sandbox"},
 }
 # context rules: they sharpen a path but are not an entry on their own
 CONTEXT_RULES = {"SIP-HERITABLE-SPAWN", "PLATFORM-NO-LAUNCH-CONSTRAINTS", "INFO-PRIVILEGED-SHELL",
-                 "INFO-DYLD-ENV-CMD", "INFO-UNSIGNED-ROOT"}
+                 "INFO-DYLD-ENV-CMD", "INFO-UNSIGNED-ROOT", "XPC-TOKEN-RACE", "ENT-CLI-DEPUTY", "SIP-ROOT-INPUT",
+                 "GK-QUARANTINE-LOSS", "SCRIPT-ROOT-UNSAFE"}
 
 REDIRECTABLE_WRITE = 10  # extra ease when the code shows a temp path opened for writing through links
 

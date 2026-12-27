@@ -117,6 +117,14 @@ def bundle_info(bundle: str) -> Dict[str, Any]:
     info["is_background_only"] = bool(pl.get("LSUIElement") or pl.get("LSBackgroundOnly"))
     info["services"] = [str(s.get("NSMessage", "")) for s in (pl.get("NSServices") or []) if isinstance(s, dict)]
     info["apple_script_enabled"] = bool(pl.get("NSAppleScriptEnabled")) or bool(pl.get("OSAScriptingDefinition"))
+    xs = pl.get("XPCService")
+    if bundle.endswith(".xpc"):
+        xs = xs if isinstance(xs, dict) else {}
+        # ServiceType defaults to Application: one instance per client, looked up in the client's own domain
+        info["xpc_service"] = {"service_type": str(xs.get("ServiceType") or "Application"),
+                               "join_existing_session": bool(xs.get("JoinExistingSession")),
+                               "sandbox_profile": str(xs.get("_SandboxProfile") or ""),
+                               "role_account": str(xs.get("_RoleAccount") or "")}
     # nested components
     contents = os.path.join(bundle, "Contents")
     xpcs = []

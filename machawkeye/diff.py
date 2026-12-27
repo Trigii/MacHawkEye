@@ -13,6 +13,11 @@ from . import db
 from .knowledge import lookup_entitlement
 
 
+# Groups of imports that decide who may use a service. One that appears in an update is often a silent fix.
+CLIENT_CHECKS = {"client_entitlement": "a client entitlement check", "msg_audit_token": "the audit token of each message",
+                 "dynamic_code": "a check of the running client's signature", "self_sandbox": "its own sandbox"}
+
+
 def _load(path: str):
     con = db.readonly(path)
     bins = {}
@@ -20,7 +25,11 @@ def _load(path: str):
                          "has_launch_constraints, is_apple, risk_score, cdhash FROM binaries"):
         d = dict(r)
         d["entitlements"] = json.loads(d["entitlements"] or "{}")
+        d["checks"] = set()
         bins[d["path"]] = d
+    for p, grp in con.execute("SELECT DISTINCT b.path, i.grp FROM imports i JOIN binaries b ON b.id=i.binary_id "
+                              "WHERE i.grp IN (%s)" % ",".join("?" * len(CLIENT_CHECKS)), list(CLIENT_CHECKS)):
+        bins[p]["checks"].add(grp)
     mach = {r[0]: (r[1], r[2]) for r in con.execute(
         "SELECT m.name, m.user, j.program FROM mach_services m LEFT JOIN launchd_jobs j ON j.id=m.job_id")}
     jobs = {r[0]: (r[1], r[2], r[3]) for r in con.execute("SELECT label, domain, user, program FROM launchd_jobs")}
@@ -42,6 +51,7 @@ def diff(old_path: str, new_path: str) -> Dict[str, Any]:
                              for p in added]
     out["removed_binaries"] = sorted(set(ob) - set(nb))
     ent_changes, hardening = [], []
+    old_knows_checks = any(b["checks"] & {"dynamic_code", "msg_audit_token", "self_sandbox"} for b in ob.values())
     for p in sorted(set(nb) & set(ob)):
         o, n = ob[p], nb[p]
         oe, ne = o["entitlements"], n["entitlements"]
@@ -56,6 +66,11 @@ def diff(old_path: str, new_path: str) -> Dict[str, Any]:
                 hardening.append({"path": p, "change": "lost " + label})
             elif n[fld] and not o[fld]:
                 hardening.append({"path": p, "change": "gained " + label})
+        # a scan made before these groups existed has none of them: that is not a change
+        if old_knows_checks:
+            hardening += [{"path": p, "change": "gained " + CLIENT_CHECKS[c] + " (possible silent fix: look at older "
+                           "releases and at similar services)"} for c in sorted(n["checks"] - o["checks"])]
+            hardening += [{"path": p, "change": "lost " + CLIENT_CHECKS[c]} for c in sorted(o["checks"] - n["checks"])]
         if n["lib_validation_off"] and not o["lib_validation_off"]:
             hardening.append({"path": p, "change": "library validation now OFF"})
     # entitlements on brand new binaries count as "added" too

@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import sys
+from dataclasses import asdict
 from typing import Any, Dict, List
 
 from . import __version__, db, queries, report, rules, ui, views
@@ -293,6 +294,80 @@ def cmd_queries(a) -> int:
 def cmd_rules(a) -> int:
     for r in rules.rules_catalog():
         print("%-32s %s" % (r["id"], r["description"]))
+    return 0
+
+
+def cmd_methods(a) -> int:
+    """How past bugs were found, and what this scan has of each kind."""
+    from .precedents import METHODS, coverage
+    counts = {}
+    if a.db or os.path.exists(DEFAULT_DB):
+        con = _open(a.db or DEFAULT_DB)
+        counts = coverage(con)
+        con.close()
+    chosen = [m for m in METHODS if not a.id or m.id == a.id]
+    if not chosen:
+        sys.exit("no method '%s'. Available: %s" % (a.id, ", ".join(m.id for m in METHODS)))
+    if a.json:
+        print(json.dumps([dict(asdict(m), findings=counts.get(m.id, {})) for m in chosen], indent=2))
+        return 0
+    for m in chosen:
+        have = counts.get(m.id) or {}
+        tail = "  " + " ".join("%s:%d" % (s, have[s]) for s in SEVERITY_ORDER if have.get(s)) if have else ""
+        print("%-16s %s%s" % (ui.bold(m.id), m.title, ui.dim(tail)))
+        print("  ask:        " + m.question)
+        if m.false_lead:
+            print("  false lead: " + m.false_lead)
+        print("  looks for:  " + ", ".join(m.rules))
+        for c in m.cases:
+            print("  - %s: %s" % (c.id, c.what))
+            if a.id or a.verbose:
+                if c.found:
+                    print("      found by: " + c.found)
+                print("      " + ui.dim(c.url))
+        print()
+    return 0
+
+
+def cmd_pkg(a) -> int:
+    from . import pkgscan
+    keep = pkgscan.SEVERITIES[:pkgscan.SEVERITIES.index(a.min_severity) + 1]
+    found = [pkgscan.read(p) for p in pkgscan.find_packages(a.paths)]
+    if not found:
+        sys.exit("no packages found in %s" % ", ".join(a.paths))
+    if a.json:
+        print(json.dumps([p.to_dict() for p in found], indent=2))
+        return 0
+    seen: Dict[str, str] = {}
+    for p in found:
+        # the same script is shipped in many packages: show it once
+        fresh, repeated = [], set()
+        for i in p.issues:
+            if i["severity"] not in keep:
+                continue
+            key = "%s|%s" % (os.path.basename(i["script"]), i["code"])
+            if seen.setdefault(key, p.path) == p.path:
+                fresh.append(i)
+            else:
+                repeated.add(seen[key])
+        if not (fresh or repeated or p.warnings or a.verbose):
+            continue
+        print(ui.bold(p.path))
+        who = p.signer or "no certificate found"
+        print("  signed by: %s%s" % (who, "  -> Apple certificate: its scripts may run with SIP rights"
+                                     if p.apple_signed else ""))
+        for w in p.warnings:
+            print("  warning: " + w)
+        for i in fresh:
+            print("  %s %s:%d  %s%s" % (ui.sev(i["severity"]), i["script"], i["line"], i["issue"],
+                                        "" if i["entry"] else "  (helper script: check that it is used)"))
+            print("      " + ui.dim(i["code"]))
+        if repeated:
+            print("  same lines as in: " + ", ".join(sorted(repeated)[:5]))
+        print()
+    n = sum(1 for p in found for i in p.issues if i["severity"] in keep)
+    print("%d package(s), %d script(s), %d issue(s). Certificates are read, not verified: use `pkgutil "
+          "--check-signature`." % (len(found), sum(len(p.scripts) for p in found), n))
     return 0
 
 
@@ -692,6 +767,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("rules", help="list detection rules")
     s.set_defaults(fn=cmd_rules)
+
+    s = sub.add_parser("methods", help="how past macOS bugs were found, and the findings of each kind in a scan")
+    s.add_argument("id", nargs="?", help="show one method in full")
+    s.add_argument("-d", "--db", help="scan database (default: %s if it exists)" % DEFAULT_DB)
+    s.add_argument("-v", "--verbose", action="store_true", help="show how each bug was found and its link")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_methods)
+
+    s = sub.add_parser("pkg", help="read the scripts of installer packages and flag known mistakes (nothing is run)")
+    s.add_argument("paths", nargs="+", help=".pkg files, expanded packages or folders to search")
+    s.add_argument("-s", "--min-severity", choices=["high", "medium", "low"], default="medium")
+    s.add_argument("-v", "--verbose", action="store_true", help="also list packages without issues")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_pkg)
 
     s = sub.add_parser("diff", help="compare two scans (e.g. macOS updates)")
     s.add_argument("old")

@@ -265,6 +265,10 @@ class Slice:
     objc_markers: List[str] = field(default_factory=list)
     interesting_strings: List[str] = field(default_factory=list)
     path_strings: List[str] = field(default_factory=list)
+    env_strings: List[str] = field(default_factory=list)          # names that look like path-valued env variables
+    plugin_strings: List[str] = field(default_factory=list)       # plug-in folders
+    requirement_strings: List[str] = field(default_factory=list)  # code requirements ("anchor apple ...")
+    mentions_quarantine: bool = False
     tmp_uses: Dict[str, Any] = field(default_factory=dict)  # shared temp path -> how the code opens it
     signature: Optional[CodeSignature] = None
     errors: List[str] = field(default_factory=list)
@@ -630,6 +634,7 @@ def _parse_slice(buf, sl: Slice, deep: bool = True) -> None:
     if "__TEXT,__cstring" in sec:
         sl.interesting_strings = _interesting_strings(buf, base, sec["__TEXT,__cstring"])
         sl.path_strings = _path_strings(buf, base, sec["__TEXT,__cstring"])
+        _pattern_strings(buf, base, sec["__TEXT,__cstring"], sl)
         fixed = [p for p in sl.interesting_strings if codescan.is_fixed_shared_path(p)]
         if fixed and cputype == codescan.CPU_ARM64 and sl.is_64:
             try:
@@ -704,7 +709,11 @@ def _section_plist(buf, base, sect) -> Dict[str, Any]:
 OBJC_MARKERS = {b"processIdentifier", b"auditToken", b"setCodeSigningRequirement:",
                 b"valueForEntitlement:", b"effectiveUserIdentifier", b"setExportedInterface:",
                 b"listener:shouldAcceptNewConnection:", b"initWithMachServiceName:",
-                b"setConnectionCodeSigningRequirement:", b"anonymousListener"}
+                b"setConnectionCodeSigningRequirement:", b"anonymousListener",
+                # decoding what a client sent: old unarchivers without secure coding, predicates that get evaluated
+                b"unarchiveObjectWithData:", b"unarchiveObjectWithFile:",
+                b"unarchiveTopLevelObjectWithData:error:", b"allowEvaluation",
+                b"applicationSupportsSecureRestorableState:"}
 
 
 def _xpc_selectors(buf, base, sect, limit=300):
@@ -732,6 +741,35 @@ def _interesting_strings(buf, base, sect, limit=100) -> List[str]:
             if len(out) >= limit:
                 break
     return out
+
+
+ENV_NAME_RE = re.compile(rb"(?<![^\x00])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:DIR|DIRECTORY|PATH|FILE|FILENAME|LOG|LOGFILE|ROOT|"
+                         rb"PLUGINS?|CONFIG|DYLIB|LIBRARY|LIBRARIES|COMMAND|CMD|SHELL|EDITOR|OUTPUT)(?=\x00)")
+PLUGIN_RE = re.compile(rb"Plug-?[Ii]ns?(?=[/\x00])")
+REQUIREMENT_RE = re.compile(rb"\banchor (?:apple|trusted)\b")
+
+
+def _whole_strings(data: bytes, regex, limit: int) -> List[str]:
+    """The complete C strings that contain a match of ``regex``."""
+    out: List[str] = []
+    for m in regex.finditer(data):
+        start = data.rfind(b"\x00", 0, m.start()) + 1
+        end = data.find(b"\x00", m.end())
+        s = data[start:end if end != -1 else len(data)].decode("utf-8", "replace")
+        if len(s) <= 1000 and s not in out:
+            out.append(s)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _pattern_strings(buf, base, sect, sl: Slice) -> None:
+    off, size = sect
+    data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
+    sl.env_strings = sorted({m.group(0).decode() for m in ENV_NAME_RE.finditer(data)})[:60]
+    sl.plugin_strings = _whole_strings(data, PLUGIN_RE, 30)
+    sl.requirement_strings = _whole_strings(data, REQUIREMENT_RE, 20)
+    sl.mentions_quarantine = b"com.apple.quarantine" in data
 
 
 SOURCE_EXT = (".rs", ".c", ".cc", ".cpp", ".m", ".mm", ".h", ".hpp", ".swift", ".go", ".s")
