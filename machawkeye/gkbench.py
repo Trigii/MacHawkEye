@@ -134,14 +134,18 @@ def _pack(case: str, src: str, app: str, out: str, tmp: str) -> str:
     elif case == "zip-acl":
         _tool(["chmod", "+a", "everyone deny writeextattr", app])
         try:
-            _tool(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, f + ".zip"])
+            # ditto leaves the list out of a zip, but tar stores it in an AppleDouble file: take that one
+            _tool(["/usr/bin/tar", "-cf", os.path.join(inner, "a.tar"), "-C", src, os.path.basename(app)])
         finally:
             _tool(["chmod", "-N", app])
-        # the list travels in an AppleDouble file: without it this would be just another plain zip
-        with zipfile.ZipFile(f + ".zip") as z:
-            if not any(b"com.apple.acl.text" in z.read(n) for n in z.namelist() if "/._" in n or n.startswith("._")):
-                os.unlink(f + ".zip")
-                raise RuntimeError("ditto did not store the access list")
+        with tarfile.open(os.path.join(inner, "a.tar")) as t:
+            double = next((t.extractfile(m).read() for m in t.getmembers()
+                           if m.isfile() and os.path.basename(m.name) == "._" + os.path.basename(app)), b"")
+        if b"com.apple.acl.text" not in double:
+            raise RuntimeError("tar did not store the access list")
+        _zip(src, f + ".zip")
+        with zipfile.ZipFile(f + ".zip", "a") as z:
+            z.writestr("__MACOSX/._" + os.path.basename(app), double)
     elif case.startswith("tar") and not case.endswith("-in-zip"):
         comp = case[4:]
         _tar(src, f + ".tar" + ("." + comp if comp else ""), "w:" + comp)
