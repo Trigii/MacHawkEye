@@ -163,6 +163,17 @@ _NO_GAIN = (" It runs as the current user and holds nothing beyond code executio
             "not an escalation unless a more privileged process runs it.")
 
 
+_TCC_REQUEST_ENTS = ("com.apple.security.device.camera", "com.apple.security.device.audio-input",
+                     "com.apple.security.device.microphone", "com.apple.security.personal-information.")
+
+
+def _unknown_tcc_grants(f) -> bool:
+    """The program asks for camera, microphone or personal data and the user's TCC database was not read."""
+    ents = f.get("entitlements") or {}
+    unread = set(f.get("tcc_unread") or ()) - {"system"}  # these grants live in the user's database
+    return bool(unread) and any(k.startswith(_TCC_REQUEST_ENTS) and entitlement_truthy(ents, k) for k in ents)
+
+
 def _escalation_score(f, source: str = "") -> int:
     """Prize score counting only capabilities that cross a privilege boundary.
 
@@ -227,6 +238,9 @@ def r_dylib_hijack(f):
         else:
             sev = _sev_from_prize(esc)
             note = "" if esc else _NO_GAIN
+            if not esc and _unknown_tcc_grants(f):
+                sev, note = "medium", (" It asks for camera, microphone or personal data and the TCC database could "
+                                       "not be read: if the user granted that, the planted dylib gets it too.")
         lv = "library validation is off (%s)" % ", ".join(f["lib_validation_off_reasons"])
     else:
         # LV on: a planted unsigned dylib is rejected. Still worth noting for DoS / team-signed tricks.

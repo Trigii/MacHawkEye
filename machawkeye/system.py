@@ -365,12 +365,13 @@ def _ro_connect(path: str) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True, timeout=2)
 
 
-def read_tcc(dbs: List[Tuple[str, str]], warnings: List[str]) -> List[Dict[str, Any]]:
+def read_tcc(dbs: List[Tuple[str, str]], warnings: List[str],
+             unread: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Rows of every TCC database; ``unread`` collects the scopes that exist but cannot be read."""
     rows: List[Dict[str, Any]] = []
     for path, scope in dbs:
-        if not os.path.exists(path):
-            continue
         try:
+            os.stat(path)  # without Full Disk Access even this is refused, and exists() would say "missing"
             con = _ro_connect(path)
             cols = {r[1] for r in con.execute("PRAGMA table_info(access)")}
             if not cols:
@@ -382,7 +383,11 @@ def read_tcc(dbs: List[Tuple[str, str]], warnings: List[str]) -> List[Dict[str, 
                 rows.append({"service": service, "client": client, "client_type": int(ctype or 0),
                              "auth_value": int(auth or 0), "indirect": indirect or "", "db": scope})
             con.close()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except (sqlite3.Error, OSError) as exc:
+            if unread is not None:
+                unread.append(scope)
             warnings.append("TCC %s db not readable (%s). Give the terminal Full Disk Access "
                             "or pass a readable copy with --tcc-db." % (scope, exc))
     return rows
@@ -610,6 +615,7 @@ class SystemContext:
     processes: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     tcc_rows: List[Dict[str, Any]] = field(default_factory=list)
     tcc: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    tcc_unread: List[str] = field(default_factory=list)  # scopes whose grants are unknown
     auth_rules: List[Dict[str, Any]] = field(default_factory=list)
     launchd: List[Dict[str, Any]] = field(default_factory=list)
     trust_cache: Dict[str, int] = field(default_factory=dict)
