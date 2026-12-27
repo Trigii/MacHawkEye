@@ -1947,6 +1947,7 @@ class RulesUnitTest(unittest.TestCase):
         def sev_for(**over):
             f = {"path": "/A.app/Contents/MacOS/A", "writable": True, "writable_reason": "file writable",
                  "prize_score": 70, "tcc_grants": [], "signed": True, "adhoc": False,
+                 "prizes": [{"weight": 70, "cap": "TCC Camera", "source": "tcc-db", "key": "c"}],
                  "lib_validation_off": False, "get_task_allow": False, "dyld_env_allowed": False,
                  "is_apple": False, "owner": "tris", "mode": "0755"}
             f.update(over)
@@ -1961,6 +1962,27 @@ class RulesUnitTest(unittest.TestCase):
         self.assertEqual(sev_for(lib_validation_off=True), "high")
         # a path-based TCC grant survives the swap
         self.assertEqual(sev_for(tcc_grants=[{"client_type": 1}]), "high")
+        # a debugger extension in your own home folder holds nothing you lack
+        dbg = [{"weight": 60, "cap": "debugger", "source": "entitlement", "key": "d"}]
+        self.assertEqual(sev_for(lib_validation_off=True, prizes=dbg), "low")
+        self.assertEqual(sev_for(lib_validation_off=True, prizes=dbg, run_as_root=True), "critical")
+
+    def test_dylib_severity_follows_the_prize(self):
+        def sev(rule, weight, cap, source="entitlement", **over):
+            f = {"path": "/x", "lib_validation_off": True, "lib_validation_off_reasons": ["r"], "is_apple": False,
+                 "prizes": [{"weight": weight, "cap": cap, "source": source, "key": "k"}],
+                 "dylibs": [{"hijackable": True, "relative": True, "raw": "@rpath/a.dylib", "resolved": "/a.dylib"}]}
+            f.update(over)
+            return [x.severity for x in rule(f)]
+        hijack, relocate = rules.r_dylib_hijack, rules.r_relocation
+        self.assertEqual(sev(hijack, 60, "debugger"), ["low"])
+        self.assertEqual(sev(hijack, 60, "debugger", run_as_root=True), ["critical"])
+        self.assertEqual(sev(hijack, 60, "TCC Camera"), ["high"])
+        self.assertEqual(sev(hijack, 90, "TCC Full Disk Access"), ["critical"])
+        self.assertEqual(sev(relocate, 60, "debugger"), [])
+        self.assertEqual(sev(relocate, 45, "x"), ["medium"])
+        self.assertEqual(sev(relocate, 90, "x"), ["critical"])
+        self.assertEqual(sev(relocate, 90, "TCC Full Disk Access", source="tcc-db(user)"), [])
 
     def test_injection_severity_tracks_privilege_boundary(self):
         # injecting into a debuggable binary you run as yourself gains nothing you don't have;

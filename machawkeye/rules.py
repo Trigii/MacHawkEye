@@ -62,6 +62,7 @@ def rule(rule_id: str, description: str):
 # Derived facts
 # --------------------------------------------------------------------------
 def _sev_from_prize(p: int, floor: str = "low") -> str:
+    """Severity for a prize score, never below ``floor`` (it is a minimum, not a cap)."""
     if p >= 85:
         s = "critical"
     elif p >= 60:
@@ -158,16 +159,22 @@ def _prize_summary(f, n=4) -> str:
 # themselves: being able to debug/JIT a process in your own session is not an escalation. They only
 # become a prize when the binary runs with privilege (root/suid/daemon), which adds its own prize.
 _SELF_ONLY_CAPS = {"debugger", "debugger (private)", "jit", "allow-unsigned"}
+_NO_GAIN = (" It runs as the current user and holds nothing beyond code execution you already have, so this is "
+            "not an escalation unless a more privileged process runs it.")
 
 
-def _escalation_score(f) -> int:
+def _escalation_score(f, source: str = "") -> int:
     """Prize score counting only capabilities that cross a privilege boundary.
+
+    ``source`` keeps only the prizes that come from there ("entitlement": what a copy of the
+    binary still has).
 
     Injecting into a binary gains you whatever that binary can do. If its only 'prize' is that it is
     debuggable/JIT-capable and it runs as you, injecting yields code execution you already have, so
     it is not an escalation. ``run_as_root``/``suid`` add a real prize, so privileged targets keep a
     high score."""
-    ps = [p for p in (f.get("prizes") or []) if p.get("cap") not in _SELF_ONLY_CAPS]
+    ps = [p for p in (f.get("prizes") or []) if p.get("cap") not in _SELF_ONLY_CAPS
+          and (not source or p.get("source") == source)]
     if not ps:
         return 0
     ws = sorted((p["weight"] for p in ps), reverse=True)
@@ -193,9 +200,7 @@ def r_dyld_insert(f):
         # add a real prize that keeps the escalation score (and severity) high.
         esc = _escalation_score(f)
         dead_end = esc == 0 and not (f.get("run_as_root") or f.get("suid"))
-        note = ("" if not dead_end else " This binary runs as the current user and exposes no "
-                "capability beyond code execution you already have, so injection is not an escalation "
-                "unless a more privileged process runs it.")
+        note = _NO_GAIN if dead_end else ""
         yield Finding(
             "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f),
             _sev_from_prize(esc), "injection",
@@ -214,18 +219,22 @@ def r_dylib_hijack(f):
     hij = [d for d in f.get("dylibs") or [] if d.get("hijackable")]
     if not hij:
         return
-    p = f["prize_score"]
+    note = " The binary runs as root, so a planted dylib gives root." if f.get("run_as_root") else ""
     if f["lib_validation_off"]:
-        sev = _sev_from_prize(p, "critical") if p >= 30 else "medium"
+        esc = _escalation_score(f)
+        if f.get("run_as_root") or f.get("suid"):
+            sev = "critical"
+        else:
+            sev = _sev_from_prize(esc)
+            note = "" if esc else _NO_GAIN
         lv = "library validation is off (%s)" % ", ".join(f["lib_validation_off_reasons"])
     else:
         # LV on: a planted unsigned dylib is rejected. Still worth noting for DoS / team-signed tricks.
         sev, lv = "low", "library validation ON: a planted dylib must be signed by the same team/Apple"
-    root_note = " The binary runs as root, so a planted dylib gives root." if f.get("run_as_root") else ""
     yield Finding(
         "INJ-DYLIB-HIJACK", "Dylib hijack (%d hijackable) -> %s" % (len(hij), _prize_summary(f)), sev, "injection",
         "A dylib this binary loads lives in (or is searched first in) a location the user can write; %s.%s"
-        % (lv, root_note),
+        % (lv, note),
         {"dylibs": hij[:10], "library_validation": f["lib_validation_off_reasons"]},
         "Build a dylib exporting the same symbols (or re-export the original with -reexport_library), "
         "drop it at: %s, then start '%s' (or wait for launchd)." % (hij[0]["resolved"], f["path"]),
@@ -237,11 +246,12 @@ def r_relocation(f):
     if not f["lib_validation_off"] or f.get("has_launch_constraints"):
         return
     rel = [d for d in f.get("dylibs") or [] if d.get("relative") and d.get("status") != "shared_cache"]
-    if not rel or f["ent_prize_score"] < 40 or f.get("suid"):
+    esc = _escalation_score(f, "entitlement")  # a copy keeps the entitlements, not the TCC grants or root
+    if not rel or esc < 40 or f.get("suid"):
         return
     yield Finding(
         "INJ-RELOCATE-HIJACK", "Copy & hijack relative dylib -> " + _prize_summary(f),
-        _sev_from_prize(f["ent_prize_score"], "high"), "injection",
+        _sev_from_prize(esc), "injection",
         "The binary loads dylibs relative to its own location (@executable_path/@loader_path/@rpath), has no "
         "launch constraints and no library validation. Entitlements travel with the code signature, so a copy "
         "placed in a user-writable directory next to a malicious dylib keeps its entitlements.",
@@ -273,7 +283,7 @@ def r_task_port(f):
         # debuggable user binary that runs as you is not a privilege gain.
         esc = _escalation_score(f)
         sev = "low" if (f.get("platform_binary") or (esc == 0 and not (f.get("run_as_root") or f.get("suid")))) \
-            else _sev_from_prize(esc, "high")
+            else _sev_from_prize(esc)
         yield Finding(
             "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f)
             + (" (platform binary: likely restricted port)" if f.get("platform_binary") else ""),
@@ -306,8 +316,7 @@ def r_electron(f):
         vectors.append("fuse wire not found (old Electron: ELECTRON_RUN_AS_NODE / --inspect likely work)")
     if not vectors:
         return
-    p = max(f["prize_score"], 0)
-    sev = _sev_from_prize(p, "high") if p >= 35 else "medium"
+    sev = _sev_from_prize(_escalation_score(f), "medium")  # apps like these collect TCC grants later on
     yield Finding(
         "INJ-ELECTRON", "Electron code injection -> " + _prize_summary(f), sev, "injection",
         "Electron app whose fuses allow running attacker JavaScript inside the app process, inheriting its "
@@ -482,6 +491,8 @@ def r_writable_binary(f):
                               or f.get("dyld_env_allowed") or not f.get("signed") or f.get("adhoc"))
             if tcc_path:
                 sev, note = "high", " Path-based TCC grant found: it survives a binary swap."
+            elif not _escalation_score(f):
+                sev, note = "low", _NO_GAIN
             elif injectable:
                 sev, note = "high", (" No hardened runtime / library validation: a payload can be "
                                      "injected at the next launch.")
