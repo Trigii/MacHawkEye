@@ -25,7 +25,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import (cli, codescan, correlate, db, diff, fstrace, macho, patterns, pkgscan, precedents,  # noqa: E402
+from machawkeye import (bounty, cli, codescan, correlate, db, diff, flags, fstrace, gkbench, knowledge,  # noqa: E402
+                        macho, patterns, pkgscan, precedents,
                         queries, report, rules, system, verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
@@ -1995,6 +1996,136 @@ class PkgScanTest(unittest.TestCase):
             self.assertEqual(cli.main(["pkg", self.tmp]), 0)
         self.assertIn("2 package(s), 2 script(s), 2 issue(s)", out.getvalue())
         self.assertEqual(out.getvalue().count("cp a /tmp/fixed"), 1)  # repeated script shown once
+
+
+class TargetFlagTest(unittest.TestCase):
+    CLEAN = {"user": "default", "system": "default"}
+
+    def test_parse(self):
+        self.assertEqual(flags.parse_tcc_flag("User: default\nSystem: modified\n"),
+                         {"user": "default", "system": "modified"})
+        self.assertEqual(flags.parse_tcc_flag("tccutil: Usage: tccutil reset SERVICE"), {})
+
+    def test_only_an_unexplained_change_is_proof(self):
+        user, system_db = dict(self.CLEAN, user="modified"), dict(self.CLEAN, system="modified")
+        self.assertEqual(flags.judge(self.CLEAN, user, False, True)["proven"], ["user"])
+        self.assertEqual(flags.judge(self.CLEAN, user, True, True)["proven"], [])    # the terminal could already do it
+        self.assertEqual(flags.judge(self.CLEAN, system_db, True, True)["proven"], ["system"])  # SIP protects this one
+        self.assertEqual(flags.judge(self.CLEAN, system_db, False, False)["proven"], [])
+        self.assertEqual(flags.judge(user, user, False, True)["proven"], [])         # it was modified before the test
+        self.assertEqual(flags.judge(self.CLEAN, self.CLEAN, False, True)["proven"], [])
+
+    def test_poc_runs_between_two_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            mark = os.path.join(d, "done")
+            check = lambda: dict(self.CLEAN, system="modified") if os.path.exists(mark) else dict(self.CLEAN)  # noqa: E731
+            with mock.patch.object(flags, "has_full_disk_access", return_value=False), \
+                    mock.patch.object(flags, "sip_enabled", return_value=True):
+                res = flags.run_poc("touch '%s'; echo hello" % mark, check=check)
+                self.assertEqual((res["proven"], res["exit"], res["output"]), (["system"], 0, "hello\n"))
+                res = flags.run_poc("true", settle=0, check=lambda: dict(self.CLEAN))
+                self.assertEqual(res["proven"], [])
+                # without the flag nothing is run
+                self.assertFalse(flags.run_poc("touch '%s2'" % mark, check=dict)["ran"])
+                self.assertFalse(os.path.exists(mark + "2"))
+
+    def test_crash_report(self):
+        value, address = 0x1122334455667788, 0x0000AABBCCDDEEF0
+        t = {"value": value, "address": address}
+
+        def crash(x3=0, far=0, pc=0x1000):
+            state = {"x": [{"value": 0}] * 3 + [{"value": x3}], "pc": {"value": pc}, "far": {"value": far},
+                     "flavor": "ARM_THREAD_STATE64"}
+            body = {"procPath": "/usr/libexec/x", "faultingThread": 1, "threads": [{}, {"threadState": state}]}
+            with tempfile.NamedTemporaryFile("w", suffix=".ips", delete=False) as fh:
+                fh.write('{"app_name":"x"}\n' + json.dumps(body, indent=1))
+            self.addCleanup(os.unlink, fh.name)
+            return flags.crash_level(flags.read_crash(fh.name)["registers"], t)["level"]
+        self.assertEqual(crash(), "none")
+        self.assertEqual(crash(x3=value), "register")
+        self.assertEqual(crash(x3=value & 0xFFFFFFFFFFFF), "partial")
+        self.assertEqual(crash(x3=value & 0xFFFFFFFF), "none")
+        self.assertEqual(crash(far=address), "access")
+        self.assertEqual(crash(far=value), "none")
+        self.assertEqual(crash(pc=address), "code")
+
+    def test_every_bucket_has_a_reward(self):
+        self.assertEqual(set(bounty.REWARDS), set(knowledge.BOUNTY))
+        self.assertIn("$5,000", bounty.label({"bounty": knowledge.BOUNTY["tcc"]})["reward"])
+        self.assertIsNone(bounty.label({"bounty": ""}))
+
+
+class GatekeeperBenchTest(unittest.TestCase):
+    """The logic with a fake unarchiver and fake marks; CI on macOS runs the real thing."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dir = os.path.join(self.tmp, "bench")
+        self.cases = ["zip", "zip-in-zip", "zip-no-folders", "zip-link", "zip-no-plist", "tar-gz-in-zip"]
+        self.manifest = gkbench.build(self.dir, self.cases)
+        self.marked = set()
+
+    def marks(self, path):
+        return [gkbench.QUARANTINE] if path in self.marked else []
+
+    def opener(self, keep):
+        def fn(path, timeout=0):
+            folder = os.path.dirname(path)
+            before = set(gkbench._tree(folder))
+            shutil.unpack_archive(path, folder)
+            if keep and path in self.marked:
+                self.marked |= {os.path.join(folder, r) for r in set(gkbench._tree(folder)) - before if keep(r)}
+            return {"folder": folder, "volume": False}
+        return fn
+
+    def run_bench(self, keep, launcher=None):
+        self.marked.clear()
+        with mock.patch.object(gkbench, "open_like_user", self.opener(keep)):
+            res = gkbench.run(self.dir, bool(launcher), marker_fn=self.marked.add, marks=self.marks, launcher=launcher)
+        return res, {r["case"]: r["verdict"] for r in res["results"]}
+
+    def test_marks(self):
+        res, got = self.run_bench(lambda rel: True)
+        self.assertTrue(res["controls"]["marks_ok"])
+        self.assertEqual(got, {c: "ok" for c in self.cases})
+        res2, got = self.run_bench(lambda rel: not rel.endswith("MHE-zip.app"))
+        self.assertEqual(got, dict({c: "ok" for c in self.cases}, zip="lead"))
+        self.assertEqual(gkbench.compare(res, res2), ["zip: kept/ok -> partial/lead"])
+        # the inner archive loses the mark, and so does what comes out of it
+        _, got = self.run_bench(lambda rel: not rel.endswith((".zip", ".gz")))
+        self.assertEqual(sorted(c for c, v in got.items() if v == "lead"), ["tar-gz-in-zip", "zip-in-zip"])
+
+    def test_launch_needs_working_controls(self):
+        good = lambda app, marker: app not in self.marked  # noqa: E731
+        _, got = self.run_bench(lambda rel: True, good)
+        self.assertEqual(set(got.values()), {"ok"})
+        _, got = self.run_bench(None, good)
+        self.assertEqual(set(got.values()), {"bypass"})
+        for broken in (lambda app, marker: True, lambda app, marker: False):  # Gatekeeper off, or no app can start
+            _, got = self.run_bench(lambda rel: True, broken)
+            self.assertEqual(set(got.values()), {"invalid"})
+
+    def test_app_only_writes_its_marker(self):
+        marker = os.path.join(self.tmp, "it's a marker")
+        app = gkbench.make_app(self.tmp, "x", marker)
+        subprocess.run([os.path.join(app, "Contents", "MacOS", "run")], check=True)
+        self.assertTrue(os.path.exists(marker))
+
+    def test_build_never_empties_a_foreign_folder(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        open(os.path.join(other, "keep"), "w").close()
+        with self.assertRaises(ValueError):
+            gkbench.build(other)
+        self.assertEqual(os.listdir(other), ["keep"])
+        gkbench.build(self.dir, ["zip"])  # its own folder is rebuilt
+        self.assertEqual(list(gkbench.load(self.dir)["cases"]), ["zip"])
+
+    def test_handler_command(self):
+        res = gkbench.run(self.dir, handler="unzip -q {in} -d {out}" if shutil.which("unzip") else
+                          "python3 -m zipfile -e {in} {out}", cases=["zip"], marker_fn=self.marked.add, marks=self.marks)
+        self.assertEqual([r["verdict"] for r in res["results"]], ["lead"])
 
 
 class RulesUnitTest(unittest.TestCase):

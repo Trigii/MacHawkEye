@@ -35,7 +35,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import fstrace, rules, system, views
+from . import bounty, flags, fstrace, rules, system, views
 from .analyzer import analyze_file
 from .bundles import bundle_info
 from .knowledge import entitlement_truthy
@@ -801,6 +801,22 @@ def check_fs_activity(ctx: Ctx) -> None:
                     "no predictable, non-existing temp path to plant")
 
 
+def check_tcc_flag(ctx: Ctx) -> None:
+    """TCC findings: run the user's proof of concept between two checks of Apple's TCC Target Flag."""
+    poc = ctx.opts.get("poc")
+    if bounty.bucket(ctx.finding) != "tcc" and not poc:
+        return
+    title = "Proof of concept changes the TCC Target Flag"
+    if not poc or ctx.offline:
+        ctx.add("tcc_flag", title, MANUAL, "write a proof of concept that sets integrity_flag, then let verify run it",
+                commands=["machawkeye verify %d --poc '<command>'" % ctx.finding["id"]])
+        return
+    gid, gids = _principal_ids(ctx.who)
+    res = flags.run_poc(poc, _run_as(ctx.who.uid, gid, gids))
+    status = CONFIRMED if res["proven"] else WARN if res["changed"] or res["notes"] else MANUAL
+    ctx.add("tcc_flag", title, status, "; ".join(flags.describe(res)), dict(res, command=poc))
+
+
 def check_launchd_job(ctx: Ctx) -> None:
     if ctx.finding.get("binary_id"):
         return
@@ -879,6 +895,7 @@ def verify_finding(con, finding: Dict[str, Any], opts: Optional[Dict[str, Any]] 
         if ctx.finding.get("binary_id"):
             check_inheritance(ctx)
         check_fs_activity(ctx)
+        check_tcc_flag(ctx)
     check_environment(ctx)
 
     sev = original_severity(con, finding)
@@ -891,7 +908,7 @@ def verify_finding(con, finding: Dict[str, Any], opts: Optional[Dict[str, Any]] 
     # an *active* test (a probe / trace) actually exercised the behaviour; a confirmed
     # "repro" only means the static precondition (writable/hijackable file, permission state)
     # still holds live — the exploit has not been run.
-    active_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "probe_tmp") for c in ctx.checks)
+    active_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "probe_tmp", "tcc_flag") for c in ctx.checks)
     repro_ok = any(c.id in ("repro", "writable") and c.status == CONFIRMED for c in ctx.checks)
     if blocking:
         v.verdict, v.severity_after = REFUTED, "info"

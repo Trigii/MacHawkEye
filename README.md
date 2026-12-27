@@ -333,6 +333,42 @@ machawkeye pkg ./packages -s high          # a whole folder; scripts shipped in 
 
 The certificate in the package is read but not verified, and compiled programs inside `Scripts` are only listed.
 
+## Target Flags: proof for a report
+
+Apple pays the TCC row for a changed `integrity_flag` in a TCC database, and `tccutil flag check` shows it. MacHawkEye
+runs your proof of concept between two checks:
+
+```bash
+machawkeye flag                                   # state of both flags, and whether this terminal could change them
+machawkeye flag --poc './my_poc'                  # proven / not proven
+machawkeye verify -d mac.db 42 --poc './my_poc'   # the same, stored with the finding and its report draft
+machawkeye flag --crash ~/Library/Logs/DiagnosticReports/some.ips   # is the commpage target of this boot in a register?
+```
+
+A change does not count when something else explains it: the terminal has Full Disk Access (user database), SIP is off, or
+the flag was already modified. The flags are never reset for you: `tccutil flag reset` does it.
+
+Findings with `-v`, reports and drafts also show the reward row of each finding and the evidence Apple asks for.
+
+## Gatekeeper test bench
+
+`machawkeye gkbench` packs a harmless app (it only writes a marker file) in zip, tar, Apple Archive, disk image and
+package files, including the shapes of past bugs: links, access lists, long paths, missing folder entries.
+
+```bash
+machawkeye gkbench build                  # test files in ~/mhe-gkbench
+machawkeye gkbench run -o 27.3.json       # mark them as Safari does, open them, read the marks of what comes out
+machawkeye gkbench run --launch           # also open the apps. VM only: dialogs appear, and nobody must press Open
+machawkeye gkbench run --compare 27.3.json                      # what changed after an update
+machawkeye gkbench run --handler './client {in} {out}'          # another program or service that extracts archives
+machawkeye gkbench serve                  # the real thing: download the files with Safari...
+machawkeye gkbench check ~/Downloads --launch                   # ...open them, then check them
+```
+
+`lead` means that a mark is missing, `bypass` that an app ran without approval. Two control apps, one without the mark and
+one with it, tell whether the answers can be trusted: when they fail, the results say `invalid`. The full reward needs a
+file that Safari downloaded, so repeat any lead with `serve` and `check`.
+
 ## Trigger discovery
 
 `machawkeye triggers <binary>` answers "how do I make it run?" without knowing the binary. It looks at:

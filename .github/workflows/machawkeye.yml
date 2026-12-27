@@ -47,6 +47,14 @@ jobs:
           pkgbuild --nopayload --identifier com.example.t --scripts tests/pkgscripts t.pkg
           python -m machawkeye pkg t.pkg | tee pkg.txt
           grep -q "writes to the fixed path /tmp/mhe-example.log" pkg.txt
+      - name: Target Flags and the Gatekeeper bench on real macOS
+        if: runner.os == 'macOS'
+        run: |
+          sw_vers; spctl --status || true
+          python -m machawkeye flag || true
+          python -m machawkeye gkbench build
+          python -m machawkeye gkbench run --launch --timeout 20 -o gk.json
+          python -c "import json; d = json.load(open('gk.json')); print(d['controls']); assert d['controls']['marks_ok']"
       - name: Global exec watch (system processes are visible to ES on hosted runners)
         if: runner.os == 'macOS'
         continue-on-error: true

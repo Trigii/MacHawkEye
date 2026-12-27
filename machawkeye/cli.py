@@ -9,7 +9,7 @@ import sys
 from dataclasses import asdict
 from typing import Any, Dict, List
 
-from . import __version__, db, queries, report, rules, ui, views
+from . import bounty, __version__, db, queries, report, rules, ui, views
 from .rules import SEVERITY_ORDER
 
 DEFAULT_DB = os.environ.get("MACHAWKEYE_DB", "machawkeye.db")
@@ -54,6 +54,9 @@ def print_findings(rows: List[Dict[str, Any]], verbose: bool = False) -> None:
                 for line in f["hint"].splitlines():
                     print("         " + ui.c("$ " + line, "32"))
             print("         " + ui.dim(f.get("bounty", "")))
+            lab = bounty.label(f)
+            if lab:
+                print("         " + ui.dim("reward: " + lab["reward"]))
             print()
 
 
@@ -400,6 +403,103 @@ def cmd_report(a) -> int:
     return 0
 
 
+def cmd_flag(a) -> int:
+    from . import flags
+    if a.crash:
+        targets = flags.commpage_targets()
+        if a.target:
+            targets = {"value": int(a.target[0], 16), "address": int(a.target[1], 16)}
+        if not targets:
+            sys.exit("this system has no commpage flag: pass --target VALUE ADDRESS")
+        try:
+            crash = flags.read_crash(a.crash)
+        except (OSError, ValueError) as exc:
+            sys.exit(str(exc))
+        res = flags.crash_level(crash["registers"], targets)
+        print(json.dumps(dict(res, process=crash["process"], time=crash["time"]), indent=2) if a.json else
+              "%s: %s" % (res["level"], res["detail"]))
+        return 0 if res["level"] != "none" else 1
+    if a.poc:
+        res = flags.run_poc(a.poc)
+        print(json.dumps(res, indent=2) if a.json else "\n".join(flags.describe(res)))
+        return 0 if res["proven"] else 1
+    state = flags.tcc_flag()
+    if a.json:
+        print(json.dumps({"tcc": state, "full_disk_access": flags.has_full_disk_access()}, indent=2))
+    elif state:
+        for name, value in state.items():
+            print("%s TCC flag: %s" % (name, value))
+        if flags.has_full_disk_access():
+            print("this terminal has Full Disk Access: a change of the user flag from here proves nothing")
+    else:
+        print("this system has no `tccutil flag check`")
+    return 0 if state else 1
+
+
+def print_bench(res) -> None:
+    ctl = res["controls"]
+    print(ui.bold("%s %s" % (res["os"].get("version", ""), res["os"].get("build", ""))) + "  " + res["handler"])
+    if not ctl["marks_ok"]:
+        print("  INVALID: the control apps did not show the expected marks")
+    if ctl["launch_ok"] is False:
+        print("  INVALID launches: unmarked control %s, marked control %s"
+              % tuple("ran" if ctl[k]["ran"] else "did not run" for k in ("unmarked", "marked")))
+    for r in res["results"]:
+        extra = "" if r.get("ran") is None else ", ran" if r["ran"] else ", did not run"
+        print("  %-11s %-16s marks %s%s  %s" % (r["verdict"].upper(), r["case"], r.get("marks", "-"), extra, ui.dim(r["what"])))
+        if r.get("missing"):
+            print("      without the mark: " + ", ".join(r["missing"][:6]))
+        for s in r.get("steps") or []:
+            if not s["marked"]:
+                print("      inner archive without the mark: " + s["file"])
+    for case, why in res["skipped"].items():
+        print("  %-11s %-16s %s" % ("SKIPPED", case, why))
+
+
+def cmd_gkbench(a) -> int:
+    from . import gkbench, system
+    try:
+        if a.action == "build":
+            m = gkbench.build(a.dir, a.case)
+            print("%d test files in %s" % (len(m["cases"]), os.path.join(m["folder"], "corpus")))
+            for case, why in m["skipped"].items():
+                print("  skipped %s: %s" % (case, why))
+            return 0
+        if not system.IS_MACOS:
+            sys.exit("gkbench %s needs macOS" % a.action)
+        if a.action == "serve":
+            srv = gkbench.server(a.dir, a.port)
+            print("Open http://127.0.0.1:%d/ in Safari and download the files. Then: machawkeye gkbench check "
+                  "~/Downloads --launch" % srv.server_address[1])
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                srv.server_close()
+            return 0
+        if a.action == "check":
+            res = gkbench.check(a.where or "~/Downloads", a.dir, a.launch)
+        else:
+            res = gkbench.run(a.dir, a.launch, a.handler or "", a.timeout, a.case,
+                              log=lambda s: print(ui.dim("[*] " + s), file=sys.stderr))
+        old = None
+        if a.compare:
+            with open(a.compare) as fh:
+                old = json.load(fh)
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))
+    if a.output:
+        with open(a.output, "w") as fh:
+            json.dump(res, fh, indent=2)
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print_bench(res)
+    if old:
+        for line in gkbench.compare(old, res) or ["no case changed"]:
+            print("changed: " + line if ":" in line else line)
+    return 0
+
+
 def cmd_verify(a) -> int:
     from . import verify
     con = _open(a.db)
@@ -418,7 +518,8 @@ def cmd_verify(a) -> int:
         return 1
     if a.probe_tmp and not a.trace:
         a.trace = 30
-    opts = {"probe": a.probe, "trace": a.trace, "trigger_cmd": a.trigger_cmd, "probe_tmp": a.probe_tmp}
+    opts = {"probe": a.probe, "trace": a.trace, "trigger_cmd": a.trigger_cmd, "probe_tmp": a.probe_tmp,
+            "poc": a.poc}
     out = []
     for f in targets:
         v = verify.verify_finding(con, f, opts)
@@ -819,9 +920,34 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--probe-tmp", action="store_true",
                    help="during --trace, plant canary symlinks / decoy dirs on predictable non-existing temp paths "
                         "and check whether the target follows them (cleaned up after; use a VM snapshot)")
+    s.add_argument("--poc", metavar="COMMAND",
+                   help="run your proof of concept as the attacker user and check whether it changed Apple's TCC flag")
     s.add_argument("--no-save", action="store_true", help="do not store results / adjust severities")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("flag", help="Apple's Target Flags: check that a proof of concept proves what it claims")
+    s.add_argument("--poc", metavar="COMMAND", help="run this command between two checks of the TCC flag")
+    s.add_argument("--crash", metavar="FILE.ips", help="look for the commpage target of this boot in a crash report")
+    s.add_argument("--target", nargs=2, metavar=("VALUE", "ADDRESS"), help="target in hex, for a crash of another boot")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_flag)
+
+    s = sub.add_parser("gkbench", help="Gatekeeper test bench: harmless apps in many containers (use a VM)")
+    s.add_argument("action", choices=["build", "run", "serve", "check"])
+    s.add_argument("where", nargs="?", help="check: folder with the opened downloads (default ~/Downloads)")
+    s.add_argument("--dir", default="~/mhe-gkbench", help="folder for the test files (default %(default)s)")
+    s.add_argument("--case", action="append", help="only this case (repeatable)")
+    s.add_argument("--launch", action="store_true",
+                   help="also open the apps to see whether they run. Shows Gatekeeper dialogs: never press Open")
+    s.add_argument("--handler", metavar="COMMAND",
+                   help="open the archives with this command instead; {in} is the archive and {out} its folder")
+    s.add_argument("--timeout", type=float, default=30, help="seconds to wait for each archive")
+    s.add_argument("--port", type=int, default=8765, help="serve: local port")
+    s.add_argument("--compare", metavar="OLD.json", help="list the cases that differ from an earlier run")
+    s.add_argument("-o", "--output", help="save the result as JSON")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_gkbench)
 
     s = sub.add_parser("auto", help="autonomous hunt: scan + correlate attack paths + (optionally) verify them live")
     s.add_argument("roots", nargs="*", help="paths to scan (default: system locations)")
