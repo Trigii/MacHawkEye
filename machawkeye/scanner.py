@@ -215,7 +215,7 @@ def collect_context(opts: ScanOptions, progress: Progress) -> system.SystemConte
         ctx.processes = system.running_processes()
         progress.log("running processes: %d unique executables" % len(ctx.processes))
     dbs = [(p, "custom") for p in opts.tcc_dbs] or system.default_tcc_dbs(opts.sysroot)
-    ctx.tcc_rows = system.read_tcc(dbs, ctx.warnings)
+    ctx.tcc_rows = system.read_tcc(dbs, ctx.warnings, ctx.tcc_unread)
     ctx.tcc = system.tcc_granted(ctx.tcc_rows)
     progress.log("TCC: %d rows, %d clients with grants" % (len(ctx.tcc_rows), len(ctx.tcc)))
     ctx.auth_rules = system.read_auth_db(opts.auth_db or system.rooted(opts.sysroot, "/var/db/auth.db"),
@@ -279,6 +279,7 @@ def enrich(f: Dict[str, Any], ctx: system.SystemContext, jobs_by_prog: Dict[str,
         grants.extend(ctx.tcc.get(cid, []))
     grants.extend(g for g in ctx.tcc.get(path, []) + ctx.tcc.get(real, []) if g.get("client_type") == 1)
     f["tcc_grants"] = grants
+    f["tcc_unread"] = list(ctx.tcc_unread)
     tc = [ctx.trust_cache[h] for h in f.get("cdhashes") or [] if h in ctx.trust_cache]
     f["in_trust_cache"] = bool(tc)
     f["trust_cache_category"] = tc[0] if tc else None

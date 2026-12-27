@@ -1649,6 +1649,18 @@ class RulesUnitTest(unittest.TestCase):
         self.assertEqual(sev_for(lib_validation_off=True, prizes=dbg), "low")
         self.assertEqual(sev_for(lib_validation_off=True, prizes=dbg, run_as_root=True), "critical")
 
+    def test_unreadable_tcc_is_not_reported_as_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "TCC.db")
+            with open(bad, "w") as fh:
+                fh.write("not a database")
+            warnings, unread = [], []
+            self.assertEqual(system.read_tcc([(bad, "user"), (d + "/none.db", "system")], warnings, unread), [])
+            self.assertEqual((unread, len(warnings)), (["user"], 1))
+            with mock.patch("machawkeye.system.os.stat", side_effect=PermissionError(1, "Operation not permitted")):
+                system.read_tcc([(bad, "user")], warnings, unread)
+            self.assertEqual(unread, ["user", "user"])
+
     def test_dylib_severity_follows_the_prize(self):
         def sev(rule, weight, cap, source="entitlement", **over):
             f = {"path": "/x", "lib_validation_off": True, "lib_validation_off_reasons": ["r"], "is_apple": False,
@@ -1661,6 +1673,11 @@ class RulesUnitTest(unittest.TestCase):
         self.assertEqual(sev(hijack, 60, "debugger", run_as_root=True), ["critical"])
         self.assertEqual(sev(hijack, 60, "TCC Camera"), ["high"])
         self.assertEqual(sev(hijack, 90, "TCC Full Disk Access"), ["critical"])
+        # grants unknown: an app that asks for the microphone may hold one we could not see
+        mic = {"entitlements": {"com.apple.security.device.audio-input": True}}
+        self.assertEqual(sev(hijack, 60, "debugger", tcc_unread=["user", "system"], **mic), ["medium"])
+        self.assertEqual(sev(hijack, 60, "debugger", tcc_unread=["system"], **mic), ["low"])
+        self.assertEqual(sev(hijack, 60, "debugger", tcc_unread=["user"]), ["low"])
         self.assertEqual(sev(relocate, 60, "debugger"), [])
         self.assertEqual(sev(relocate, 45, "x"), ["medium"])
         self.assertEqual(sev(relocate, 90, "x"), ["critical"])
