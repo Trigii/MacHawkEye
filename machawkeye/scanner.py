@@ -59,6 +59,7 @@ HOME_EXCLUDES = ["Library/CloudStorage", "Library/Mobile Documents", "Library/Ca
 # --system-only roots: where the OS, apps, daemons and helpers live
 SYSTEM_ROOTS = ["/Applications", "/System/Applications", "/System/Library", "/System/Cryptexes", "/Library", "/usr",
                 "/bin", "/sbin", "/opt", "/private/etc", "/private/var/db/com.apple.xpc.roleaccountd.staging"]
+CRYPTEXES = ("/System/Cryptexes/App", "/System/Cryptexes/OS")
 SF_DATALESS = 0x40000000   # macOS: file content lives in the cloud (reading it triggers a download)
 
 
@@ -306,6 +307,9 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
         opts.roots = [r for r in roots if os.path.isdir(r)]
     elif offline and opts.roots == ["/"]:
         opts.roots = [opts.sysroot]
+    if full:  # Safari and WebKit live behind symlinks that the walk does not follow
+        cryptexes = [system.rooted(opts.sysroot, c) for c in CRYPTEXES]
+        opts.roots = list(opts.roots) + [c for c in cryptexes if os.path.isdir(c) and c not in opts.roots]
     excludes = list(opts.excludes)
     if not opts.include_home_noise:
         excludes += home_excludes(opts.sysroot)
@@ -333,6 +337,7 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
                 ft = macho.sniff(p)
                 if ft is not None:
                     targets[p] = ft
+                    known.add(os.path.realpath(p))
     progress.log("discovery done in %s: %d files, %d Mach-O targets, %d scripts, %d dirs pruned%s"
                  % (_fmt_dur(time.time() - progress.phase_start), dstats.get("files", 0), len(targets), len(scripts),
                     dstats.get("pruned", 0), (", %d cloud-only files not downloaded" % dstats["skipped_cloud"])

@@ -780,8 +780,9 @@ ENV_NAME_RE = re.compile(rb"(?<![^\x00])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:DIR|DIR
                          rb"PLUGINS?|CONFIG|DYLIB|LIBRARY|LIBRARIES|COMMAND|CMD|SHELL|EDITOR|OUTPUT)(?=\x00)")
 PLUGIN_RE = re.compile(rb"Plug-?[Ii]ns?(?=[/\x00])")
 # a folder, not a message that mentions plug-ins
-PLUGIN_DIR_RE = re.compile(r"/?Plug-?[Ii]ns/?|(?=.*/)[^:,;=!?\"'<>()|]*")
-ASKS_ROOT_RE = re.compile(rb"(?:must|needs?|requires?|only)\b[^\x00]{0,40}\b(?:root|super-?user|sudo)\b", re.I)
+PLUGIN_DIR_RE = re.compile(r"/?(?:[A-Z][\w-]*)?Plug-?[Ii]ns/?|(?=.*/)[^:,;=!?\"'<>()|]*")
+# "tool must be run as root", but not "tool diagnose must be run as root": there only one command needs it
+ASKS_ROOT_RE = re.compile(rb"(?<![^\x00])(?:[^\x00:]{1,40}: )?(?:this [\w-]+ |\S+ )?(?:must|needs?|requires?)\b[^\x00]{0,40}\b(?:root|super-?user|sudo)\b", re.I)
 REQUIREMENT_RE = re.compile(rb"\banchor (?:apple|trusted)\b")
 
 

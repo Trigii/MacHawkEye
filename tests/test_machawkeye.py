@@ -1744,12 +1744,19 @@ class PatternRulesTest(unittest.TestCase):
             jobs = "/Applications/Tunnel.app/Contents/Library/LaunchDaemons/"  # a job inside an app: second pass
             for i, program in enumerate(("/usr/alias/tccdeputyd", "/usr/alias/tccdeputyd", "/usr/libexec/tccdeputyd")):
                 fakesys.plist(root, jobs + "j%d.plist" % i, {"Label": "j%d" % i, "ProgramArguments": [program]})
+            crypt = os.path.join(root, "System/Volumes/Preboot/Cryptexes/App/usr/libexec")  # as Safari is stored
+            os.makedirs(crypt)
+            shutil.copy(os.path.join(root, "usr/libexec/tccdeputyd"), os.path.join(crypt, "webd"))
+            os.makedirs(os.path.join(root, "System/Cryptexes"), exist_ok=True)
+            os.symlink("../Volumes/Preboot/Cryptexes/App", os.path.join(root, "System/Cryptexes/App"))
             out = os.path.join(root, "x.db")
-            scan(ScanOptions(roots=[root], sysroot=root, output=out, quiet=True, jobs=1))
+            scan(ScanOptions(roots=["/"], sysroot=root, output=out, quiet=True, jobs=1))
             con = db.connect(out)
             n = con.execute("SELECT count(*) FROM binaries WHERE path LIKE '%tccdeputyd'").fetchone()[0]
+            web = [r[0] for r in con.execute("SELECT path FROM binaries WHERE path LIKE '%webd'")]
             con.close()
             self.assertEqual(n, 1)
+            self.assertEqual(len(web), 1, web)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
@@ -1788,6 +1795,12 @@ class PatternRulesTest(unittest.TestCase):
             "DUMP_FILE", "NOT_A_THING", "xDUMP_DIR", "iLife/Plug-Ins", 'anchor apple and identifier "a"',
             "com.apple.quarantine", "Error: cannot load Plug-In a/b", "you must be root to run this"])).preferred
         self.assertTrue(s.asks_root)
+        for text, yes in (("tool: must be root", True), ("tool must be run as root", True),
+                          ("tool diagnose must run as root", False)):
+            self.assertEqual(bool(macho.ASKS_ROOT_RE.search(b"\0" + text.encode() + b"\0")), yes, text)
+        for text, yes in (("LoginPlugins", True), ("/Library/Audio/Plug-Ins/HAL", True), ("loadPlugIns", False),
+                          ("Loading Plug-Ins", False)):
+            self.assertEqual(bool(macho.PLUGIN_DIR_RE.fullmatch(text)), yes, text)
         self.assertEqual(s.env_strings, ["DUMP_FILE"])
         self.assertEqual(s.plugin_strings, ["iLife/Plug-Ins"])
         self.assertEqual(s.requirement_strings, ['anchor apple and identifier "a"'])
