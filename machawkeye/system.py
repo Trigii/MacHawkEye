@@ -354,8 +354,14 @@ def _homes(sysroot: str) -> List[str]:
     return [home]
 
 
+# macOS 27 moved the per-user database here, out of reach even with Full Disk Access (an offline
+# image or a Mac with SIP off can still read it)
+PROTECTED_TCC = "/private/var/containers/Data/ProtectedSystem/*/Data/Library/Application Support/com.apple.TCC/TCC.db"
+
+
 def default_tcc_dbs(sysroot: str = "/") -> List[Tuple[str, str]]:
     out = [(os.path.join(h, "Library/Application Support/com.apple.TCC/TCC.db"), "user") for h in _homes(sysroot)]
+    out += [(p, "user") for p in sorted(glob.glob(rooted(sysroot, PROTECTED_TCC)))]
     out.append((rooted(sysroot, "/Library/Application Support/com.apple.TCC/TCC.db"), "system"))
     return out
 
@@ -367,8 +373,10 @@ def _ro_connect(path: str) -> sqlite3.Connection:
 
 def read_tcc(dbs: List[Tuple[str, str]], warnings: List[str],
              unread: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """Rows of every TCC database; ``unread`` collects the scopes that exist but cannot be read."""
+    """Rows of every TCC database; ``unread`` collects the scopes whose grants stay unknown."""
     rows: List[Dict[str, Any]] = []
+    unread = [] if unread is None else unread
+    read = set()
     for path, scope in dbs:
         try:
             os.stat(path)  # without Full Disk Access even this is refused, and exists() would say "missing"
@@ -383,13 +391,18 @@ def read_tcc(dbs: List[Tuple[str, str]], warnings: List[str],
                 rows.append({"service": service, "client": client, "client_type": int(ctype or 0),
                              "auth_value": int(auth or 0), "indirect": indirect or "", "db": scope})
             con.close()
+            read.add(scope)
         except (FileNotFoundError, NotADirectoryError):
             continue
         except (sqlite3.Error, OSError) as exc:
-            if unread is not None:
-                unread.append(scope)
+            unread.append(scope)
             warnings.append("TCC %s db not readable (%s). Give the terminal Full Disk Access "
                             "or pass a readable copy with --tcc-db." % (scope, exc))
+    if any(scope == "user" for _, scope in dbs) and "user" not in read and "user" not in unread:
+        unread.append("user")
+        warnings.append("TCC user db not found where macOS 26 and older keep it. macOS 27 stores it in a protected "
+                        "folder that Full Disk Access does not open, so what each app was granted is unknown. "
+                        "See System Settings > Privacy & Security, or pass a copy with --tcc-db.")
     return rows
 
 

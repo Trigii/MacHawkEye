@@ -41,7 +41,8 @@ META_OPS = ("setflags", "setextattr", "deleteextattr", "setmode", "setowner", "s
 SF_RESTRICTED = 0x80000
 # SIP-protected roots (see /System/Library/Sandbox/rootless.conf); /usr/local and friends are excluded
 PROTECTED_PREFIXES = ("/System/", "/usr/", "/bin/", "/sbin/", "/private/var/db/", "/var/db/", "/Library/Apple/",
-                      "/Library/Application Support/com.apple.TCC", "/Applications/Safari.app")
+                      "/Library/Application Support/com.apple.TCC", "/Applications/Safari.app",
+                      "/private/var/containers/Data/ProtectedSystem/", "/var/containers/Data/ProtectedSystem/")
 UNPROTECTED_PREFIXES = ("/usr/local/", "/System/Volumes/Data/", "/private/var/db/receipts/")
 WORLD_WRITABLE = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
 

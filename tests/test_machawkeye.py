@@ -1981,6 +1981,25 @@ class RulesUnitTest(unittest.TestCase):
                 system.read_tcc([(bad, "user")], warnings, unread)
             self.assertEqual(unread, ["user", "user"])
 
+    def test_user_tcc_database_of_macos_27(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = os.path.join(root, "Users", "alice")
+            os.makedirs(home)
+            warnings, unread = [], []
+            self.assertEqual(system.read_tcc(system.default_tcc_dbs(root), warnings, unread), [])
+            self.assertEqual((unread, len(warnings)), (["user"], 1))  # moved, not empty
+            new = system.rooted(root, system.PROTECTED_TCC.replace("*", "0A1B"))
+            os.makedirs(os.path.dirname(new))
+            con = sqlite3.connect(new)
+            con.execute("CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER)")
+            con.execute("INSERT INTO access VALUES ('kTCCServiceMicrophone', 'com.chat.app', 0, 2)")
+            con.commit()
+            con.close()
+            warnings, unread = [], []
+            rows = system.read_tcc(system.default_tcc_dbs(root), warnings, unread)
+            self.assertEqual([(r["client"], r["db"]) for r in rows], [("com.chat.app", "user")])
+            self.assertEqual((unread, warnings), ([], []))
+
     def test_dylib_severity_follows_the_prize(self):
         def sev(rule, weight, cap, source="entitlement", **over):
             f = {"path": "/x", "lib_validation_off": True, "lib_validation_off_reasons": ["r"], "is_apple": False,
