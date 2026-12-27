@@ -326,11 +326,10 @@ def r_env_path(f):
     uses = f.get("env_uses") or {}
     names = [n for n in f.get("env_strings") or [] if uses.get(n) != "other"
              and (uses.get(n) == "read" or not n.startswith("DARWIN_"))]  # DARWIN_CACHE_DIR: a sandbox profile parameter
-    if f.get("is_apple"):  # Apple tools read these to pass them on; loading code with them is INJ-DYLD-INSERT
-        names = [n for n in names if not n.startswith("DYLD_")]
     if not names or "env_read" not in _imports(f):
         return
-    read = [n for n in names if uses.get(n) == "read"]
+    # Apple tools mostly read the variables of dyld to pass them on
+    read = [n for n in names if uses.get(n) == "read" and not (f.get("is_apple") and n.startswith("DYLD_"))]
     if read:
         names = read
     esc = _escalation_score(f)
@@ -344,8 +343,8 @@ def r_env_path(f):
         "%s Whoever starts it picks those values. Debug and log variables have been used to write or rename files "
         "with the rights of the program."
         % (("The program reads these variables with getenv(): %s." if read else
-            "The program reads the environment and contains names that look like path variables (%s), but no call "
-            "that reads them was found.") % ", ".join(names[:8])),
+            "The program reads the environment and contains names that look like path variables (%s), but was "
+            "not seen to use them as its own.") % ", ".join(names[:8])),
         {"variables": names, "read": read},
         "Run it with each variable set to a folder of yours under fs_usage and see what it writes there. Then try a "
         "symlink. It is a false lead if the name is never passed to getenv().",

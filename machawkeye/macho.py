@@ -274,6 +274,7 @@ class Slice:
     entitlement_checks: List[str] = field(default_factory=list)  # selectors and functions named after a check
     path_check_calls: str = ""  # client path and static code object: made "together", "apart", or "" (not read)
     requirement_calls: str = ""  # requirement built and running client checked: same three values
+    location_keys: List[str] = field(default_factory=list)  # possible message keys that name a path or URL
     checks_mount: bool = False   # names the sandbox operation "file-mount"
     asks_root: bool = False      # has a message such as "must be run as root"
     tmp_uses: Dict[str, Any] = field(default_factory=dict)  # shared temp path -> how the code opens it
@@ -788,6 +789,7 @@ PLUGIN_DIR_RE = re.compile(r"/?(?:[A-Z][\w-]*)?Plug-?[Ii]ns/?|(?=.*/)[^:,;=!?\"'
 # "tool must be run as root", but not "tool diagnose must be run as root": there only one command needs it
 ASKS_ROOT_RE = re.compile(rb"(?:[^:]{1,40}: )?(?:this [\w-]+ |\S+ )?(?:must|needs?|requires?)\b.{0,40}"
                           rb"\b(?:root|super-?user|sudo)\b", re.I | re.S)
+LOCATION_KEY_RE = re.compile(rb"(?<![^\x00])([\w.-]{0,30}(?:[Pp]ath|PATH|[Uu]rl|URL|[Dd]irectory))(?=\x00)")
 ROOT_WORD_RE = re.compile(rb"root|super-?user|sudo", re.I)
 REQUIREMENT_RE = re.compile(rb"\banchor (?:apple|trusted)\b")
 
@@ -819,6 +821,7 @@ def _pattern_strings(buf, base, sect, sl: Slice) -> None:
     data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
     sl.env_strings = sorted({m.group(0).decode() for m in ENV_NAME_RE.finditer(data)})[:60]
     sl.plugin_strings = [s for s in _whole_strings(data, PLUGIN_RE, 200) if PLUGIN_DIR_RE.fullmatch(s)][:30]
+    sl.location_keys = sorted({m.group(1).decode() for m in LOCATION_KEY_RE.finditer(data)})[:20]
     sl.checks_mount = b"\x00file-mount" in b"\x00" + data
     sl.asks_root = _asks_root(data)
     sl.requirement_strings = _whole_strings(data, REQUIREMENT_RE, 20)

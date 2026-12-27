@@ -152,6 +152,8 @@ def print_diff(d: Dict[str, Any]) -> None:
         ("Hardening changes", ["%s: %s" % (x["path"], x["change"]) for x in d["hardening_changes"]]),
         ("New mach services", ["%s (%s) %s" % (x["name"], x["user"], x["program"]) for x in d["added_mach_services"]]),
         ("New launchd jobs", ["%s [%s] %s" % (x["label"], x["domain"], x["program"]) for x in d["added_jobs"]]),
+        ("Seen running as root in only one scan (findings on these may differ for that reason alone)",
+         ["%s: %s scan" % (x["path"], x["root_in"]) for x in d["running_changes"]]),
         ("Fixed findings", ["%s %s" % (x["title"], x["path"]) for x in d["fixed_findings"]]),
     ]
     for title, lines in sections:

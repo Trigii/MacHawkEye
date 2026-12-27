@@ -22,7 +22,7 @@ def _load(path: str):
     con = db.readonly(path)
     bins = {}
     for r in con.execute("SELECT path, identifier, entitlements, hardened_runtime, lib_validation_off, "
-                         "has_launch_constraints, is_apple, risk_score, cdhash FROM binaries"):
+                         "has_launch_constraints, is_apple, risk_score, cdhash, run_as_root, is_running FROM binaries"):
         d = dict(r)
         d["entitlements"] = json.loads(d["entitlements"] or "{}")
         d["checks"] = set()
@@ -52,8 +52,13 @@ def diff(old_path: str, new_path: str) -> Dict[str, Any]:
     out["removed_binaries"] = sorted(set(ob) - set(nb))
     ent_changes, hardening = [], []
     old_knows_checks = any(b["checks"] & {"dynamic_code", "msg_audit_token", "self_sandbox"} for b in ob.values())
+    out["running_changes"] = []
     for p in sorted(set(nb) & set(ob)):
         o, n = ob[p], nb[p]
+        # root only because a process was seen running: a difference between two moments, not between two systems
+        if o["run_as_root"] != n["run_as_root"] and o["run_as_root"] == o["is_running"] \
+                and n["run_as_root"] == n["is_running"]:
+            out["running_changes"].append({"path": p, "root_in": "new" if n["run_as_root"] else "old"})
         oe, ne = o["entitlements"], n["entitlements"]
         add = {k: ne[k] for k in ne if k not in oe}
         rem = sorted(k for k in oe if k not in ne)

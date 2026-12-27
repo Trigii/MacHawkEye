@@ -376,6 +376,8 @@ def _apple_server_severity(f, signs: List[str]) -> str:
     selectors = f.get("xpc_selectors") or []
     if signs or (selectors and not any(PATH_METHOD_RE.search(s) for s in selectors)):
         return "low"
+    if f.get("run_as_root") and f.get("location_keys") and "message_string" in (f.get("imports") or {}):
+        return "medium"  # a root server that may read a path out of a plain C message
     pid_only = "xpc_pid_check" in (f.get("imports") or {}) or "processIdentifier" in (f.get("objc_markers") or [])
     return "medium" if selectors or not pid_only else "low"
 

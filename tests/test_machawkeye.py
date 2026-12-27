@@ -227,12 +227,14 @@ class EndToEndTest(unittest.TestCase):
         c = db.connect(tmpdb)
         for t in ("binaries", "findings"):
             c.execute("UPDATE %s SET path=replace(path, ?, ?)" % t, (self.root, root2))
+        c.execute("UPDATE binaries SET run_as_root=1, is_running=1 WHERE path LIKE '%/Box'")
         c.commit()
         c.close()
         d = diff.diff(tmpdb, db2)
         changed = [x for x in d["entitlement_changes"] if x["path"].endswith("Box")]
         self.assertTrue(changed and "com.apple.private.tcc.manager" in changed[0]["added"])
         self.assertEqual(changed[0]["weight"], 95)
+        self.assertEqual([(os.path.basename(x["path"]), x["root_in"]) for x in d["running_changes"]], [("Box", "old")])
 
 
 class ServerTest(unittest.TestCase):
@@ -1639,6 +1641,9 @@ class PatternRulesTest(unittest.TestCase):
         self.assertEqual(sev(path), "medium")
         self.assertEqual(sev(["statusWithReply:"]), "low")
         self.assertEqual(sev(), "low")  # plain C that reads the PID, probably to log it
+        self.assertEqual(sev(imports={"message_string": ["x"]}, location_keys=["path"]), "medium")
+        self.assertEqual(sev(["runWithReply:"], {"message_string": ["x"]}, location_keys=["path"],
+                             entitlement_checks=["x"]), "low")
         self.assertEqual(self.server("XPC-CLIENT-CHECK"), "medium")  # plain C with no sign of a check
         self.assertEqual(sev(path, entitlement_checks=["_xpc_connection_has_entitlement"]), "low")
         for imp in ({"authorization": ["_AuthorizationCopyRights", "_AuthorizationCreateFromExternalForm"]},
@@ -1704,7 +1709,7 @@ class PatternRulesTest(unittest.TestCase):
         self.assertEqual(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "relayed"}, **kw), "low")
         self.assertIsNone(self.ev("ENV-PATH-CONTROL", **dict(kw, env_strings=["DARWIN_CACHE_DIR"])))
         dyld = dict(kw, env_strings=["DYLD_ROOT_PATH"], env_uses={"DYLD_ROOT_PATH": "read"})
-        self.assertIsNone(self.ev("ENV-PATH-CONTROL", **dyld))
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", **dyld), "low")
         kw["env_uses"] = {"DUMP_FILE": "read"}
         self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "medium")
         self.assertEqual(self.ev("ENV-PATH-CONTROL", suid=True, uid=0, **dict(kw, entitlements={})), "high")
@@ -1822,9 +1827,10 @@ class PatternRulesTest(unittest.TestCase):
 
     def test_strings_are_read_from_the_binary(self):
         s = macho.parse_bytes(mb.build(cstrings=[
-            "DUMP_FILE", "NOT_A_THING", "xDUMP_DIR", "iLife/Plug-Ins", 'anchor apple and identifier "a"',
+            "DUMP_FILE", "NOT_A_THING", "bundlePath", "/usr/path", "xDUMP_DIR", "iLife/Plug-Ins", 'anchor apple and identifier "a"',
             "com.apple.quarantine", "Error: cannot load Plug-In a/b", "you must be root to run this"])).preferred
         self.assertTrue(s.asks_root)
+        self.assertEqual(s.location_keys, ["bundlePath"])
         for text, yes in (("tool: must be root", True), ("tool must be run as root", True),
                           ("tool diagnose must run as root", False)):
             self.assertEqual(macho._asks_root(b"a\0" + text.encode() + b"\0"), yes, text)

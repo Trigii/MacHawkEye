@@ -181,6 +181,7 @@ IMPORT_GROUPS: Dict[str, List[str]] = {
     "dynamic_code": ["_SecCodeCopyGuestWithAttributes", "_SecCodeCreateWithXPCMessage"],
     "pid_to_path": ["_proc_pidpath", "_proc_pidpath_audittoken"],
     "client_pid": ["_audit_token_to_pid", "_xpc_connection_get_pid"],  # often read only to log it
+    "message_string": ["_xpc_dictionary_get_string"],
     "client_user": ["_xpc_connection_get_euid"],
     "own_user": ["_geteuid", "_getuid"],
     "requirement": ["_SecRequirementCreateWithString", "_SecRequirementCreateWithStringAndErrors"],
