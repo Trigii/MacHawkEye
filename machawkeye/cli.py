@@ -299,7 +299,10 @@ def cmd_rules(a) -> int:
 
 def cmd_methods(a) -> int:
     """How past bugs were found, and what this scan has of each kind."""
-    from .precedents import METHODS, coverage
+    from .precedents import METHODS, coverage, markdown
+    if a.md:
+        print(markdown(), end="")
+        return 0
     counts = {}
     if a.db or os.path.exists(DEFAULT_DB):
         con = _open(a.db or DEFAULT_DB)
@@ -773,6 +776,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-d", "--db", help="scan database (default: %s if it exists)" % DEFAULT_DB)
     s.add_argument("-v", "--verbose", action="store_true", help="show how each bug was found and its link")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--md", action="store_true", help="print the whole catalogue as Markdown")
     s.set_defaults(fn=cmd_methods)
 
     s = sub.add_parser("pkg", help="read the scripts of installer packages and flag known mistakes (nothing is run)")

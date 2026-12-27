@@ -135,6 +135,20 @@ percentage, rate and ETA once the total is known.
 | `SIP-HERITABLE-SPAWN` | `com.apple.rootless.install.heritable` + spawns children → children inherit the SIP bypass |
 | `SANDBOX-EXCEPTIONS` | sandbox temporary exceptions (mach-lookup, files, raw SBPL) |
 | `PLATFORM-NO-LAUNCH-CONSTRAINTS` | very powerful Apple binary without launch constraints |
+| `XPC-SANDBOX-REACH` | XPC service inside a system framework that any sandboxed app can start (`ServiceType` Application), with no visible client check |
+| `XPC-PATH-CHECK` | privileged XPC server that identifies its client by the file at its path instead of the running process |
+| `XPC-WEAK-REQUIREMENT` | client requirement such as `anchor apple`, which any Apple-signed program meets |
+| `XPC-TOKEN-RACE` | the audit token of the connection may be read outside the message it belongs to |
+| `XPC-UNSAFE-DECODE` | privileged server that unarchives without secure coding or evaluates a received `NSPredicate` |
+| `IPC-MOUNT-RACE` | root service that checks a path for its client and then mounts or moves it |
+| `INJ-PLUGIN-DIR` | valuable program that loads plug-ins from a folder with library validation off |
+| `INJ-SAVED-STATE` | valuable app that restores its windows without secure coding |
+| `ENV-PATH-CONTROL` | valuable program that takes file paths from environment variables |
+| `ENT-CLI-DEPUTY` | entitled Apple command line tool that anyone can run |
+| `SIP-ROOT-INPUT` | SIP-capable program that uses folders root can write |
+| `GK-QUARANTINE-LOSS` | program that extracts archives and never mentions quarantine |
+| `FS-DAEMON-IN-APP` | root daemon whose program sits inside an app in `/Applications` |
+| `SCRIPT-ROOT-UNSAFE` | shell script run by a root launchd job that uses shared temp paths or files the attacker can change |
 | `INFO-*` | privileged IPC servers calling `system()`, `LC_DYLD_ENVIRONMENT`, unsigned root daemons |
 
 Each finding has severity, evidence, a **how-to-verify** hint, references and the
@@ -290,6 +304,31 @@ sudo machawkeye watch -d mac.db -t 600           # record who starts what (eslog
 
 The dashboard has a **SIP graph** tab.
 
+## Hunting the way past bugs were found
+
+Most published macOS bugs come from a few repeated searches: following the children of an entitled daemon, reading
+package scripts in bulk, listing XPC services a sandboxed app can start, and so on. `machawkeye methods` lists them with
+the bugs behind each one, what usually makes a false lead, and how many findings of that kind your scan has. The full
+list is in [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
+
+```bash
+machawkeye methods -d mac.db               # the twelve methods, with the findings of each in this scan
+machawkeye methods client-identity         # one method in full, with links to the write-ups
+```
+
+### Installer packages
+
+`machawkeye pkg` reads the scripts of `.pkg` files and flags lines that repeat a known mistake: `$USER` in a root
+command, fixed paths in `/tmp`, programs run from the target volume. It works on any OS, and it does not run or
+extract anything.
+
+```bash
+machawkeye pkg ~/Downloads/Some.pkg        # one package
+machawkeye pkg ./packages -s high          # a whole folder; scripts shipped in several packages are shown once
+```
+
+The certificate in the package is read but not verified, and compiled programs inside `Scripts` are only listed.
+
 ## Trigger discovery
 
 `machawkeye triggers <binary>` answers "how do I make it run?" without knowing the binary. It looks at:
@@ -350,6 +389,10 @@ machawkeye scan -o 26.1.db        # before the update
 machawkeye scan -o 26.2.db        # after the update / on the beta
 machawkeye diff 26.1.db 26.2.db   # new findings, entitlement changes ranked by value, new mach services & jobs
 ```
+
+The hardening section also lists programs that gained or lost a client check (entitlement, audit token, signature of
+the running client, own sandbox). A check that appears in an update is often a silent fix: look at older releases and at
+similar services that did not get it. Both scans must be made with this version or later.
 
 ## Offline analysis
 

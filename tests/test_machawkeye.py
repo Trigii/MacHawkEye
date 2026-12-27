@@ -1708,6 +1708,8 @@ class PatternRulesTest(unittest.TestCase):
         for m in precedents.METHODS:
             self.assertFalse(set(m.rules) - known - commands, m.id)
             self.assertTrue(all(c.url.startswith("https://") for c in m.cases), m.id)
+        with open(os.path.join(os.path.dirname(HERE), "docs", "METHODOLOGY.md"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), precedents.markdown(), "run: ./mhe methods --md > docs/METHODOLOGY.md")
         # every rule of patterns.py names the bugs it comes from
         for rid, _d, fn in rules.RULES:
             if fn.__module__ == patterns.__name__:

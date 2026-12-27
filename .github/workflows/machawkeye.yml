@@ -38,6 +38,15 @@ jobs:
           sqlite3 ci.db "select path from binaries where path like '%PackageKit%' or path like '%system_installd%' or path like '%shove%'" | head -40
           python -m machawkeye triggers -d ci.db system_installd | head -30
           python -m machawkeye findings -d ci.db -r 'SIP-*' -n 20 || true
+      - name: Rules drawn from historical bugs, on real binaries (counts only)
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye scan /System/Library/Frameworks /System/Library/PrivateFrameworks /usr -o hist.db -q -j 3
+          sqlite3 hist.db "SELECT rule, severity, COUNT(*) FROM findings GROUP BY 1, 2 ORDER BY 1, 2"
+          test "$(sqlite3 hist.db "SELECT COUNT(*) FROM binaries WHERE facts LIKE '%\"rule %: %'")" = 0
+          pkgbuild --nopayload --identifier com.example.t --scripts tests/pkgscripts t.pkg
+          python -m machawkeye pkg t.pkg | tee pkg.txt
+          grep -q "writes to the fixed path /tmp/mhe-example.log" pkg.txt
       - name: Global exec watch (system processes are visible to ES on hosted runners)
         if: runner.os == 'macOS'
         continue-on-error: true
