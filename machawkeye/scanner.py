@@ -327,8 +327,9 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
     if os.path.isdir(helper_dir):
         extra_paths += [os.path.join(helper_dir, x) for x in os.listdir(helper_dir)]
     if full:
+        known = {os.path.realpath(p) for p in targets}
         for p in extra_paths:
-            if p not in targets and os.path.isfile(p):
+            if p not in targets and os.path.isfile(p) and os.path.realpath(p) not in known:
                 ft = macho.sniff(p)
                 if ft is not None:
                     targets[p] = ft

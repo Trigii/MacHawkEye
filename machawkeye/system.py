@@ -438,6 +438,24 @@ def launchd_dirs(sysroot: str = "/") -> List[Tuple[str, str]]:
     return out
 
 
+def _pinned_by(constraint: Any) -> str:
+    """The fact that ties a launchd SpawnConstraint to one vendor or one build, or "" if nothing does."""
+    if not isinstance(constraint, dict):
+        return ""
+    for key in ("team-identifier", "cdhash"):
+        if constraint.get(key):
+            return key
+    # $and / $and-array need every part; any other operator could be met without the pinned one
+    for op in ("$and", "$and-array"):
+        parts = constraint.get(op)
+        parts = parts if isinstance(parts, list) else [parts]
+        for p in parts:
+            found = _pinned_by(p[-1] if isinstance(p, list) and p else p)
+            if found:
+                return found
+    return ""
+
+
 def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = "",
                         sysroot: str = "/") -> Optional[Dict[str, Any]]:
     try:
@@ -497,6 +515,7 @@ def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = ""
         "program_missing_reason": prog_create[1],
         "writable_args": writable_args,
         "app_swap": app_swap,
+        "spawn_constraint": _pinned_by(pl.get("SpawnConstraint")),
         "bundle": bundle,
         "env": pl.get("EnvironmentVariables") or {},
         "sockets": list((pl.get("Sockets") or {}).keys()) if isinstance(pl.get("Sockets"), dict) else [],

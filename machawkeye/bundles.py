@@ -121,8 +121,11 @@ def bundle_info(bundle: str) -> Dict[str, Any]:
     if bundle.endswith(".xpc"):
         xs = xs if isinstance(xs, dict) else {}
         # ServiceType defaults to Application: one instance per client, looked up in the client's own domain
+        allowed = xs.get("_AllowedClients") or pl.get("_AllowedClients") or []
+        allowed = allowed if isinstance(allowed, list) else [allowed]
         info["xpc_service"] = {"service_type": str(xs.get("ServiceType") or "Application"),
                                "join_existing_session": bool(xs.get("JoinExistingSession")),
+                               "allowed_clients": [str(c) for c in allowed][:20],
                                "sandbox_profile": str(xs.get("_SandboxProfile") or ""),
                                "role_account": str(xs.get("_RoleAccount") or "")}
     # nested components

@@ -1564,7 +1564,7 @@ class CodeScanTest(unittest.TestCase):
         }
     """
 
-    def compiled(self, source, ext):
+    def compiled(self, source, ext, whole=False):
         lld = shutil.which("ld64.lld") or shutil.which("ld64.lld-18")
         if not shutil.which("clang") or not (sys.platform == "darwin" or lld):
             self.skipTest("no compiler for macOS binaries")
@@ -1581,7 +1581,8 @@ class CodeScanTest(unittest.TestCase):
             else:
                 subprocess.check_call([lld, "-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-undefined",
                                        "dynamic_lookup", "-fixup_chains", "-e", "_main", "-o", out, obj])
-            return macho.parse(out).preferred.tmp_uses
+            found = macho.parse(out).preferred
+            return found if whole else found.tmp_uses
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1623,15 +1624,20 @@ class PatternRulesTest(unittest.TestCase):
         self.assertEqual(self.server("XPC-PATH-CHECK", imp), "medium")
         self.assertEqual(self.server("XPC-PATH-CHECK", imp, is_apple=False, platform_binary=False), "high")
         self.assertEqual(self.server("XPC-PATH-CHECK", dict(imp, dynamic_code=["_SecCodeCopyGuestWithAttributes"])), "low")
+        self.assertEqual(self.server("XPC-PATH-CHECK", imp, path_check_calls="together"), "medium")
+        self.assertEqual(self.server("XPC-PATH-CHECK", imp, path_check_calls="apart"), "low")
         self.assertIsNone(self.server("XPC-PATH-CHECK", {"static_code": imp["static_code"]}))
         self.assertIsNone(self.ev("XPC-PATH-CHECK", imports=dict(imp, xpc_server=["_xpc_main"])))  # not reachable
 
     def test_weak_requirement(self):
         pinned = 'anchor apple generic and identifier "com.x" and certificate leaf[subject.OU] = "T"'
-        self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", requirement_strings=["anchor apple"]), "medium")
-        self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", requirement_strings=["anchor apple generic"]), "high")
-        self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", requirement_strings=["anchor apple", pinned]), "low")
-        self.assertIsNone(self.server("XPC-WEAK-REQUIREMENT", requirement_strings=[pinned]))
+        for reqs, sev in ((["anchor apple"], "medium"), (["anchor apple generic"], "high"),
+                          (["anchor apple", pinned], "low"), ([pinned], None)):
+            self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", {"dynamic_code": ["_SecCodeCopyGuestWithAttributes"]},
+                                         requirement_strings=reqs), sev)
+            # nothing applies it to a client: it checks files
+            self.assertIsNone(self.server("XPC-WEAK-REQUIREMENT", {"static_code": ["_SecStaticCodeCreateWithPath"]},
+                                          requirement_strings=reqs))
 
     def test_token_race(self):
         imp = {"conn_audit_token": ["_xpc_connection_get_audit_token"], "async_dispatch": ["_dispatch_async"]}
@@ -1667,6 +1673,9 @@ class PatternRulesTest(unittest.TestCase):
 
     def test_env_path(self):
         kw = dict(env_strings=["DUMP_FILE"], imports={"env_read": ["_getenv"]}, entitlements=self.FDA)
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "low")  # the read was not seen
+        self.assertIsNone(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "other"}, **kw))
+        kw["env_uses"] = {"DUMP_FILE": "read"}
         self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "medium")
         self.assertEqual(self.ev("ENV-PATH-CONTROL", suid=True, uid=0, **dict(kw, entitlements={})), "high")
         self.assertIsNone(self.ev("ENV-PATH-CONTROL", is_daemon=True, **kw))
@@ -1692,6 +1701,53 @@ class PatternRulesTest(unittest.TestCase):
         self.assertIsNone(self.ev("GK-QUARANTINE-LOSS", imports=imp, mentions_quarantine=True, **kw))
         self.assertIsNone(self.ev("GK-QUARANTINE-LOSS", imports=imp,
                                   entitlements={"com.apple.security.app-sandbox": True}, **kw))
+
+    def test_signs_of_a_client_check_lower_the_lead(self):
+        def reach(svc=(), **facts):
+            return self.ev("XPC-SANDBOX-REACH", is_bundle_main=True, entitlements=self.FDA,
+                           bundle="/System/Library/Frameworks/K.framework/XPCServices/S.xpc",
+                           bundle_info={"xpc_service": dict({"service_type": "Application"}, **dict(svc))},
+                           **dict({"imports": {"xpc_server": ["_xpc_main"]}}, **facts))
+        self.assertEqual(reach(), "high")
+        self.assertEqual(reach({"allowed_clients": ["com.x"]}), "medium")
+        self.assertEqual(reach(entitlement_checks=["connectionIsEntitled:"]), "medium")
+        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]}), "medium")
+
+    def test_names_of_entitlement_checks(self):
+        yes = ["hasEntitlement:", "isEntitled", "connectionHasRequiredEntitlement:", "entitlementForConnection:"]
+        for n in yes:
+            self.assertTrue(macho.ENTITLEMENT_CHECK_RE.search(n), n)
+        for n in ("entitlements", "setEntitlements:", "entitlementsDictionary"):
+            self.assertFalse(macho.ENTITLEMENT_CHECK_RE.search(n), n)
+
+    def test_spawn_constraint(self):
+        pinned = system._pinned_by
+        self.assertEqual(pinned({"team-identifier": "T", "signing-identifier": "x"}), "team-identifier")
+        self.assertEqual(pinned({"$and-array": [["$and", {"cdhash": "00"}], ["$or", {}]]}), "cdhash")
+        self.assertEqual(pinned({"$or": {"team-identifier": "T", "signing-identifier": "x"}}), "")
+        self.assertEqual(pinned(None), "")
+
+    CALLS = """
+        #define NEW __attribute__((noinline))
+        char *getenv(const char *); int setenv(const char *, const char *, int); int puts(const char *);
+        int proc_pidpath(int, void *, unsigned); int SecStaticCodeCreateWithPath(void *, int, void *);
+        NEW char *lookup(const char *n) { char *v = getenv(n); puts(v); return v + 1; }
+        NEW int path(int pid, char *b) { return proc_pidpath(pid, b, 1024) + 1; }
+        NEW int %s(int pid) { char b[1024]; int n = path(pid, b); return n + %s; }
+        NEW int other(char *p) { return SecStaticCodeCreateWithPath(p, 0, p) + 1; }
+        int main(int n, char **v) {
+            puts(getenv("DIRECT_PATH")); lookup("HELPER_DIR"); setenv("GIVEN_FILE", "x", 1); puts("PRINTED_LOG");
+            v[0] = "STORED_ROOT"; return check(n) + other(v[1]);
+        }
+    """
+
+    def test_compiled_calls(self):
+        build = CodeScanTest.compiled
+        s = build(self, self.CALLS % ("check", "SecStaticCodeCreateWithPath(b, 0, b)"), ".c", whole=True)
+        self.assertEqual(s.env_uses, {"DIRECT_PATH": "read", "HELPER_DIR": "read", "GIVEN_FILE": "other",
+                                      "PRINTED_LOG": "other", "STORED_ROOT": "unknown"})
+        self.assertEqual(s.path_check_calls, "together")
+        self.assertEqual(build(self, self.CALLS % ("check", "1"), ".c", whole=True).path_check_calls, "apart")
 
     def test_strings_are_read_from_the_binary(self):
         s = macho.parse_bytes(mb.build(cstrings=[

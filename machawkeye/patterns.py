@@ -65,6 +65,22 @@ def _checks_client(f) -> bool:
                 or any("_xpc_connection_set_peer_" in s for s in _imports(f).get("xpc_audit_token", [])))
 
 
+def _check_hint(f) -> str:
+    """Signs of a client check that do not prove one: enough to lower a lead, not to drop it."""
+    allowed = ((f.get("bundle_info") or {}).get("xpc_service") or {}).get("allowed_clients")
+    if allowed:
+        return "Info.plist lists its clients (_AllowedClients: %s)" % ", ".join(allowed[:3])
+    if f.get("entitlement_checks"):
+        return "it has code named after an entitlement check (%s)" % ", ".join(f["entitlement_checks"][:3])
+    if "sandbox_check" in _imports(f):
+        return "it asks about the caller's sandbox (%s)" % _imports(f)["sandbox_check"][0].lstrip("_")
+    return ""
+
+
+def _lower(sev: str) -> str:
+    return SEVERITY_ORDER[min(SEVERITY_ORDER.index(sev) + 1, SEVERITY_ORDER.index("low"))]
+
+
 def _refs(rule_id: str, *names: str) -> List[str]:
     return urls_for(rule_id)[:4] + [REFERENCES[n] for n in names]
 
@@ -94,15 +110,18 @@ def r_xpc_sandbox_reach(f):
         sev = "medium"
     else:
         sev = "high" if esc >= 60 else "medium" if (danger or esc or "unarchive" in _imports(f)) else "low"
+    hint = _check_hint(f)
+    if hint:
+        sev = _lower(sev)
     yield Finding(
         "XPC-SANDBOX-REACH", "Sandboxed apps can start this %sXPC service -> %s"
         % ("" if sandbox else "unsandboxed ", _prize_summary(f) if esc else "outside the sandbox"), sev, "sandbox",
         "ServiceType is Application, so launchd registers the service in the domain of any process that loads its "
         "framework, whatever the app's sandbox profile says about mach-lookup. The program shows no entitlement or "
-        "code-signature check of its client. %s Files it writes are not quarantined unless it does so itself."
-        % ("It runs in a sandbox (%s), but holds more than its caller." % sandbox if sandbox else
+        "code-signature check of its client%s. %s Files it writes are not quarantined unless it does so itself."
+        % (", but " + hint if hint else "", "It runs in a sandbox (%s), but holds more than its caller." % sandbox if sandbox else
            "Nothing says it runs in a sandbox."),
-        {"service": svc, "sandbox": sandbox, "dangerous_selectors": danger[:30],
+        {"service": svc, "sandbox": sandbox, "check_hint": hint, "dangerous_selectors": danger[:30],
          "all_selectors": (f.get("xpc_selectors") or [])[:60], "bundle_id": (f.get("bundle_info") or {}).get("bundle_id")},
         "From a sandboxed test app: [[NSBundle bundleWithPath:@\"<framework>\"] load], then NSXPCConnection "
         "initWithServiceName:. Read listener:shouldAcceptNewConnection: first: the check may live in the framework. "
@@ -121,17 +140,20 @@ def r_xpc_path_check(f):
     if not root and esc < 50:
         return
     dynamic = "dynamic_code" in imp
-    sev = "low" if dynamic else "high" if root and not f.get("is_apple") else "medium"
+    calls = f.get("path_check_calls")
+    sev = "low" if dynamic or calls == "apart" else "high" if root and not f.get("is_apple") else "medium"
     yield Finding(
         "XPC-PATH-CHECK", "XPC client may be identified by its path on disk -> " + _prize_summary(f), sev, "ipc",
         "The server turns the client into a path (%s) and builds a static code object from a path (%s). The file can "
         "be swapped between the check and the decision, and a genuine binary can be left at the path of a process "
-        "that is running other code.%s"
+        "that is running other code.%s%s"
         % (", ".join(s.lstrip("_") for s in imp.get("pid_to_path", [])) or "processIdentifier",
            ", ".join(s.lstrip("_") for s in imp["static_code"]),
            " It also uses SecCodeCopyGuestWithAttributes, which checks the running process: find out which of the two "
-           "protects the connection." if dynamic else ""),
-        {"pid_to_path": imp.get("pid_to_path"), "static_code": imp["static_code"], "dynamic_code": imp.get("dynamic_code"),
+           "protects the connection." if dynamic else "",
+           {"apart": " The two steps are in functions that do not call each other directly, so they may be unrelated.",
+            "together": " Both steps happen in the same function or in one it calls."}.get(calls, "")),
+        {"pid_to_path": imp.get("pid_to_path"), "static_code": imp["static_code"], "calls": calls, "dynamic_code": imp.get("dynamic_code"),
          "requirements": f.get("requirement_strings"), "mach_services": f.get("mach_services")},
         "In a disassembler, follow SecStaticCodeCreateWithPath back to where its path comes from. It is a false lead "
         "if the path belongs to a file the program installs, not to the client.",
@@ -149,6 +171,11 @@ def r_xpc_weak_requirement(f):
     weak = _weak_requirement(reqs)
     if not weak or not _serves_clients(f) or not (_is_root(f) or _escalation_score(f) >= 50):
         return
+    imp, m = _imports(f), _markers(f)
+    if not ("dynamic_code" in imp or ("static_code" in imp and ("pid_to_path" in imp or "processIdentifier" in m))
+            or m & {"setCodeSigningRequirement:", "setConnectionCodeSigningRequirement:"}
+            or any("_xpc_connection_set_peer_" in s for s in imp.get("xpc_audit_token", []))):
+        return  # nothing here applies a requirement to a running client: it is used on files
     pinned = [r for r in reqs if r not in weak]
     generic = any("generic" in r or "trusted" in r for r in weak)
     sev = "low" if pinned else "high" if generic and _is_root(f) else "medium"
@@ -284,9 +311,13 @@ def r_saved_state(f):
 
 @rule("ENV-PATH-CONTROL", "Valuable program that takes file paths from environment variables")
 def r_env_path(f):
-    names = f.get("env_strings") or []
+    uses = f.get("env_uses") or {}
+    names = [n for n in f.get("env_strings") or [] if uses.get(n) != "other"]
     if not names or "env_read" not in _imports(f):
         return
+    read = [n for n in names if uses.get(n) == "read"]
+    if read:
+        names = read
     esc = _escalation_score(f)
     suid = bool(f.get("suid") and f.get("uid") == 0)
     launchable = suid or not f.get("is_daemon")  # nobody but launchd picks the environment of a daemon
@@ -294,11 +325,13 @@ def r_env_path(f):
         return
     yield Finding(
         "ENV-PATH-CONTROL", "Environment variables name files it uses -> " + _prize_summary(f),
-        "high" if suid else "medium", "environment",
-        "The program reads the environment and contains names that look like path variables (%s). Whoever starts it "
-        "picks those values. Debug and log variables have been used to write or rename files with the rights of the "
-        "program." % ", ".join(names[:8]),
-        {"variables": names},
+        ("high" if suid else "medium") if read else "low", "environment",
+        "%s Whoever starts it picks those values. Debug and log variables have been used to write or rename files "
+        "with the rights of the program."
+        % (("The program reads these variables with getenv(): %s." if read else
+            "The program reads the environment and contains names that look like path variables (%s), but no call "
+            "that reads them was found.") % ", ".join(names[:8])),
+        {"variables": names, "read": read},
         "Run it with each variable set to a folder of yours under fs_usage and see what it writes there. Then try a "
         "symlink. It is a false lead if the name is never passed to getenv().",
         _bounty(f, _tcc_or_logic(f)), _refs("ENV-PATH-CONTROL"))
@@ -390,6 +423,8 @@ def r_daemon_in_app(f):
         swap = j.get("app_swap") or {}
         if not swap or j.get("user") != "root" or f.get("is_apple"):
             continue
+        if j.get("spawn_constraint"):
+            continue  # launchd refuses a program that is not signed by the same vendor
         by = swap["by"]
         yield Finding(
             "FS-DAEMON-IN-APP", "Root daemon %s runs from an app bundle" % j["label"],
