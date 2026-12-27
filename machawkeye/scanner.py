@@ -7,6 +7,7 @@ import stat
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -204,6 +205,7 @@ def _worker(args):
 
 def collect_context(opts: ScanOptions, progress: Progress) -> system.SystemContext:
     who = system.Principal.for_uid(opts.as_uid) if opts.as_uid is not None else system.Principal.current()
+    who.base = opts.sysroot or "/"
     ctx = system.SystemContext(principal=who)
     progress.start("1/4 context", "processes, TCC, auth.db, launchd")
     progress.log("modelling attacker as user '%s' (uid %d)" % (ctx.principal.name, ctx.principal.uid))
@@ -213,7 +215,7 @@ def collect_context(opts: ScanOptions, progress: Progress) -> system.SystemConte
         ctx.processes = system.running_processes()
         progress.log("running processes: %d unique executables" % len(ctx.processes))
     dbs = [(p, "custom") for p in opts.tcc_dbs] or system.default_tcc_dbs(opts.sysroot)
-    ctx.tcc_rows = system.read_tcc(dbs, ctx.warnings)
+    ctx.tcc_rows = system.read_tcc(dbs, ctx.warnings, ctx.tcc_unread)
     ctx.tcc = system.tcc_granted(ctx.tcc_rows)
     progress.log("TCC: %d rows, %d clients with grants" % (len(ctx.tcc_rows), len(ctx.tcc)))
     ctx.auth_rules = system.read_auth_db(opts.auth_db or system.rooted(opts.sysroot, "/var/db/auth.db"),
@@ -277,6 +279,7 @@ def enrich(f: Dict[str, Any], ctx: system.SystemContext, jobs_by_prog: Dict[str,
         grants.extend(ctx.tcc.get(cid, []))
     grants.extend(g for g in ctx.tcc.get(path, []) + ctx.tcc.get(real, []) if g.get("client_type") == 1)
     f["tcc_grants"] = grants
+    f["tcc_unread"] = list(ctx.tcc_unread)
     tc = [ctx.trust_cache[h] for h in f.get("cdhashes") or [] if h in ctx.trust_cache]
     f["in_trust_cache"] = bool(tc)
     f["trust_cache_category"] = tc[0] if tc else None
@@ -428,6 +431,9 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
             counts[sev] = n
     except Exception as exc:  # never lose a scan because of the graph
         ctx.warnings.append("sip graph: %s" % exc)
+    if getattr(progress, "pool_broken", False):
+        ctx.warnings.append("worker pool failed; analysed in-process (single-threaded). If you ran a custom "
+                            "launcher, make sure it guards main() with `if __name__ == \"__main__\":`.")
     elapsed = time.time() - t0
     meta = {"tool_version": __version__, "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
             "elapsed_seconds": round(elapsed, 1), "roots": opts.roots, "principal": ctx.principal.name,
@@ -444,21 +450,43 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
     return meta
 
 
+def _analyze_serial(paths: List[str], principal, sysroot: str, progress: Progress, total: int,
+                    done: int = 0) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for p in paths:
+        out.append(_worker((p, principal, sysroot)))
+        done += 1
+        progress.tick(os.path.basename(p), done=done, total=total)
+    return out
+
+
 def _analyze_all(paths: List[str], principal, opts: ScanOptions, progress: Progress) -> List[Dict[str, Any]]:
-    results: List[Dict[str, Any]] = []
     total = len(paths)
     if opts.jobs <= 1 or total < 50:
-        for i, p in enumerate(paths):
-            results.append(_worker((p, principal, opts.sysroot)))
-            progress.tick(os.path.basename(p), done=i + 1, total=total)
+        return _analyze_serial(paths, principal, opts.sysroot, progress, total)
+    results: List[Dict[str, Any]] = []
+    # MACHAWKEYE_MP_START forces the multiprocessing start method ("spawn"/"fork"/
+    # "forkserver"). macOS defaults to "spawn"; setting it lets CI exercise that path
+    # on Linux. Default (None) keeps each platform's own default.
+    import multiprocessing
+    _start = os.environ.get("MACHAWKEYE_MP_START") or None
+    mp_ctx = multiprocessing.get_context(_start) if _start else None
+    try:
+        with ProcessPoolExecutor(max_workers=opts.jobs, mp_context=mp_ctx) as ex:
+            futs = {ex.submit(_worker, (p, principal, opts.sysroot)): p for p in paths}
+            for i, fut in enumerate(as_completed(futs)):
+                r = fut.result()  # a crashed worker raises here; a bad file is caught inside _worker
+                results.append(r)
+                progress.tick(os.path.basename(r.get("path", "")), done=i + 1, total=total)
         return results
-    with ProcessPoolExecutor(max_workers=opts.jobs) as ex:
-        futs = [ex.submit(_worker, (p, principal, opts.sysroot)) for p in paths]
-        for i, fut in enumerate(as_completed(futs)):
-            try:
-                r = fut.result()
-            except Exception:
-                continue
-            results.append(r)
-            progress.tick(os.path.basename(r.get("path", "")), done=i + 1, total=total)
-    return results
+    except BrokenProcessPool as exc:
+        # The worker pool died (e.g. a launcher without an `if __name__ == "__main__"`
+        # guard under the "spawn" start method). Rather than report a bogus empty scan,
+        # fall back to analysing the not-yet-done paths in this process.
+        done_paths = {r.get("path") for r in results}
+        remaining = [p for p in paths if p not in done_paths]
+        progress.log("worker pool failed (%s); finishing %d/%d binaries in-process"
+                     % (type(exc).__name__, len(remaining), total))
+        setattr(progress, "pool_broken", True)
+        results += _analyze_serial(remaining, principal, opts.sysroot, progress, total, done=len(results))
+        return results

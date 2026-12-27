@@ -118,6 +118,53 @@ def latest(con, finding_id: int) -> Optional[Dict[str, Any]]:
     return d
 
 
+# What a live trace showed, short enough for one line of a list. A trace that never saw the target proves
+# nothing, so "no data" must not read like "ruled out".
+OUTCOMES = {"confirmed": "confirmed", "refuted": "ruled out", "lead": "operations to review",
+            "safe": "handled planted paths safely", "not-reached": "ran, temp path not reached",
+            "nothing": "ran, nothing attacker-writable", "no-data": "no usable trace"}
+
+
+def outcome(verdict: str, checks: List[Dict[str, Any]]) -> Optional[Dict[str, str]]:
+    """How the live trace stored in ``checks`` ended (code + one-line text); None if nothing was traced."""
+    by = {c.get("id"): c for c in checks}
+    fs, probe = by.get("fs") or {}, by.get("probe_tmp") or {}
+    flagged = (fs.get("evidence") or {}).get("flagged") or []
+    review = [x for x in flagged if x.get("severity") in ("critical", "high", "medium")]
+    if verdict in (CONFIRMED, REFUTED):
+        code, text = verdict, ""
+    elif not fs or "not traced" in (fs.get("detail") or ""):
+        return None
+    elif fs.get("status") == MANUAL:
+        code, text = "no-data", fs.get("detail") or "no file activity was recorded"
+    elif review:
+        code, text = "lead", "%d operation(s) to review, first: %s %s (%s)" % (
+            len(review), review[0].get("op"), review[0].get("path"), review[0].get("issue"))
+    elif any(r.get("read_only") for r in (probe.get("evidence") or {}).get("results") or []):
+        code, text = "lead", probe.get("detail") or ""
+    elif probe.get("status") == REFUTED:
+        code, text = "safe", probe.get("detail") or ""
+    elif probe.get("status") == MANUAL:
+        code, text = "not-reached", "it ran but never touched the temp path, so that code was not exercised"
+    else:
+        code, text = "nothing", fs.get("detail") or ""
+    return {"code": code, "text": text or OUTCOMES[code]}
+
+
+def outcomes(con) -> Dict[int, Dict[str, str]]:
+    """finding id -> outcome of its latest live trace."""
+    out: Dict[int, Dict[str, str]] = {}
+    try:
+        rows = con.execute("SELECT finding_id, verdict, checks FROM verifications ORDER BY id").fetchall()
+    except Exception:  # table missing on a read-only / old database
+        return out
+    for r in rows:
+        o = outcome(r["verdict"], json.loads(r["checks"] or "[]"))
+        if o:
+            out[r["finding_id"]] = o
+    return out
+
+
 def original_severity(con, finding: Dict[str, Any]) -> str:
     """Severity the scanner assigned, before any verification adjusted it."""
     try:
@@ -148,9 +195,9 @@ def save(con, v: Verification, options: Dict[str, Any]) -> None:
 # --------------------------------------------------------------------------
 def _meta_principal(meta: Dict[str, Any]) -> system.Principal:
     uid = meta.get("principal_uid")
-    if isinstance(uid, int):
-        return system.Principal.for_uid(uid)
-    return system.Principal.current()
+    who = system.Principal.for_uid(uid) if isinstance(uid, int) else system.Principal.current()
+    who.base = meta.get("sysroot") or "/"
+    return who
 
 
 def _offline(meta: Dict[str, Any]) -> bool:
@@ -314,6 +361,7 @@ class Ctx:
             return None
         if self._trace is None:
             gid, gids = _principal_ids(self.who)
+            run_as = _run_as(self.who.uid, gid, gids)
             probe = None
             if self.opts.get("probe_tmp"):
                 live = self.live or {}
@@ -326,7 +374,23 @@ class Ctx:
                 if not trig and inh:
                     trig = triggers.best(self.con, inh["root_path"])
                 self.used_trigger = trig
-            self._trace = fstrace.run_trace(self.path, secs, trig, self.who, _run_as(self.who.uid, gid, gids), probe)
+            job = None
+            if not trig and self.opts.get("start_job"):
+                from . import triggers
+                job = triggers.idle_job(self.con, self.path, self.who.uid)
+            res = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe, start_job=job)
+            # second pass: if the target ran and touched attacker-replaceable paths we didn't plant
+            # on, re-trace with canaries on the paths it actually used (this is what catches mds).
+            if probe is not None and fstrace.ran(res) and not res.get("error"):
+                observed = fstrace.observed_decoy_candidates(res, self.who)
+                planted = {p.get("path") for p in (res.get("probe_tmp") or [])}
+                observed = [p for p in observed if p not in planted]
+                if observed:
+                    res2 = fstrace.run_trace(self.path, secs, trig, self.who, run_as, probe, observed_paths=observed,
+                                             start_job=job)
+                    if fstrace.ran(res2) and not res2.get("error"):
+                        res = res2
+            self._trace = res
         return self._trace
 
     def inheritance(self) -> Optional[Dict[str, Any]]:
@@ -405,12 +469,19 @@ def check_common(ctx: Ctx) -> None:
                     "%d entitlements, identical to codesign" % len(ents))
 
     rule_id = ctx.finding["rule"]
-    live_rules = {x.rule for x in rules.evaluate(f)}
+    live = {x.rule: x for x in rules.evaluate(f)}
     if rule_id.startswith("SIP-INHERITOR-") and ctx.inheritance():
-        live_rules.add(rule_id)  # derived from the SIP graph, not from the binary alone
-    if rule_id in live_rules:
-        ctx.add("repro", "Rule still fires on the live binary", CONFIRMED if rule_id in CONFIRM_ON_REPRO else INFO,
-                "%s reproduces with the current file and permissions" % rule_id)
+        live[rule_id] = None  # derived from the SIP graph, not from the binary alone
+    if rule_id in live:
+        # a confirm-on-repro door only counts as confirmed if the live rule still rates it a real
+        # escalation. If the rule now judges it a dead end (e.g. a writable binary whose TCC grant
+        # is reset by the swap -> downgraded to low), the precondition holds but the door does not
+        # open, so record it as a precondition rather than a confirmation.
+        lf = live[rule_id]
+        confirmed_repro = rule_id in CONFIRM_ON_REPRO and not (lf is not None and lf.severity in ("low", "info"))
+        ctx.add("repro", "Rule still fires on the live binary", CONFIRMED if confirmed_repro else INFO,
+                "%s reproduces with the current file and permissions%s" % (
+                    rule_id, "" if confirmed_repro else "; precondition only, not a demonstrated escalation"))
     else:
         ctx.add("repro", "Rule still fires on the live binary", REFUTED,
                 "%s no longer fires (binary, permissions or context changed); re-scan to confirm" % rule_id,
@@ -633,10 +704,10 @@ def check_sip_heritable(ctx: Ctx) -> None:
     elif res["children"]:
         ctx.add("trace", "Children observed with eslogger", INFO,
                 "%d children, none obviously attacker-controlled" % len(res["children"]), {"children": kids})
-    elif res["target_pids"]:
+    elif fstrace.ran(res):
         ctx.add("trace", "Children observed with eslogger", INFO, "target ran but spawned nothing")
     else:
-        ctx.add("trace", "Children observed with eslogger", MANUAL, "target did not run during the trace: find a trigger",
+        ctx.add("trace", "Children observed with eslogger", MANUAL, fstrace.empty_reason(res),
                 {"trigger": res.get("trigger")})
 
 
@@ -681,7 +752,7 @@ def check_fs_activity(ctx: Ctx) -> None:
                 "%d file operations, none in attacker-writable locations" % len(res["fs"]), ev)
     else:
         ctx.add("fs", "Filesystem activity in attacker-writable locations", MANUAL,
-                "the target did not run during the trace: find a trigger", ev,
+                fstrace.empty_reason(res), ev,
                 commands=["sudo machawkeye triggers %s --auto" % ctx.path,
                           "sudo machawkeye watch -t 600   # then use the Mac normally"])
     probe = res.get("probe_tmp")
@@ -689,18 +760,42 @@ def check_fs_activity(ctx: Ctx) -> None:
         followed = [p for p in probe if p.get("followed_symlink")]
         decoy = [p for p in probe if p.get("wrote_into_decoy_dir")]
         touched = [p for p in probe if p.get("process_touched_path")]
+        # a write / metadata change through the link is a real redirect primitive; a read through it
+        # proves it follows symlinks but is not, by itself, a way to write where the attacker can't.
+        wrote = [p for p in probe if p.get("wrote_through_link") or p.get("metadata_changed_through_link")]
+        read_only = [p for p in followed if p.get("read_only")]
         pev = {"results": probe}
-        if followed or decoy:
+        if wrote or decoy:
+            how = []
+            if any(p.get("wrote_through_link") for p in wrote):
+                how.append("wrote file contents")
+            if any(p.get("metadata_changed_through_link") for p in wrote):
+                how.append("changed metadata (mode/owner/flags)")
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", CONFIRMED,
-                    "followed: %s; wrote into decoy dirs: %s" % (
-                        ", ".join(p["path"] for p in followed) or "-",
+                    "followed the link and %s: %s; wrote into decoy dirs: %s" % (
+                        " + ".join(how) or "touched it",
+                        ", ".join(p["path"] for p in wrote) or "-",
                         ", ".join(x for p in decoy for x in p["wrote_into_decoy_dir"]) or "-"), pev)
+        elif read_only:
+            ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", MANUAL,
+                    "followed the link but only READ through it (%s): no write/metadata primitive yet; "
+                    "check whether a writable path reaches the same code" %
+                    ", ".join(p["path"] for p in read_only), pev)
         elif touched:
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", REFUTED,
                     "touched the planted paths but did not follow them (safe handling)", pev)
         elif probe:
+            extra = ""
+            if fstrace.ran(res):
+                # it ran but never touched our planted paths: the code that uses them was simply not
+                # exercised by this trigger -- inconclusive, not proof the path is unreachable.
+                extra = (" The target ran but never touched the planted path(s), so the code that uses "
+                         "them was not exercised by this trigger (try one that reaches it).")
+                if not fstrace.observed_decoy_candidates(res, ctx.who):
+                    extra += (" Its other attacker-writable operations this run were all on existing "
+                              "paths or opened refusing symlinks (nothing redirectable here).")
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", MANUAL,
-                    "planted %d path(s) but the target never touched them" % len(probe), pev)
+                    "planted %d path(s) but the target never touched them%s" % (len(probe), extra), pev)
         else:
             ctx.add("probe_tmp", "Follows planted symlinks / trusts attacker-owned dirs", INFO,
                     "no predictable, non-existing temp path to plant")
@@ -793,18 +888,24 @@ def verify_finding(con, finding: Dict[str, Any], opts: Optional[Dict[str, Any]] 
     v.os_build = (system.os_info().get("build", "") if not ctx.offline and system.IS_MACOS
                   else (meta.get("os") or {}).get("build", ""))
     blocking = [c for c in ctx.checks if c.blocking and c.status == REFUTED]
-    dynamic_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "writable", "probe_tmp")
-                     for c in ctx.checks) or \
-        any(c.id == "repro" and c.status == CONFIRMED for c in ctx.checks)
+    # an *active* test (a probe / trace) actually exercised the behaviour; a confirmed
+    # "repro" only means the static precondition (writable/hijackable file, permission state)
+    # still holds live — the exploit has not been run.
+    active_ok = any(c.status == CONFIRMED and c.id in ("probe", "trace", "probe_tmp") for c in ctx.checks)
+    repro_ok = any(c.id in ("repro", "writable") and c.status == CONFIRMED for c in ctx.checks)
     if blocking:
         v.verdict, v.severity_after = REFUTED, "info"
         v.summary = "Refuted: " + "; ".join(c.detail or c.title for c in blocking)
     elif ctx.no_impact:
         v.verdict, v.severity_after = REFUTED, "low"
         v.summary = "Preconditions hold but the attacker gains nothing beyond the user: likely no impact"
-    elif dynamic_ok:
+    elif active_ok:
         v.verdict, v.severity_after = CONFIRMED, sev
-        v.summary = "Confirmed on the live system; finish the PoC and the manual items"
+        v.summary = "Confirmed on the live system by an active test; finish the PoC and the manual items"
+    elif repro_ok:
+        v.verdict, v.severity_after = CONFIRMED, sev
+        v.summary = ("Preconditions reproduced live (the file is writable/hijackable as modelled) but no exploit "
+                     "was executed: build and run the PoC to prove impact before relying on this.")
     else:
         v.verdict = MANUAL
         v.severity_after = _lower(sev) if ctx.platform_block else sev
@@ -830,7 +931,8 @@ def checklist_md(v: Dict[str, Any]) -> List[str]:
             out.append("  - %s `%s %s`%s (euid %s, flags %s)" % (
                 fl["severity"].upper(), fl["op"], fl.get("path"),
                 (" <- `%s`" % fl["source"]) if fl.get("source") else "", fl.get("euid"),
-                ",".join(fl.get("flags") or []) or "-") + ": " + fl["issue"])
+                ",".join(fl.get("flags") or []) or "-") + ": " + fl["issue"]
+                + (" (why: %s)" % fl["why"] if fl.get("why") else ""))
         for r in (c.get("evidence") or {}).get("results") or []:
             if r.get("planted"):
                 out.append("  - planted `%s`: touched=%s followed=%s decoy-writes=%s" % (

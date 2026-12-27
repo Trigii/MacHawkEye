@@ -10,8 +10,14 @@ system context (TCC, launchd, XPC, auth.db, running processes, Electron fuses, t
 Everything lives in one command: scan, interactive shell, web dashboard, SQL hunting, diffs between macOS versions and
 bug-bounty report drafts.
 
+**You don't have to run the commands yourself.** `machawkeye auto` scans, builds the SIP inheritance graph, **correlates
+every finding into ranked attack paths** (*door* → *pivots* → *prize*), and — on a live Mac — **runs the verification
+probes for you** and folds the verdicts back into the ranking. It thinks like a senior operator: pick the target worth
+owning, then the easiest door into it, then how it is reached.
+
 ```
-machawkeye scan --serve          # scan the whole system and open the dashboard
+sudo machawkeye auto --active    # scan + correlate attack paths + verify the top ones, then rank them
+machawkeye paths -d mac.db       # just the correlated attack paths from an existing scan
 ```
 
 <img width="781" alt="legacy GUI" src="https://github.com/Trigii/MacHawkEye/assets/17181413/8f0b916a-21e9-41b5-9f84-7cf518853e01">
@@ -40,9 +46,16 @@ For full coverage give your terminal **Full Disk Access** (to read the TCC datab
 `/var/db/auth.db`. When run with `sudo`, writability is still evaluated for the *invoking* user (the attacker model),
 not root. Optional: `pip3 install pyimg4` + [trustcache](https://github.com/CRKatri/trustcache) for `--trust-cache`.
 
+macOS 27 moved the per-user TCC database to a protected folder that Full Disk Access does not open. The scan then warns
+that user grants (camera, microphone, contacts...) are unknown, and apps that ask for them are not treated as worthless.
+To include those grants, scan an offline disk image or pass a copy with `--tcc-db`.
+
 ## Quick start
 
 ```bash
+sudo machawkeye auto --active -o mac.db   # the one-shot hunt: scan + correlate + verify + rank (see below)
+machawkeye auto --no-scan -d mac.db       # re-correlate an existing scan, no live probing
+machawkeye paths -d mac.db -v             # ranked attack paths with the commands that confirm each
 machawkeye scan -o mac.db                 # full system scan (/, launchd, TCC, processes, helpers...)
 machawkeye scan --system-only -o mac.db   # faster: OS/app/daemon locations only (minutes, not hours)
 machawkeye overview -d mac.db             # summary + top targets
@@ -50,7 +63,41 @@ machawkeye findings -d mac.db -s high -v  # best leads with "how to verify" comm
 machawkeye show -d mac.db tccd            # full dossier of a binary
 machawkeye verify -d mac.db 42 --probe    # re-check finding #42 live: checklist, verdict, adjusted severity
 machawkeye shell -d mac.db                # interactive hunting shell
-machawkeye serve -d mac.db --open         # web dashboard on http://localhost:8765
+machawkeye serve -d mac.db --open         # web dashboard (now with an "Attack paths" tab)
+```
+
+### Autonomous hunt & correlated attack paths
+
+A single finding is one fact (a hijackable dylib here, a writable launchd plist there, a SIP-heritable daemon
+elsewhere). `machawkeye auto` joins them into **attack paths** the way an operator triages:
+
+```
+door(s)  ->  [ reachability / SIP-inheritance pivots ]  ->  prize
+```
+
+* **prize** — what owning the target gives (root, SIP bypass, a TCC grant, a task port, strong entitlements).
+* **doors** — the findings that get attacker code into it (dylib hijack, `DYLD_INSERT`, Electron fuse, task port,
+  weak XPC server, writable file…), **ranked by how easy each one is**, and grouped under the target so one binary with
+  five doors is one path, not five findings.
+* **pivots** — if the target inherits `com.apple.rootless.install.heritable` from a parent (the Floro
+  `system_installd -> shove` shape), the whole inheritance chain is spliced in.
+* **reachability** — how the target actually gets started (launchd `RunAtLoad`/`KeepAlive`/interval, an on-demand mach
+  service, a directly launchable app/CLI, a stored verified trigger), i.e. whether the attacker can *fire* the door.
+
+Each path carries a correlated severity, a confidence, a ranking score, and the exact `machawkeye` commands that confirm
+it. With `--active` (live Mac, `sudo`) the orchestrator **runs those commands itself**: it discovers a trigger
+(`triggers --auto`), runs the right harmless probe for the door (a suspended-spawn `task_for_pid` for task-port doors, a
+read-only `eslogger` trace with canary symlinks for filesystem / race / SIP doors), stores the verdict, and
+re-correlates so confirmed paths rise and refuted ones drop. Active tests are opt-in and never modify the system
+(spawned processes start suspended and are killed, canary symlinks are cleaned up). A traced service that is
+not running is started with `launchctl kickstart`, never `-k`, so nothing already running is restarted. The list
+ends with how each live test finished: a test whose target never ran rules nothing out. Without `--active`, or on a
+non-macOS host / offline sysroot, steps 1–3 and the ranking still run — that is the correlation brain, and it needs no
+Mac.
+
+```
+machawkeye paths -d mac.db --md > paths.md   # the same ranking as Markdown (also in `report -f md`)
+machawkeye paths -d mac.db --json            # machine-readable, for pipelines / the dashboard
 ```
 
 ### Scope, exclusions and progress
@@ -83,11 +130,11 @@ percentage, rate and ETA once the total is known.
 | `INJ-ELECTRON` | Electron fuses `RunAsNode`, `NODE_OPTIONS`, `--inspect`, ASAR integrity → JS injection inheriting the app's TCC |
 | `XPC-CLIENT-CHECK` | privileged XPC server that validates clients by **PID** (PID-reuse race) or not at all; lists `...withReply:` methods that look dangerous |
 | `XPC-PRIV-METHODS` | root helper exposing powerful methods (check the code requirement it enforces) |
-| `IPC-TCC-DEPUTY` | TCC-entitled binary with mach services / URL schemes / AppleScript / document handlers (confused deputy) |
+| `IPC-TCC-DEPUTY` | TCC-entitled binary with mach services / URL schemes / AppleScript / document handlers (confused deputy); low when the only input is mach services and the code can check an entitlement of the client |
 | `AUTH-WEAK-RULE` | authorizationdb rights of a component granted to everyone |
 | `FS-LAUNCHD-WRITABLE` | writable launchd plist, program, missing-but-creatable program or script argument (daemon → root) |
 | `FS-WRITABLE-PRIV-BINARY` | user-writable SUID / root / TCC-holding binary (notes path-based TCC grants) |
-| `FS-TMP-RACE` | root process with hardcoded `/tmp`, `/Users/Shared` paths (symlink / TOCTOU) |
+| `FS-TMP-RACE` | root process with hardcoded `/tmp`, `/Users/Shared` paths (symlink / TOCTOU); on arm64 it reads the open flags in the code (see [How temp paths are opened](#how-temp-paths-are-opened)) |
 | `SUID-NONAPPLE` | third-party setuid-root binaries, with `system()`/rpath/`LC_DYLD_ENVIRONMENT` notes |
 | `SIP-HERITABLE-SPAWN` | `com.apple.rootless.install.heritable` + spawns children → children inherit the SIP bypass |
 | `SANDBOX-EXCEPTIONS` | sandbox temporary exceptions (mach-lookup, files, raw SBPL) |
@@ -194,6 +241,24 @@ sudo machawkeye fstrace /usr/libexec/somed -t 30 --trigger-cmd '<trigger>' --pro
 ```
 
 The flagged operations appear in the dashboard's verification panel and in the bounty draft.
+
+## How temp paths are opened
+
+A fixed path in `/tmp` is only useful if the program opens it in a way a planted link can redirect. For arm64
+binaries the scan finds the code that loads each path, follows it to the call that receives it and reads the
+constant flags. No disassembler is needed.
+
+| Verdict | What the code does | Effect |
+|---|---|---|
+| `write` | writes through links, e.g. `open(O_WRONLY\|O_CREAT\|O_TRUNC)`, `fopen("w")`, `writeToFile:atomically:` | the path goes up in `machawkeye paths` |
+| `limited` | only reads it, or refuses symlinks (`O_NOFOLLOW`), which does not stop a hard link | medium |
+| `safe` | only creates it exclusively (`O_CREAT\|O_EXCL`), or checks or deletes it | low |
+| `unknown` | the use could not be followed completely | severity unchanged |
+
+`limited` and `safe` need every reference to the path to be understood. The scan follows a path through file URLs and
+up to three levels of internal functions. A path that is stored in memory or built with a format string stays
+`unknown`. "After an internal-build or installer check" means that
+such a check runs before the call; the tool does not work out which side of it the call is on.
 
 ## SIP inheritance graph
 

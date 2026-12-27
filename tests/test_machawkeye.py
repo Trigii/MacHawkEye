@@ -5,11 +5,16 @@ Run:  python3 -m unittest discover -s tests -v
 import io
 import json
 import os
+import plistlib
 import shutil
+import sqlite3
+import subprocess
 import sys
 import tempfile
+import types
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 from contextlib import redirect_stdout
 
@@ -19,7 +24,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import cli, db, diff, fstrace, macho, queries, report, rules, system, verify, views  # noqa: E402
+from machawkeye import (cli, codescan, correlate, db, diff, fstrace, macho, queries, report, rules, system,  # noqa: E402
+                        verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -451,6 +457,27 @@ class FsTraceTest(unittest.TestCase):
                                self.TGT, {5})
         self.assertEqual(fstrace.assess(unpriv, who, False), [])
 
+    def test_world_writable_file_in_root_dir_is_tamper_not_symlink_race(self):
+        # a world-writable file/device in a root-owned dir (/dev/dtracehelper) is content-writable
+        # but cannot be symlink-swapped, so it must not be flagged as a high "symlink target"
+        who = system.Principal(501, {20}, "attacker")
+        act = {"fs": [{"op": "open", "path": "/dev/dtracehelper", "flags": ["WRITE"], "euid": 0}],
+               "children": [], "parents": []}
+        ow, orr = fstrace.attacker_writable, fstrace.attacker_can_replace
+        fstrace.attacker_writable = lambda p, w: "file writable"
+        fstrace.attacker_can_replace = lambda p, w: ""
+        try:
+            hit = {r["path"]: r for r in fstrace.assess(act, who, True)}["/dev/dtracehelper"]
+            self.assertEqual(hit["severity"], "low")
+            self.assertIn("tamper", hit["issue"])
+            # but when the directory entry can be swapped, it is a real high symlink target
+            fstrace.attacker_can_replace = lambda p, w: "parent dir writable"
+            hit2 = {r["path"]: r for r in fstrace.assess(act, who, True)}["/dev/dtracehelper"]
+            self.assertEqual(hit2["severity"], "high")
+            self.assertIn("symlink target", hit2["issue"])
+        finally:
+            fstrace.attacker_writable, fstrace.attacker_can_replace = ow, orr
+
     def test_probe_tmp_plant_detect_cleanup(self):
         if not os.path.isdir("/tmp") or not os.access("/tmp", os.W_OK):
             self.skipTest("/tmp not writable")
@@ -468,9 +495,199 @@ class FsTraceTest(unittest.TestCase):
         finally:
             shutil.rmtree(base, ignore_errors=True)
         self.assertTrue(res[targets[0]]["followed_symlink"])
+        self.assertTrue(res[targets[0]]["wrote_through_link"])     # bytes were appended through the link
+        self.assertFalse(res[targets[0]]["read_only"])
         self.assertFalse(res[targets[1]]["process_touched_path"])
         self.assertFalse(os.path.lexists(targets[0]) or os.path.lexists(base + "/sub"))
         self.assertFalse(os.path.exists(state["canary_dir"]))
+
+    def _assess_read(self, path, *flags, base="/"):
+        who = system.Principal(54321, {54321}, "attacker", base)
+        act = {"fs": [{"op": "open", "path": path, "flags": ["READ"] + list(flags), "euid": 0}],
+               "children": [], "parents": []}
+        with mock.patch.object(fstrace, "WORLD_WRITABLE", ()):   # the fixture itself lives in /tmp
+            return fstrace.assess(act, who, True)
+
+    def test_read_severity_follows_who_controls_the_content(self):
+        base = tempfile.mkdtemp()
+        try:
+            os.chmod(base, 0o755)
+            conf = os.path.join(base, "svc.conf")
+            open(conf, "w").close()
+            os.chmod(conf, 0o644)
+            self.assertEqual(self._assess_read(conf, base=base), [])                       # not writable: no lead
+            os.chmod(conf, 0o666)
+            hit = self._assess_read(conf, base=base)[0]                                    # existing but editable
+            self.assertEqual((hit["severity"], "modify" in hit["issue"]), ("medium", True))
+            self.assertEqual(self._assess_read(conf, "NOFOLLOW_ANY", base=base)[0]["severity"], "low")
+            os.chmod(base, 0o777)
+            hit = self._assess_read(os.path.join(base, "missing.conf"), base=base)[0]
+            self.assertEqual((hit["severity"], "pre-create" in hit["issue"]), ("medium", True))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertEqual(self._assess_read("/dev/null")[0]["severity"], "low")  # device node
+
+    def test_sip_protected_path_is_not_attacker_writable(self):
+        # Preboot Cryptexes: a read whose parent stat looks writable but SIP blocks every write.
+        who = system.Principal(54321, {54321}, "attacker")
+        self.assertEqual(fstrace.attacker_writable("/System/Volumes/Preboot/Cryptexes/OS", who), "")
+        self.assertEqual(fstrace.attacker_can_replace("/System/Volumes/Preboot/Cryptexes/OS", who), "")
+        act = {"fs": [{"op": "open", "path": "/System/Volumes/Preboot/Cryptexes/OS", "flags": ["READ"], "euid": 0}]}
+        orig = system.can_write_file
+        system.can_write_file = lambda p, w: (True, "parent dir writable")   # even if the check is fooled
+        try:
+            self.assertEqual(fstrace.assess(act, who, True), [])
+        finally:
+            system.can_write_file = orig
+
+    def test_writable_var_db_path_is_still_reported(self):
+        # /private/var/db is only partly under SIP: a prefix match must not hide a writable path there
+        who = system.Principal(54321, {54321}, "attacker")
+        p = "/private/var/db/mhe-test-vendor/state.conf"
+        with mock.patch.object(system, "can_create", lambda path, w: (True, "writable ancestor")):
+            self.assertEqual(fstrace.attacker_writable(p, who), "writable ancestor")
+            restricted = types.SimpleNamespace(st_flags=fstrace.SF_RESTRICTED)
+            with mock.patch.object(fstrace.os, "lstat", lambda path: restricted):
+                self.assertEqual(fstrace.attacker_writable(p, who), "")
+
+    def test_write_and_open_agree_on_a_non_swappable_file(self):
+        # a root log at 0666 in a root-owned dir: the open (append) and the write of the same file must
+        # not disagree -- both are tamper-only, neither is a symlink redirect.
+        base = os.path.realpath(tempfile.mkdtemp())
+        who = system.Principal(54321, {54321}, "attacker", base)
+        try:
+            os.chmod(base, 0o755)                       # root-owned dir: entry cannot be swapped
+            log = os.path.join(base, "svc.log")
+            open(log, "w").close()
+            os.chmod(log, 0o666)
+            act = {"fs": [{"op": "open", "path": log, "flags": ["WRITE", "APPEND"], "euid": 0},
+                          {"op": "write", "path": log, "euid": 0}]}
+            with mock.patch.object(fstrace, "WORLD_WRITABLE", ()):   # the fixture is under /tmp; the real log is not
+                flagged = fstrace.assess(act, who, True)
+            sev = {r["op"]: r["severity"] for r in flagged}
+            self.assertEqual((sev.get("open"), sev.get("write")), ("low", "low"))
+            self.assertTrue(all("tamper only" in r["issue"] for r in flagged))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_idle_running_target_is_not_reported_as_having_run(self):
+        # a daemon already up before the trace: its pid is known, but nothing it did was seen
+        idle = dict(fstrace.parse([self.ev("/usr/bin/other", 9, "open", {"file": {"path": "/x"}, "fflag": 1})],
+                                  self.TGT, {318}), seed_pids=[318])
+        self.assertEqual(idle["target_pids"], [318])
+        self.assertFalse(fstrace.started(idle) or fstrace.ran(idle))
+        self.assertIn("already running (pid 318)", fstrace.empty_reason(idle))
+        self.assertIn("no events at all", fstrace.empty_reason(dict(fstrace.parse([], self.TGT), seed_pids=[])))
+        live = dict(fstrace.parse(self.lines(), self.TGT), seed_pids=[])
+        self.assertTrue(fstrace.started(live) and fstrace.ran(live))
+        self.assertEqual(fstrace.empty_reason(live), "")
+
+    def test_system_link_to_writable_dir_is_not_an_attacker_link(self):
+        # macOS: /tmp -> private/tmp (1777). The target is writable, but the link is not the attacker's.
+        base = os.path.realpath(tempfile.mkdtemp())
+        who = system.Principal(54321, {54321}, "attacker", base)
+        try:
+            os.chmod(base, 0o755)
+            shared, link = os.path.join(base, "private_tmp"), os.path.join(base, "tmp")
+            os.mkdir(shared)
+            os.chmod(shared, 0o1777)
+            os.symlink(shared, link)
+            act = {"fs": [{"op": "open", "path": link + "/x", "flags": ["WRITE", "CREAT", "NOFOLLOW"], "euid": 0}]}
+            self.assertEqual(fstrace.attacker_symlinks(act, who), {})
+            self.assertEqual(fstrace.assess(act, who, True)[0]["severity"], "low")
+            os.chmod(base, 0o777)                                   # now the link itself can be swapped
+            self.assertEqual(fstrace.attacker_symlinks(act, who), {link: shared})
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_root_job_logging_to_tmp_is_reported(self):
+        base = tempfile.mkdtemp()
+        try:
+            plist = os.path.join(base, "com.vendor.svc.plist")
+            with open(plist, "wb") as fh:
+                plistlib.dump({"Label": "com.vendor.svc", "ProgramArguments": ["/opt/vendor/svc"],
+                               "StandardOutPath": "/tmp/svc.out", "StandardErrorPath": "/var/log/svc.err"}, fh)
+            job = system.parse_launchd_plist(plist, "daemon", system.Principal(54321, {54321}, "attacker"))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        self.assertEqual(job["output_paths"], ["/tmp/svc.out", "/var/log/svc.err"])
+        f = {"path": "/opt/vendor/svc", "run_as_root": True, "launchd_jobs": [job]}
+        hit = list(rules.r_tmp(f))[0]
+        self.assertEqual((hit.severity, hit.evidence["launchd_output"]), ("medium", ["/tmp/svc.out"]))
+        self.assertEqual(list(rules.r_tmp(dict(f, launchd_jobs=[dict(job, user="tris")]))), [])
+
+    def test_symlink_mode_bits_do_not_make_it_writable(self):
+        base = tempfile.mkdtemp()
+        who = system.Principal(54321, {54321}, "attacker", base)
+        try:
+            os.chmod(base, 0o755)
+            target, link = os.path.join(base, "t"), os.path.join(base, "l")
+            open(target, "w").close()
+            os.chmod(target, 0o644)
+            os.symlink(target, link)
+            self.assertEqual(system.can_write_file(link, who), (False, ""))
+            os.chmod(target, 0o666)
+            self.assertTrue(system.can_write_file(link, who)[0])
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_file_inside_a_locked_folder_is_out_of_reach(self):
+        # ARDAgent: root reads .../Remote Desktop/Client/publickey, and Client is drwx------ root
+        base = os.path.realpath(tempfile.mkdtemp())
+        who = system.Principal(54321, {54321}, "attacker", base)
+        outer, locked = os.path.join(base, "outer"), os.path.join(base, "outer", "Client")
+        key, missing = os.path.join(locked, "sub", "publickey"), os.path.join(locked, "sub", "new")
+        try:
+            os.makedirs(os.path.dirname(key))
+            open(key, "w").close()
+            os.chmod(key, 0o666)
+            os.chmod(os.path.dirname(key), 0o777)
+            os.chmod(outer, 0o755)
+            read = lambda: self._assess_read(key, base=base)  # noqa: E731
+            os.chmod(locked, 0o755)
+            self.assertEqual((read()[0]["severity"], system.can_create(missing, who)[0]), ("medium", True))
+            self.assertTrue(fstrace._plant_ok(missing, who))
+            os.chmod(locked, 0o700)
+            self.assertEqual(read(), [])
+            self.assertEqual(system.can_write_file(key, who), (False, ""))
+            self.assertEqual(system.can_create(missing, who), (False, ""))
+            self.assertFalse(fstrace._plant_ok(missing, who))
+            link = os.path.join(base, "link")                       # the way in is judged behind a link too
+            os.symlink(locked, link)
+            self.assertFalse(system.can_reach(os.path.join(link, "sub", "publickey"), who))
+            os.chmod(outer, 0o777)                                  # the locked folder itself can be swapped
+            self.assertEqual(read()[0]["severity"], "medium")
+            os.chmod(outer, 0o1777)                                 # not when the folder above is sticky
+            self.assertEqual(read(), [])
+            acl = "!#acl 1\nuser:0000:attacker:54321:allow:read,search"
+            with mock.patch.object(system, "get_acl", lambda p: acl if p == locked else ""):
+                self.assertEqual(read()[0]["severity"], "medium")
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_observed_decoy_candidates_only_safe_paths(self):
+        who = system.Principal(501, {20}, "attacker")
+        act = {"fs": [{"op": "open", "path": "/tmp/UpdateMetrics/run/x"},   # replaceable, non-existing
+                      {"op": "rename", "source": "/tmp/UpdateMetrics/src", "path": "/var/db/y"}]}
+        orr = fstrace.attacker_can_replace
+        # only the two /tmp/UpdateMetrics entries are attacker-replaceable here
+        fstrace.attacker_can_replace = lambda p, w: "ok" if p.startswith("/tmp/UpdateMetrics") else ""
+        try:
+            got = fstrace.observed_decoy_candidates(act, who)
+        finally:
+            fstrace.attacker_can_replace = orr
+        self.assertIn("/tmp/UpdateMetrics/run/x", got)
+        self.assertIn("/tmp/UpdateMetrics/src", got)
+        self.assertNotIn("/var/db/y", got)   # not attacker-replaceable
+
+    def test_plant_never_touches_an_existing_file(self):
+        who = system.Principal(501, {20}, "attacker")
+        # even if handed a real existing file outside a temp dir, plant must refuse it
+        state = fstrace.plant(["/etc/hosts", "/dev/null"], who)
+        try:
+            self.assertEqual(state["planted"], [])
+        finally:
+            shutil.rmtree(state["canary_dir"], ignore_errors=True)
 
     def test_probe_tmp_decoy_dir_written_by_root(self):
         if os.getuid() != 0:
@@ -592,6 +809,112 @@ class SipGraphTest(unittest.TestCase):
         self.assertIn("SIP-FLAG-OPS", out)
 
 
+class SipRootStarterTest(unittest.TestCase):
+    """A SIP chain only matters if something starts its root; running the last binary by hand gives nothing."""
+
+    def build(self, with_job):
+        from machawkeye import correlate, sipgraph
+        tmp = tempfile.mkdtemp(prefix="mhe_root_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = os.path.join(tmp, "fs")
+        apple = dict(platform=0x0e, cs_flags=fakesys.RUNTIME, cms_cns=fakesys.APPLE_CHAIN)
+        fakesys.w(root, "/usr/libexec/trampoline", mb.build(
+            imports=["_posix_spawn", "_getuid"], identifier="com.apple.trampoline",
+            entitlements={"com.apple.rootless.install.heritable": True},
+            cstrings=["#!/bin/zsh\n", "/usr/libexec/attach_image"], **apple))
+        fakesys.w(root, "/usr/libexec/attach_image", mb.build(
+            imports=["_posix_spawn"], identifier="com.apple.attach", cstrings=["/bin/bash"], **apple))
+        for sh in ("bash", "zsh"):
+            fakesys.w(root, "/bin/" + sh, mb.build(identifier="com.apple." + sh, **apple))
+        if with_job:
+            fakesys.plist(root, "/System/Library/LaunchDaemons/com.apple.trampoline.plist",
+                          {"Label": "com.apple.trampoline", "Program": "/usr/libexec/trampoline", "RunAtLoad": True})
+        dbp = os.path.join(tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=root, output=dbp, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        con = db.connect(dbp)
+        self.addCleanup(con.close)
+        sipgraph.build(con)
+        edges = {(a.replace(root, ""), b.replace(root, "")) for a, b in
+                 con.execute("SELECT parent_path, child_path FROM spawn_edges")}
+        sev = dict(con.execute("SELECT replace(path, ?, ''), severity FROM findings "
+                               "WHERE rule='SIP-INHERITOR-INTERPRETER'", (root,)))
+        path = next(p for p in correlate.attack_paths(con) if p.target.endswith("/bin/bash"))
+        return edges, sev, path
+
+    def test_shebang_is_not_a_child(self):
+        edges, sev, _ = self.build(with_job=False)
+        self.assertIn(("/usr/libexec/trampoline", "/usr/libexec/attach_image"), edges)
+        self.assertIn(("/usr/libexec/attach_image", "/bin/bash"), edges)
+        self.assertFalse([e for e in edges if e[1] == "/bin/zsh"], "a '#!/bin/zsh' string is not a spawned program")
+        self.assertNotIn("/bin/zsh", sev)
+
+    def test_chain_is_weighed_by_what_starts_its_root(self):
+        _, sev, path = self.build(with_job=False)
+        self.assertEqual(sev["/bin/bash"], "medium")
+        self.assertEqual(path.reachability["confidence"], "low")
+        self.assertTrue(path.reachability["how"][0].startswith("via trampoline: no launchd job"))
+        _, sev, path = self.build(with_job=True)
+        self.assertEqual(sev["/bin/bash"], "high")
+        self.assertEqual(path.reachability["confidence"], "high")
+        self.assertIn("RunAtLoad", path.reachability["how"][0])
+
+
+class StartIdleJobTest(unittest.TestCase):
+    """auto --active starts an idle launchd job to trace it, and never restarts one that is running."""
+
+    def trace(self, running, rc=0):
+        tmp = tempfile.mkdtemp(prefix="mhe_job_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        calls = os.path.join(tmp, "calls")
+        with open(os.path.join(tmp, "launchctl"), "w") as fh:
+            fh.write("#!/bin/sh\necho \"$@\" >> '%s'\necho 'Could not find service' >&2\nexit %d\n" % (calls, rc))
+        os.chmod(os.path.join(tmp, "launchctl"), 0o755)
+        es = [sys.executable, "-u", "-c", "import time\nprint('{}')\ntime.sleep(60)"]
+        procs = {os.path.realpath("/usr/libexec/d"): [{"pid": 7}]} if running else {}
+        with mock.patch.object(fstrace.system, "IS_MACOS", True), mock.patch("os.getuid", return_value=0), \
+                mock.patch.object(fstrace, "_which", return_value="eslogger"), \
+                mock.patch.object(fstrace, "supported_events", return_value=["exec"]), \
+                mock.patch.object(fstrace.system, "running_processes", return_value=procs), \
+                mock.patch.object(fstrace, "_start", side_effect=lambda *_: subprocess.Popen(
+                    es, stdout=subprocess.PIPE, stderr=subprocess.PIPE)), \
+                mock.patch.dict(os.environ, {"PATH": tmp + os.pathsep + os.environ["PATH"]}):
+            res = fstrace.run_trace("/usr/libexec/d", 1, None, system.Principal(501, {20}, "a"), {}, with_log=False,
+                                    start_job="system/com.apple.d")
+        if not os.path.exists(calls):
+            return res, []
+        with open(calls) as fh:
+            return res, fh.read().splitlines()
+
+    def test_starts_only_an_idle_job(self):
+        res, calls = self.trace(running=False)
+        self.assertEqual(calls, ["kickstart system/com.apple.d"])      # no -k: never kills a running service
+        self.assertTrue(res["trigger"]["as_root"])
+        self.assertEqual(self.trace(running=True)[1], [])
+
+    def test_failed_start_is_reported(self):
+        res, _ = self.trace(running=False, rc=113)
+        self.assertIn("kickstart system/com.apple.d` failed (Could not find service)", fstrace.empty_reason(res))
+
+    def test_which_jobs_qualify(self):
+        from machawkeye import triggers
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.executescript(db.SCHEMA)
+
+        def job(path, **details):
+            bid = con.execute("INSERT INTO binaries(path, realpath) VALUES (?, ?)", (path, path)).lastrowid
+            if details:
+                con.execute("INSERT INTO launchd_jobs(binary_id, program, details) VALUES (?, ?, ?)",
+                            (bid, path, json.dumps(details)))
+            return triggers.idle_job(con, path, 501)
+        self.assertEqual(job("/x/svc", label="a", domain="system-daemon", mach_services=["a.m"]), "system/a")
+        self.assertEqual(job("/x/agent", label="b", domain="system-agent", run_at_load=True), "gui/501/b")
+        self.assertIsNone(job("/x/calendar", label="c", domain="system-daemon", start_calendar=True))
+        self.assertIsNone(job("/sbin/shutdown", label="d", domain="system-daemon", mach_services=["d.m"]))
+        self.assertIsNone(job("/x/nojob"))
+        con.close()
+
+
 class FloroTraceTest(unittest.TestCase):
     """Runtime side of the Floro pattern, from synthetic eslogger events + real symlinks on disk."""
 
@@ -604,7 +927,7 @@ class FloroTraceTest(unittest.TestCase):
         self.link = os.path.join(self.apps, "Install macOS Test.app")
         os.symlink(self.protected, self.link)
         if os.getuid() == 0:  # model the unprivileged attacker who planted the link
-            self.who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker")
+            self.who = system.Principal(fakesys.ATTACKER_UID, {20}, "attacker", self.tmp)
             os.lchown(self.link, fakesys.ATTACKER_UID, 20)
         else:
             self.who = system.Principal.for_uid(os.getuid())
@@ -635,6 +958,33 @@ class FloroTraceTest(unittest.TestCase):
         sysf = [f for f in flagged if f["path"] == "/System/Library/Foo"][0]
         self.assertEqual(sysf["severity"], "high")                       # SIP path, no attacker link involved
 
+    def test_permission_change_on_own_protected_file_is_routine(self):
+        body = {"target": {"path": "/System/Library/Foo.db"}, "mode": 0o600}
+        flagged = fstrace.assess(fstrace.parse([self.ev("/x/d", 41, "setmode", body)], "/x/d"), self.who, True)
+        self.assertEqual([f["severity"] for f in flagged], ["low"])
+        # the same change through a link the attacker planted is still the real thing
+        body = {"target": {"path": self.protected}, "mode": 0o600}
+        lines = [self.ev("/usr/libexec/p", 40, "exec", {"target": {"executable": {"path": "/x/d"}, "audit_token":
+                                                                  {"pid": 41, "euid": 0}}, "args": ["d", self.link]}),
+                 self.ev("/x/d", 41, "setmode", body)]
+        self.assertEqual(fstrace.assess(fstrace.parse(lines, "/x/d"), self.who, True)[0]["severity"], "critical")
+
+    def test_admin_only_access_is_labelled(self):
+        shared = os.path.join(self.tmp, "Shared")
+        os.makedirs(shared)
+        path = os.path.join(shared, "key")
+        open(path, "w").close()
+        gid = os.stat(path).st_gid
+        who = system.Principal(fakesys.ATTACKER_UID + 7, {gid}, "admin", self.tmp)
+        lines = [self.ev("/x/d", 41, "open", {"file": {"path": path}, "fflag": 1})]
+        for mode, admin_only in ((0o664, True), (0o666, False)):
+            os.chmod(shared, 0o755)
+            os.chmod(path, mode)
+            with mock.patch.object(system, "ADMIN_GID", gid), mock.patch.object(fstrace, "WORLD_WRITABLE", ()):
+                f = fstrace.assess(fstrace.parse(lines, "/x/d"), who, True)[0]
+            self.assertEqual((f["severity"], f["admin_only"], f["why"]), ("medium", admin_only, "file writable"))
+            self.assertEqual("[only as an admin user]" in f["issue"], admin_only)
+
     def test_no_symlink_no_critical(self):
         os.unlink(self.link)
         os.makedirs(self.link)                                            # a real dir, not a link
@@ -662,6 +1012,588 @@ class FloroTraceTest(unittest.TestCase):
         self.assertIn(("/sbin/launchd", "/usr/libexec/system_installd"), obs)
 
 
+class MultiprocessingSafetyTest(unittest.TestCase):
+    """The scanner's worker pool must survive the 'spawn' start method (macOS)."""
+
+    def test_mhe_launcher_has_main_guard(self):
+        # Without this guard, every spawned worker re-runs the launcher -> a fresh
+        # scan each -> RuntimeError, and the parent wrote an empty DB as success.
+        mhe = os.path.join(os.path.dirname(HERE), "mhe")
+        with open(mhe) as fh:
+            src = fh.read()
+        self.assertIn('if __name__ == "__main__":', src)
+        guard = src.index('if __name__ == "__main__":')
+        self.assertLess(guard, src.index("sys.exit(main())"),
+                        "main() must be called only under the __main__ guard")
+
+    def test_scan_under_spawn_via_launcher(self):
+        """End-to-end: ./mhe scan under forced 'spawn' must use the pool and really scan."""
+        tmp = tempfile.mkdtemp(prefix="mhe_spawn_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = os.path.join(tmp, "fs")
+        # > 50 Mach-O executables so _analyze_all takes the ProcessPoolExecutor path
+        d = os.path.join(root, "usr/libexec/mhetest")
+        os.makedirs(d)
+        for i in range(60):
+            fp = os.path.join(d, "t%02d" % i)
+            with open(fp, "wb") as fh:
+                fh.write(mb.build(identifier="com.test.t%02d" % i))
+            os.chmod(fp, 0o755)  # discovery only sniffs executable files outside macOS dirs
+        db_path = os.path.join(tmp, "spawn.db")
+        env = dict(os.environ, MACHAWKEYE_MP_START="spawn", PYTHONPATH=os.path.dirname(HERE))
+        p = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "mhe"), "scan",
+                            "--sysroot", root, "-o", db_path, "-j", "4", "--as-uid", "501", "-q"],
+                           capture_output=True, text=True, env=env, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        self.assertNotIn("bootstrapping phase", p.stderr)
+        con = db.connect(db_path)
+        try:
+            n = con.execute("SELECT COUNT(*) FROM binaries").fetchone()[0]
+        finally:
+            con.close()
+        self.assertGreaterEqual(n, 50, "pool path did not scan the binaries (spawn re-entrancy?)")
+
+    def test_broken_pool_falls_back_to_serial(self):
+        from machawkeye import scanner
+        from concurrent.futures.process import BrokenProcessPool
+
+        class _DeadPool:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                raise BrokenProcessPool("simulated")
+
+            def __exit__(self, *a):
+                return False
+
+        paths = ["/bin/" + c for c in ("a", "b", "c")] * 30  # >= 50, forces the pool path
+        prog = scanner.Progress(quiet=True)
+        opts = ScanOptions(jobs=4, sysroot="/nonexistent-sysroot")
+        orig = scanner.ProcessPoolExecutor
+        scanner.ProcessPoolExecutor = _DeadPool
+        try:
+            res = scanner._analyze_all(paths, system.Principal.current(), opts, prog)
+        finally:
+            scanner.ProcessPoolExecutor = orig
+        self.assertEqual(len(res), len(paths))        # nothing silently dropped
+        self.assertTrue(getattr(prog, "pool_broken", False))
+
+
+class TriggerSafetyAndErrorsTest(unittest.TestCase):
+    def test_unsafe_clis_are_not_auto(self):
+        from machawkeye import triggers
+        triggers.SYSROOT["v"] = "/"
+        who = system.Principal.current()
+        for danger in ("/sbin/launchd", "/usr/bin/sysdiagnose", "/usr/sbin/diskutil"):
+            d = triggers._launchable(None, danger, who)
+            self.assertIsNotNone(d)
+            self.assertEqual(d["safety"], "manual", "%s should not be auto-run" % danger)
+        ok = triggers._launchable(None, "/usr/bin/some_harmless_tool", who)
+        self.assertEqual(ok["safety"], "auto")
+        app = triggers._launchable(None, "/Applications/App Store.app/Contents/MacOS/App Store", who)
+        self.assertEqual(app["safety"], "manual")
+
+    def test_readonly_database_reports_cleanly(self):
+        import sqlite3
+        from machawkeye import cli
+        tmp = tempfile.mkdtemp(prefix="mhe_ro_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        dbp = os.path.join(tmp, "x.db")
+        db.init(dbp).close()
+        orig = cli.cmd_overview
+
+        def boom(a):
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+
+        cli.cmd_overview = boom
+        buf = io.StringIO()
+        try:
+            from contextlib import redirect_stderr
+            with redirect_stderr(buf):
+                rc = cli.main(["overview", "-d", dbp])
+        finally:
+            cli.cmd_overview = orig
+        self.assertEqual(rc, 1)
+        self.assertIn("read-only", buf.getvalue())
+        self.assertNotIn("Traceback", buf.getvalue())
+
+
+class CorrelateTest(unittest.TestCase):
+    """The correlation brain: findings -> ranked door -> pivots -> prize paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        from machawkeye import correlate, sipgraph
+        cls.correlate = correlate
+        cls.tmp = tempfile.mkdtemp(prefix="mhe_corr_")
+        cls.root = os.path.join(cls.tmp, "fs")
+        os.makedirs(cls.root)
+        fakesys.build(cls.root)
+        cls.db = os.path.join(cls.tmp, "scan.db")
+        scan(ScanOptions(roots=["/"], sysroot=cls.root, output=cls.db, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
+        cls.con = db.connect(cls.db)
+        sipgraph.build(cls.con)
+        cls.paths = correlate.attack_paths(cls.con, min_severity="medium", limit=200)
+        cls.by_target = {p.target.replace(cls.root, ""): p for p in cls.paths}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_paths_assembled_and_ranked(self):
+        self.assertTrue(self.paths)
+        # ranked by score within the top (confirmed first, then score)
+        scores = [p.score for p in self.paths if not p.verdict]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        # critical paths outrank the lowest ones
+        self.assertEqual(self.paths[0].severity, "critical")
+
+    def test_severity_leads_the_ranking(self):
+        # a critical finding must never sink below a lower-severity one, or `auto` would
+        # never reach the most serious leads. Among unverified paths severity is non-increasing.
+        order = [rules.SEVERITY_ORDER.index(p.severity) for p in self.paths if not p.verdict]
+        self.assertEqual(order, sorted(order))
+
+    def test_commands_carry_db_and_real_uid(self):
+        from machawkeye import correlate
+        paths = correlate.attack_paths(self.con, min_severity="medium", db_path="/tmp/custom.db")
+        allcmds = [c for p in paths for c in p.next_commands]
+        self.assertTrue(allcmds)
+        self.assertTrue(any("-d '/tmp/custom.db'" in c for c in allcmds), "commands omit -d <db>")
+        # a launchctl trigger must use a numeric uid, not an unexpanded $(id -u)
+        trigs = [p.reachability.get("trigger") or "" for p in paths]
+        self.assertFalse(any("$(id -u)" in t for t in trigs), "trigger has an unexpanded $(id -u)")
+
+    def test_active_door_picks_a_probeable_secondary(self):
+        # regression: a path whose easiest door has no unattended test (DYLD_INSERT) must still
+        # be verified through a later door that does (a task port), not skipped entirely.
+        from machawkeye import auto
+        import types
+        e_insert = types.SimpleNamespace(rule="INJ-DYLD-INSERT", kind="inject-dylib", finding_id=1, verdict=None)
+        e_port = types.SimpleNamespace(rule="INJ-TASK-PORT", kind="ipc", finding_id=2, verdict=None)
+        path = types.SimpleNamespace(entries=[e_insert, e_port])
+        picked = auto._pick_active_door(path, is_root=False)
+        self.assertIsNotNone(picked, "a probeable secondary door was skipped")
+        self.assertEqual(picked[0].rule, "INJ-TASK-PORT")
+        self.assertTrue(picked[1].get("probe"))
+        # with no runnable door at all, we get None
+        only_insert = types.SimpleNamespace(entries=[e_insert])
+        self.assertIsNone(auto._pick_active_door(only_insert, is_root=False))
+        # a trace-only door needs root: skipped without it, taken with it
+        e_trace = types.SimpleNamespace(rule="FS-LAUNCHD-WRITABLE", kind="fs-write", finding_id=3, verdict=None)
+        trace_path = types.SimpleNamespace(entries=[e_trace])
+        self.assertIsNone(auto._pick_active_door(trace_path, is_root=False))
+        self.assertIsNotNone(auto._pick_active_door(trace_path, is_root=True))
+
+    @staticmethod
+    def _trace_checks(fs_status, fs_detail, probe=None, flagged=(), results=()):
+        out = [{"id": "fs", "status": fs_status, "detail": fs_detail, "evidence": {"flagged": list(flagged)}}]
+        if probe:
+            out.append({"id": "probe_tmp", "status": probe, "detail": "probe", "evidence": {"results": list(results)}})
+        return out
+
+    def test_trace_outcome_separates_no_data_from_a_real_result(self):
+        from machawkeye import verify
+        T, M, I, R = self._trace_checks, verify.MANUAL, verify.INFO, verify.REFUTED
+        idle = "the target did not run during the trace: find a trigger"
+        medium = {"severity": "medium", "op": "open", "path": "/tmp/x", "issue": "editable"}
+        low = dict(medium, severity="low")
+        cases = [("no-data", T(M, idle, M)), ("not-reached", T(I, "ops", M)), ("safe", T(I, "ops", R)),
+                 ("lead", T(I, "ops", M, [medium])), ("not-reached", T(I, "ops", M, [low])),
+                 ("lead", T(I, "ops", M, results=[{"read_only": True}])), ("nothing", T(I, "ops", I))]
+        for code, checks in cases:
+            self.assertEqual(verify.outcome(M, checks)["code"], code)
+        self.assertEqual(verify.outcome(M, cases[0][1])["text"], idle)
+        self.assertEqual(verify.outcome(verify.CONFIRMED, cases[0][1])["code"], "confirmed")
+        # never traced: no outcome at all, so nothing is counted as tested
+        self.assertIsNone(verify.outcome(M, []))
+        self.assertIsNone(verify.outcome(M, T(M, "not traced (add --trace SECONDS)")))
+
+    def test_auto_reports_how_each_trace_ended(self):
+        from machawkeye import auto, correlate, triggers, ui, verify, views
+        con = sqlite3.connect(":memory:")
+        self.con.commit()
+        self.con.backup(con)
+        con.row_factory = sqlite3.Row
+        idle = "the target did not run during the trace: find a trigger"
+
+        def fake_verify(_con, f, _opts):
+            v = verify.Verification(f["id"], f["rule"], f["path"], f["severity"], f["severity"])
+            v.checks = [verify.Check("fs", "fs", verify.MANUAL, idle, {"flagged": []})]
+            return v
+        live = views.overview(con)
+        live["meta"]["sysroot"] = "/"
+        lines = []
+        with mock.patch.object(auto.system, "IS_MACOS", True), mock.patch("os.getuid", return_value=0), \
+                mock.patch.object(auto.views, "overview", return_value=live), \
+                mock.patch.object(triggers, "auto"), mock.patch.object(auto, "_active_opts_for",
+                                                                       return_value={"trace": 1}), \
+                mock.patch.object(verify, "verify_finding", side_effect=fake_verify):
+            res = auto.run(con, {"active": True, "active_limit": 2}, log=lines.append)
+        self.assertEqual(res["verified"], 2)
+        self.assertEqual(sum(idle in x for x in lines), 2, "each verification must log how it ended")
+        self.assertEqual(res["summary"]["outcomes"], {"no-data": 2})
+        self.assertEqual(res["summary"]["refuted_doors"], 0)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            correlate.render_text(res["paths"], ui)
+        out = buf.getvalue()
+        self.assertIn("2 tested without a verdict", out)
+        self.assertNotIn("none verified yet", out)
+        self.assertIn("rules nothing out", out)
+        self.assertIn("tested: no usable trace", correlate.render_markdown(res["paths"]))
+        self.assertNotIn("report --finding", out)
+        con.close()
+
+    def test_refuted_door_rolls_up_and_counts_without_closing_a_live_path(self):
+        from machawkeye import correlate
+        E = correlate.Entry
+        insert = E(1, "INJ-DYLD-INSERT", "DYLD_INSERT", "t", "critical", 60, "inject-dylib", "", "")
+        port_ref = E(2, "INJ-TASK-PORT", "task port", "t", "info", 70, "ipc", "false-positive", "")
+        # a live door plus a refuted one: path stays open, not false-positive
+        self.assertEqual(correlate._rollup_verdict([insert, port_ref]), "")
+        # every door refuted: the path is closed
+        self.assertEqual(correlate._rollup_verdict([port_ref]), "false-positive")
+        # a confirmed door wins over everything
+        conf = E(3, "FS-LAUNCHD-WRITABLE", "launchd", "t", "critical", 95, "fs-write", "confirmed", "")
+        self.assertEqual(correlate._rollup_verdict([conf, port_ref]), "confirmed")
+        # the summary surfaces the ruled-out door so an --active run shows its work
+        path = correlate.AttackPath(
+            target="/x", is_apple=False, prize="root", prize_caps=[], prize_score=80,
+            entries=[insert, port_ref], pivots=[], reachability={}, severity="critical",
+            confidence="high", verdict="", score=1.0, finding_ids=[1, 2], next_commands=[])
+        self.assertEqual(correlate.summary([path])["refuted_doors"], 1)
+
+    def test_active_dedup_groups_vendor_copies_but_not_distinct_products(self):
+        from machawkeye import correlate
+        # 13 .NET copies share a product id (hash stripped); two other MS products stay distinct
+        def path(ident):
+            e = correlate.Entry(1, "INJ-TASK-PORT", "task port", "t", "critical", 70, "ipc")
+            return correlate.AttackPath(
+                target="/x/" + ident, is_apple=False, prize="root", prize_caps=[], prize_score=80,
+                entries=[e], pivots=[], reachability={}, severity="critical", confidence="high",
+                verdict="", score=1.0, finding_ids=[1], next_commands=[], identifier=ident,
+                team_id="UBF8T346G9")
+        made = [path("dotnet-%08xabcd" % i) for i in range(13)]
+        made += [path("com.microsoft.VSCode"), path("com.microsoft.edgemac")]
+        keys = {correlate.group_key(p, p.entries[0].rule) for p in made}
+        # 13 dotnet copies collapse to one; the two other products keep their own slots
+        self.assertEqual(len(keys), 3)
+
+    def test_sibling_copy_annotated_when_one_is_tested(self):
+        from machawkeye import correlate
+        def path(ident, verdict):
+            e = correlate.Entry(1, "INJ-TASK-PORT", "task port", "t", "critical", 70, "ipc", verdict=verdict)
+            return correlate.AttackPath(
+                target="/x/" + ident, is_apple=False, prize="root", prize_caps=[], prize_score=80,
+                entries=[e], pivots=[], reachability={}, severity="critical", confidence="high",
+                verdict="", score=1.0, finding_ids=[1], next_commands=[], identifier=ident,
+                team_id="UBF8T346G9")
+        tested = path("dotnet-aaaaaaaa11", "false-positive")
+        sibling = path("dotnet-bbbbbbbb22", "")
+        other = path("com.microsoft.VSCode", "")
+        correlate.annotate_siblings([tested, sibling, other])
+        self.assertIn("equivalent copy", sibling.entries[0].note)
+        self.assertEqual(sibling.entries[0].verdict, "", "a sibling must not be marked refuted")
+        self.assertEqual(other.entries[0].note, "", "an unrelated product must not be annotated")
+        # a copy whose door was ruled out elsewhere is demoted below an untouched same-sev lead
+        self.assertLess(sibling.score, other.score)
+
+    def test_dylib_hijack_into_root_daemon(self):
+        p = self.by_target.get("/usr/libexec/tccdeputyd")
+        self.assertIsNotNone(p, "no path for tccdeputyd")
+        self.assertEqual(p.prize, "root")
+        self.assertIn("INJ-DYLIB-HIJACK", [e.rule for e in p.entries])
+        # doors are ranked easiest-first (confirmed ones float up, then ease). The exact top door
+        # depends on the host's permission model (a writable launchd job may outrank a dylib hijack
+        # on macOS), so assert the ordering invariant rather than a specific rule.
+        unverified = [e for e in p.entries if not e.verdict]
+        self.assertEqual([e.ease for e in unverified], sorted((e.ease for e in unverified), reverse=True))
+        # reachable via its mach service
+        self.assertTrue(any("mach service" in h for h in p.reachability["how"]))
+
+    def test_multiple_doors_grouped_under_one_target(self):
+        p = self.by_target.get("/Library/PrivilegedHelperTools/com.vendor.helper")
+        self.assertIsNotNone(p)
+        ruleset = {e.rule for e in p.entries}
+        self.assertIn("FS-LAUNCHD-WRITABLE", ruleset)
+        self.assertTrue(len(p.entries) >= 2, "doors not grouped: %s" % ruleset)
+
+    def test_writable_launchd_plist_is_root(self):
+        p = next((v for k, v in self.by_target.items() if k.endswith("com.vendor.updater.plist")), None)
+        self.assertIsNotNone(p, "no writable-plist path")
+        self.assertEqual(p.prize, "root")
+        self.assertTrue(any("RunAtLoad" in h or "launchd" in h for h in p.reachability["how"]))
+        self.assertTrue(p.reachability["trigger"])
+
+    def test_writable_agent_plist_is_not_root(self):
+        """Agents run as the user who logs in: a writable agent plist gives their session, not root."""
+        db_copy = os.path.join(self.tmp, "agent.db")
+        shutil.copy(self.db, db_copy)
+        con = db.connect(db_copy)
+        try:
+            con.execute("UPDATE launchd_jobs SET domain='agent', user='(console user)' "
+                        "WHERE plist_path LIKE '%com.vendor.updater.plist'")
+            p = next(p for p in correlate.attack_paths(con) if p.target.endswith("com.vendor.updater.plist"))
+        finally:
+            con.close()
+        self.assertEqual((p.prize, p.prize_score), ("user session", 30))
+
+    def test_floro_sip_inheritance_pivot(self):
+        """system_installd -> shove: the reference SIP-inheritance chain is spliced as a pivot."""
+        p = next((v for k, v in self.by_target.items() if k.endswith("/Resources/shove")), None)
+        self.assertIsNotNone(p, "no shove path")
+        self.assertEqual(p.prize, "SIP bypass")
+        self.assertTrue(p.pivots, "no SIP pivot on shove")
+        self.assertIn("system_installd", p.pivots[0].label)
+        self.assertIn("shove", p.pivots[0].label)
+
+    def test_verdict_confirmed_boosts_and_reorders(self):
+        from machawkeye import correlate
+        p = self.by_target["/usr/libexec/tccdeputyd"]
+        fid = p.finding_ids[0]
+        base = correlate.attack_paths(self.con, min_severity="medium")
+        base_score = {x.target: x.score for x in base}[p.target]
+        # confirm the top finding of this path, re-correlate: it must be marked confirmed, score up, and float to the top
+        v = verify.verify_finding(self.con, verify.resolve_finding(self.con, str(fid))[0], {})
+        verify.save(self.con, v, {})
+        after = correlate.attack_paths(self.con, min_severity="medium")
+        cp = {x.target: x for x in after}[p.target]
+        self.assertEqual(cp.verdict, "confirmed")
+        self.assertEqual(cp.entries[0].verdict, "confirmed")
+        self.assertGreater(cp.score, base_score)
+        self.assertEqual(after[0].verdict, "confirmed")
+
+    def test_false_positive_door_excluded(self):
+        from machawkeye import correlate
+        # a refuted finding must not seed a path on its own
+        paths = correlate.attack_paths(self.con, min_severity="low")
+        for p in paths:
+            self.assertNotEqual(p.verdict, "false-positive")
+
+    def test_render_and_report_integration(self):
+        from machawkeye import correlate, ui
+        md = correlate.render_markdown(self.paths)
+        self.assertIn("correlated attack paths", md.lower())
+        self.assertIn("->", md)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            correlate.render_text(self.paths, ui, limit=5, verbose=True)
+        self.assertIn("Attack paths", buf.getvalue())
+        rep = report.markdown(self.con, "low")
+        self.assertIn("Correlated attack paths", rep)
+
+    def test_cli_auto_offline_and_paths(self):
+        for argv in (["paths", "-d", self.db, "-s", "high"],
+                     ["auto", "--no-scan", "-o", self.db, "--active", "-s", "high", "-q"]):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertIn("->", buf.getvalue())
+        # --json is machine readable
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.main(["paths", "-d", self.db, "--json"])
+        payload = json.loads(buf.getvalue())
+        self.assertIn("paths", payload)
+        self.assertIn("summary", payload)
+
+    def test_server_api_paths(self):
+        httpd, app = make_server(self.db, "127.0.0.1", 0)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/api/paths?min=high" % port,
+                                         headers={"X-MHE-Token": app.token, "Host": "127.0.0.1"})
+            data = json.loads(urllib.request.urlopen(req, timeout=5).read())
+            self.assertIn("paths", data)
+            self.assertIn("summary", data)
+            self.assertTrue(all("prize" in p for p in data["paths"]))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class CodeScanTest(unittest.TestCase):
+    """How the code opens a fixed temp path, read from arm64 instructions."""
+    OPEN, HELPER, CODE, TEXT = 0x9000, 0x9100, 0x1000, 0x2000  # stub, internal function, code and string addresses
+
+    def uses(self, build, path="/tmp/x"):
+        """``build(emit, here)`` writes the instructions; returns (calls that got the path, lost references)."""
+        words = []
+        build(lambda *w: words.extend(w), lambda: self.CODE + 4 * len(words))
+        code = types.SimpleNamespace(tracked={self.TEXT: path}, names={self.OPEN: "_open"}, gates=frozenset(),
+                                     lows={self.TEXT & 0xFFF: {path}}, pointers={}, selectors={},
+                                     paths_at=lambda a: {path} if a == self.TEXT else set())
+        fn = codescan._Function(words, self.CODE, code)
+        fn.run()
+        got = [codescan.classify(None, name, 0, st, path) for _pc, name, _to, st in fn.calls if 0 in st and st[0][1]]
+        return got, bool(fn.suspects or fn.lost or set(fn.sites) - fn.used)
+
+    def path_in(self, reg, pc):  # adr reg, TEXT
+        off = self.TEXT - pc
+        return 0x10000000 | (off & 3) << 29 | (off >> 2) << 5 | reg
+
+    @staticmethod
+    def flags(value, reg=1):  # movz + movk
+        return [0x52800000 | (value & 0xFFFF) << 5 | reg, 0x72A00000 | (value >> 16) << 5 | reg]
+
+    @staticmethod
+    def call(target, pc):
+        return 0x94000000 | ((target - pc) >> 2) & 0x3FFFFFF
+
+    def one_open(self, flags):
+        def build(emit, here):
+            emit(self.path_in(0, here()), *self.flags(flags))
+            emit(self.call(self.OPEN, here()), 0xD65F03C0)  # ret
+        return build
+
+    def test_open_flags_decide_the_verdict(self):
+        for flags, kind, nested in ((0x601, "write", "write"),            # O_WRONLY|O_CREAT|O_TRUNC
+                                    (0xE01, "safe", "write"),             # + O_EXCL
+                                    (0x701, "nofollow", "write"),         # + O_NOFOLLOW: a hard link still works
+                                    (0x20000601, "nofollow", "nofollow"),  # + O_NOFOLLOW_ANY
+                                    (0x20000A01, "safe", "safe"),
+                                    (0x0, "read", "read"),
+                                    (0x100000, "unknown", "unknown")):    # O_DIRECTORY
+            got, lost = self.uses(self.one_open(flags))
+            self.assertEqual(([k for k, _ in got], lost), ([kind], False), hex(flags))
+            got, _ = self.uses(self.one_open(flags), "/tmp/dir/x")  # someone else may own /tmp/dir
+            self.assertEqual([k for k, _ in got], [nested], hex(flags))
+
+    def test_flags_chosen_at_run_time_are_not_guessed(self):
+        def build(emit, here):
+            emit(self.path_in(0, here()), *self.flags(0xE01))
+            emit(0x34000000 | 3 << 5 | 2)     # cbz w2, +12: skips the next two instructions
+            emit(*self.flags(0x601))
+            emit(self.call(self.OPEN, here()), 0xD65F03C0)
+        got, _ = self.uses(build)
+        self.assertEqual([k for k, _ in got], ["unknown"])
+
+    def test_references_that_escape_are_reported(self):
+        def stored(emit, here):
+            emit(self.path_in(8, here()), 0xF90003E8, 0xD65F03C0)  # str x8, [sp]
+        self.assertEqual(self.uses(stored), ([], True))
+
+        def handed_over(emit, here):
+            emit(self.path_in(0, here()))
+            emit(self.call(self.HELPER, here()), 0xD65F03C0)
+        self.assertEqual([k for k, _ in self.uses(handed_over)[0]], ["unknown"])
+
+        def half_seen(emit, here):  # add x0, x8, #low bits of the string, with x8 unknown
+            emit(0x91000000 | (self.TEXT & 0xFFF) << 10 | 8 << 5)
+        self.assertEqual(self.uses(half_seen), ([], True))
+
+        def copied(emit, here):  # ldr q0, [x8]: the text itself is read, as an inlined strcpy does
+            emit(self.path_in(8, here()), 0x3DC00100, 0xD65F03C0)
+        self.assertEqual(self.uses(copied), ([], True))
+
+    def test_rule_lowers_only_what_is_understood(self):
+        def severity(**verdicts):
+            uses = {"/tmp/" + p: {"verdict": v, "unresolved": 0, "uses": [
+                {"kind": "write" if v == "write" else "safe", "call": "open()", "at": "0x1"}]}
+                for p, v in verdicts.items() if v}
+            f = {"path": "/usr/libexec/x", "run_as_root": True, "imports": {}, "tmp_uses": uses,
+                 "interesting_strings": ["/tmp/" + p for p in verdicts]}
+            return [x for x in rules.evaluate(f) if x.rule == "FS-TMP-RACE"][0]
+        self.assertEqual(severity(a="safe", b="safe").severity, "low")
+        self.assertEqual(severity(a="safe", b="limited").severity, "medium")
+        self.assertEqual(severity(a="safe", b="unknown").severity, "high")
+        self.assertEqual(severity(a="safe", b=None).severity, "high")  # no code reference found
+        found = severity(a="safe", b="write")
+        self.assertEqual(found.severity, "high")
+        self.assertIn("/tmp/b: open() (a planted link can redirect the write)", found.detail)
+
+    def test_redirectable_write_is_an_easier_door(self):
+        def finding(**use):
+            return {"evidence": {"uses": {"/tmp/a": {"verdict": "write", "uses": [dict(use, call="open()")]}}}}
+        self.assertTrue(correlate._redirectable_write(finding(kind="write")))
+        self.assertFalse(correlate._redirectable_write(finding(kind="write", gated=True)))
+        self.assertFalse(correlate._redirectable_write(finding(kind="safe")))
+        self.assertFalse(correlate._redirectable_write({"evidence": {}}))
+
+    SOURCE = """
+        int open(const char *, int, ...); int close(int); int access(const char *, int);
+        int snprintf(char *, unsigned long, const char *, ...); int os_variant_has_internal_content(const char *);
+        #define NEW __attribute__((noinline))
+        NEW void a(void) { close(open("/tmp/follows", 0x601, 0600)); }
+        NEW void b(void) { close(open("/var/tmp/exclusive", 0xe01, 0600)); }
+        NEW void c(int n) { char p[99]; snprintf(p, 99, "%s.%d", "/tmp/built", n); close(open(p, 0x601, 0600)); }
+        const char *const table[] = {"/tmp/in_table", "/tmp/other"};
+        NEW void d(int n) { close(open(table[n], 0xe01, 0600)); close(open("/tmp/in_table", 0xe01, 0600)); }
+        NEW void e(void) { if (os_variant_has_internal_content("x")) close(open("/tmp/gated", 0x601, 0600)); }
+        NEW void f(void) { access("/tmp/checked", 0); }
+        NEW void g(int n) { access(n ? "run /tmp/checked2" : "/tmp/checked2", 0); }
+        NEW void h(void) { if (!access("/tmp/folder", 0)) close(open("/tmp/folder/file", 0x601, 0600)); }
+        NEW int helper(const char *p, int flags) { int fd = open(p, flags, 0600); close(fd); return fd * 2; }
+        NEW void i(void) { helper("/tmp/helper_safe", 0xe01); helper("/tmp/helper_write", 0x601); }
+        int *__error(void); char *strdup(const char *); void free(void *);
+        NEW int fresh(const char *p) {
+            *__error() = 0;  // p is still in its argument register here
+            char *q = strdup(p); int fd = open(q, 0xe01, 0600); free(q); return fd + 1;
+        }
+        NEW void j(void) { fresh("/tmp/copied"); }
+        int main(int n, char **v) { a(); b(); c(n); d(n); e(); f(); g(n); h(); i(); j(); return 0; }
+    """
+    OBJC = """
+        __attribute__((objc_root_class)) @interface NSObject @end
+        @interface NSString : NSObject @end
+        @interface NSURL : NSObject + (NSURL *)fileURLWithPath:(NSString *)p; @end
+        @interface NSData : NSObject
+        + (NSData *)dataWithContentsOfFile:(NSString *)p;
+        - (signed char)writeToURL:(NSURL *)u atomically:(signed char)a;
+        - (signed char)writeToFile:(NSString *)p atomically:(signed char)a;
+        @end
+        int main(void) {
+            NSData *d = [NSData dataWithContentsOfFile:@"/tmp/read"];
+            [d writeToFile:@"/tmp/file" atomically:1];
+            return [d writeToURL:[NSURL fileURLWithPath:@"/tmp/url"] atomically:1];
+        }
+    """
+
+    def compiled(self, source, ext):
+        lld = shutil.which("ld64.lld") or shutil.which("ld64.lld-18")
+        if not shutil.which("clang") or not (sys.platform == "darwin" or lld):
+            self.skipTest("no compiler for macOS binaries")
+        tmp = tempfile.mkdtemp(prefix="mhe_code_")
+        try:
+            src, obj, out = (os.path.join(tmp, n) for n in ("t" + ext, "t.o", "t"))
+            with open(src, "w") as fh:
+                fh.write(source)
+            cc = ["clang", "-target", "arm64-apple-macos13", "-Os", "-w"]
+            cc.append("-fobjc-arc" if ext == ".m" else "-fno-builtin")
+            subprocess.check_call(cc + ["-c", src, "-o", obj])
+            if sys.platform == "darwin":
+                subprocess.check_call(cc + ["-Wl,-undefined,dynamic_lookup", "-framework", "Foundation", obj, "-o", out])
+            else:
+                subprocess.check_call([lld, "-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-undefined",
+                                       "dynamic_lookup", "-fixup_chains", "-e", "_main", "-o", out, obj])
+            return macho.parse(out).preferred.tmp_uses
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_compiled_c(self):
+        uses = self.compiled(self.SOURCE, ".c")
+        self.assertEqual({p: u["verdict"] for p, u in uses.items()}, {
+            "/tmp/follows": "write", "/var/tmp/exclusive": "safe", "/tmp/built": "unknown", "/tmp/in_table": "unknown",
+            "/tmp/other": "unknown", "/tmp/gated": "write", "/tmp/checked": "safe", "/tmp/checked2": "unknown",
+            "/tmp/folder": "unknown", "/tmp/folder/file": "write",
+            "/tmp/helper_safe": "safe", "/tmp/helper_write": "write", "/tmp/copied": "safe"})
+        self.assertEqual(uses["/tmp/follows"]["uses"][0]["call"], "open(O_WRONLY|O_CREAT|O_TRUNC)")
+        self.assertTrue(uses["/tmp/gated"]["uses"][0]["gated"])
+        self.assertNotIn("gated", uses["/tmp/follows"]["uses"][0])
+
+    def test_compiled_objc(self):
+        uses = self.compiled(self.OBJC, ".m")
+        self.assertEqual({p: (u["verdict"], u["uses"][0]["call"]) for p, u in uses.items()}, {
+            "/tmp/read": ("limited", "dataWithContentsOfFile:"), "/tmp/file": ("write", "writeToFile:atomically:"),
+            "/tmp/url": ("write", "writeToURL:atomically:")})
+
+
 class RulesUnitTest(unittest.TestCase):
     def test_derive_prizes(self):
         f = {"path": "/x", "entitlements": {"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"],
@@ -672,9 +1604,137 @@ class RulesUnitTest(unittest.TestCase):
         self.assertFalse(f["dyld_env_allowed"])
         self.assertEqual(f["prizes"][0]["cap"], "TCC Full Disk Access")
 
+    def test_deputy_that_checks_its_clients_is_low(self):
+        def severity(**facts):
+            f = dict({"path": "/usr/libexec/x", "mach_services": ["com.x"], "imports": {},
+                      "entitlements": {"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"]}}, **facts)
+            return [x for x in rules.evaluate(f) if x.rule == "IPC-TCC-DEPUTY"][0].severity
+        self.assertEqual(severity(), "medium")
+        self.assertEqual(severity(imports={"client_entitlement": ["_xpc_connection_copy_entitlement_value"]}), "low")
+        self.assertEqual(severity(objc_markers=["valueForEntitlement:"]), "low")
+        # may only read its own entitlements
+        self.assertEqual(severity(imports={"sec_task": ["_SecTaskCopyValueForEntitlement"]}), "medium")
+        self.assertEqual(severity(imports={"sec_task": ["_SecTaskCopyValueForEntitlement",
+                                                        "_SecTaskCreateWithAuditToken"]}), "low")
+        # another way in that no entitlement protects
+        self.assertEqual(severity(objc_markers=["valueForEntitlement:"], is_bundle_main=True,
+                                  bundle_info={"url_schemes": ["x"]}), "medium")
+
     def test_rules_never_crash_on_minimal_facts(self):
         f = {"path": "/x"}
         self.assertEqual(rules.evaluate(f), [])
+
+    def test_writable_binary_severity_tracks_real_escalation(self):
+        # a writable binary only escalates when the capability survives a swap or it's injectable
+        def sev_for(**over):
+            f = {"path": "/A.app/Contents/MacOS/A", "writable": True, "writable_reason": "file writable",
+                 "prize_score": 70, "tcc_grants": [], "signed": True, "adhoc": False,
+                 "prizes": [{"weight": 70, "cap": "TCC Camera", "source": "tcc-db", "key": "c"}],
+                 "lib_validation_off": False, "get_task_allow": False, "dyld_env_allowed": False,
+                 "is_apple": False, "owner": "tris", "mode": "0755"}
+            f.update(over)
+            out = list(rules.r_writable_binary(f))
+            return out[0].severity if out else None
+        # hardened, signed, no path-based grant, not injectable -> dead end (iTerm/Claude case)
+        self.assertEqual(sev_for(), "low")
+        # setuid or root -> replacing the binary runs as root
+        self.assertEqual(sev_for(suid=True), "critical")
+        self.assertEqual(sev_for(run_as_root=True), "critical")
+        # injectable (library validation off) -> a payload rides the next launch
+        self.assertEqual(sev_for(lib_validation_off=True), "high")
+        # a path-based TCC grant survives the swap
+        self.assertEqual(sev_for(tcc_grants=[{"client_type": 1}]), "high")
+        # a debugger extension in your own home folder holds nothing you lack
+        dbg = [{"weight": 60, "cap": "debugger", "source": "entitlement", "key": "d"}]
+        self.assertEqual(sev_for(lib_validation_off=True, prizes=dbg), "low")
+        self.assertEqual(sev_for(lib_validation_off=True, prizes=dbg, run_as_root=True), "critical")
+
+    def test_unreadable_tcc_is_not_reported_as_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "TCC.db")
+            with open(bad, "w") as fh:
+                fh.write("not a database")
+            warnings, unread = [], []
+            self.assertEqual(system.read_tcc([(bad, "user"), (d + "/none.db", "system")], warnings, unread), [])
+            self.assertEqual((unread, len(warnings)), (["user"], 1))
+            with mock.patch("machawkeye.system.os.stat", side_effect=PermissionError(1, "Operation not permitted")):
+                system.read_tcc([(bad, "user")], warnings, unread)
+            self.assertEqual(unread, ["user", "user"])
+
+    def test_user_tcc_database_of_macos_27(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = os.path.join(root, "Users", "alice")
+            os.makedirs(home)
+            warnings, unread = [], []
+            self.assertEqual(system.read_tcc(system.default_tcc_dbs(root), warnings, unread), [])
+            self.assertEqual((unread, len(warnings)), (["user"], 1))  # moved, not empty
+            new = system.rooted(root, system.PROTECTED_TCC.replace("*", "0A1B"))
+            os.makedirs(os.path.dirname(new))
+            con = sqlite3.connect(new)
+            con.execute("CREATE TABLE access (service TEXT, client TEXT, client_type INTEGER, auth_value INTEGER)")
+            con.execute("INSERT INTO access VALUES ('kTCCServiceMicrophone', 'com.chat.app', 0, 2)")
+            con.commit()
+            con.close()
+            warnings, unread = [], []
+            rows = system.read_tcc(system.default_tcc_dbs(root), warnings, unread)
+            self.assertEqual([(r["client"], r["db"]) for r in rows], [("com.chat.app", "user")])
+            self.assertEqual((unread, warnings), ([], []))
+
+    def test_dylib_severity_follows_the_prize(self):
+        def sev(rule, weight, cap, source="entitlement", **over):
+            f = {"path": "/x", "lib_validation_off": True, "lib_validation_off_reasons": ["r"], "is_apple": False,
+                 "prizes": [{"weight": weight, "cap": cap, "source": source, "key": "k"}],
+                 "dylibs": [{"hijackable": True, "relative": True, "raw": "@rpath/a.dylib", "resolved": "/a.dylib"}]}
+            f.update(over)
+            return [x.severity for x in rule(f)]
+        hijack, relocate = rules.r_dylib_hijack, rules.r_relocation
+        self.assertEqual(sev(hijack, 60, "debugger"), ["low"])
+        self.assertEqual(sev(hijack, 60, "debugger", run_as_root=True), ["critical"])
+        self.assertEqual(sev(hijack, 60, "TCC Camera"), ["high"])
+        self.assertEqual(sev(hijack, 90, "TCC Full Disk Access"), ["critical"])
+        # grants unknown: an app that asks for the microphone may hold one we could not see
+        mic = {"entitlements": {"com.apple.security.device.audio-input": True}}
+        self.assertEqual(sev(hijack, 60, "debugger", tcc_unread=["user", "system"], **mic), ["medium"])
+        self.assertEqual(sev(hijack, 60, "debugger", tcc_unread=["system"], **mic), ["low"])
+        self.assertEqual(sev(hijack, 60, "debugger", tcc_unread=["user"]), ["low"])
+        self.assertEqual(sev(relocate, 60, "debugger"), [])
+        self.assertEqual(sev(relocate, 45, "x"), ["medium"])
+        self.assertEqual(sev(relocate, 90, "x"), ["critical"])
+        self.assertEqual(sev(relocate, 90, "TCC Full Disk Access", source="tcc-db(user)"), [])
+
+    def test_injection_severity_tracks_privilege_boundary(self):
+        # injecting into a debuggable binary you run as yourself gains nothing you don't have;
+        # it only becomes severe when the target runs privileged or holds a real capability.
+        def mk(prizes, **extra):
+            f = {"path": "/x", "dyld_env_allowed": True, "dyld_env_reasons": ["r"], "lib_validation_off": True,
+                 "lib_validation_off_reasons": ["r"], "get_task_allow": True, "imports": {"dlopen": ["x"]},
+                 "dylibs": [], "is_apple": False, "platform_binary": False, "cs_flag_names": ["get-task-allow"],
+                 "prizes": prizes, "tcc_prize_score": 0}
+            ws = sorted((p["weight"] for p in prizes), reverse=True)
+            sc = min(100, ws[0] + sum(3 for _ in ws[1:4])) if ws else 0
+            f["prize_score"] = f["launch_prize_score"] = f["ent_prize_score"] = sc
+            f.update(extra)
+            return f
+        dbg = mk([{"weight": 60, "cap": "debugger", "source": "entitlement", "key": "d"}])
+        self.assertEqual([x.severity for x in rules.r_dyld_insert(dbg)], ["low"])
+        self.assertEqual([x.severity for x in rules.r_task_port(dbg)], ["low"])
+        self.assertEqual(list(rules.r_dlopen(dbg)), [])  # no real escalation -> no dlopen lead
+        root = mk([{"weight": 80, "cap": "root", "source": "runs as root", "key": "root"},
+                   {"weight": 60, "cap": "debugger", "source": "entitlement", "key": "d"}], run_as_root=True)
+        self.assertEqual([x.severity for x in rules.r_dyld_insert(root)], ["high"])
+        fda = mk([{"weight": 85, "cap": "TCC Full Disk Access", "source": "tcc-db", "key": "fda"}])
+        self.assertEqual([x.severity for x in rules.r_dyld_insert(fda)], ["critical"])
+
+    def test_always_running_daemon_triggers_not_credited(self):
+        from machawkeye import triggers
+        con = db.init(":memory:")
+        con.execute("INSERT INTO binaries(id, path) VALUES (1, '/usr/libexec/alwayson')")
+        con.execute("INSERT INTO launchd_jobs(binary_id, label, run_at_load, keep_alive) VALUES (1, 'x', 1, 0)")
+        con.execute("INSERT INTO binaries(id, path) VALUES (2, '/usr/libexec/ondemand')")
+        con.commit()
+        self.assertTrue(triggers._always_running(con, "/usr/libexec/alwayson"))
+        self.assertFalse(triggers._always_running(con, "/usr/libexec/ondemand"))
+        con.close()
 
 
 if __name__ == "__main__":

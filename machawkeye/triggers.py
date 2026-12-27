@@ -29,12 +29,37 @@ from typing import Any, Dict, List, Optional
 from . import system, views
 
 CLI_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/local/bin/", "/opt/homebrew/bin/")
+# CLIs we must never auto-run even with `-h`: they can change the machine's state, take a long
+# time, or are the init system itself. They stay listed as candidates but as "manual".
+UNSAFE_CLI = {"launchd", "shutdown", "reboot", "halt", "sysdiagnose", "spindump", "rm", "dd", "mkfs",
+              "kextload", "kextunload", "csrutil", "nvram", "fdesetup", "diskutil", "pmset", "systemsetup",
+              "scutil", "killall", "kill", "pkill", "softwareupdate", "installer", "bless", "tmutil",
+              "mount", "umount", "fsck", "purge", "reset", "erase", "nologin", "halt", "init"}
+# Apps that are disruptive to pop open unattended.
+UNSAFE_APPS = {"Setup Assistant", "Installer", "Installer Progress", "Migration Assistant",
+               "Disk Utility", "App Store", "Dock", "ManagedClient", "XProtect", "SystemUIServer",
+               "loginwindow", "Finder"}
 
 
 def _jobs_for(con, b: Dict[str, Any]) -> List[Dict[str, Any]]:
     rows = con.execute("SELECT details FROM launchd_jobs WHERE binary_id=? OR program=? OR program=?",
                        (b["id"], b["path"], b.get("realpath") or b["path"])).fetchall()
     return [json.loads(r[0] or "{}") for r in rows]
+
+
+def _always_running(con, path: str) -> bool:
+    """True if the target is a RunAtLoad/KeepAlive launchd daemon.
+
+    Such a daemon is already running, so the eslogger baseline (which only sees *new* execs) never
+    observes its self-start, and any "it ran" during a trigger trace is coincidental. We know it is
+    reachable at boot/login already, so no discovered trigger should be credited for it."""
+    try:
+        r = con.execute("SELECT 1 FROM launchd_jobs j LEFT JOIN binaries b ON b.id=j.binary_id "
+                        "WHERE (b.path=? OR j.program=?) AND (j.run_at_load=1 OR j.keep_alive=1) LIMIT 1",
+                        (path, path)).fetchone()
+        return bool(r)
+    except Exception:
+        return False
 
 
 SYSROOT = {"v": "/"}
@@ -47,9 +72,12 @@ def _launchable(con, path: str, who: system.Principal) -> Optional[Dict[str, Any
         path = path[len(sr.rstrip("/")):]
     if ".app/Contents/MacOS/" in path:
         app = path.split("/Contents/MacOS/")[0]
-        return {"cmd": "open -a '%s'" % app, "safety": "auto", "how": "open the app"}
+        app_name = os.path.basename(app)[:-len(".app")] if app.endswith(".app") else os.path.basename(app)
+        safe = app_name not in UNSAFE_APPS
+        return {"cmd": "open -a '%s'" % app, "safety": "auto" if safe else "manual", "how": "open the app"}
     if path.startswith(CLI_DIRS):
-        return {"cmd": "%s -h" % path, "safety": "auto", "how": "run the CLI tool"}
+        safe = os.path.basename(path) not in UNSAFE_CLI
+        return {"cmd": "%s -h" % path, "safety": "auto" if safe else "manual", "how": "run the CLI tool"}
     return None
 
 
@@ -89,6 +117,7 @@ def discover(con, key: str, who: Optional[system.Principal] = None, deep: bool =
     if who is None:
         uid = meta.get("principal_uid")
         who = system.Principal.for_uid(uid) if isinstance(uid, int) else system.Principal.current()
+        who.base = SYSROOT["v"]
     path = b["path"]
     cands: List[Dict[str, Any]] = []
 
@@ -195,21 +224,47 @@ def discover(con, key: str, who: Optional[system.Principal] = None, deep: bool =
 
 
 def auto(con, key: str, seconds: int = 12, who: Optional[system.Principal] = None,
-         max_tries: int = 8) -> Dict[str, Any]:
-    """Try the ``auto`` candidates under an eslogger exec watch; store the ones that start the target."""
+         max_tries: int = 8, deep: bool = False) -> Dict[str, Any]:
+    """Try the ``auto`` candidates under an eslogger exec watch; store the ones that start the target.
+
+    ``deep`` controls the (slow) scan of other binaries for references; the automated flow
+    leaves it off because launchd / direct-launch candidates fire most targets and the
+    reference scan re-reads thousands of binaries per target.
+
+    A short no-trigger **baseline** runs first: a target that starts on its own during the
+    baseline (busy system daemons like ``mds``/``storagekitd``) is self-starting, so a later
+    "it ran" is coincidental and is *not* stored as a verified trigger.
+    """
     from . import fstrace
     from .verify import _principal_ids, _run_as
-    info = discover(con, key, who)
+    info = discover(con, key, who, deep=deep)
     path = info["path"]
     if who is None:
         who = system.Principal.current()
     gid, gids = _principal_ids(who)
+    demote = _run_as(who.uid, gid, gids)
+    cands = [c for c in info["candidates"] if c["safety"] == "auto" and c["cmd"]][:max_tries]
     tried = []
-    for c in [c for c in info["candidates"] if c["safety"] == "auto" and c["cmd"]][:max_tries]:
-        res = fstrace.run_trace(path, seconds, c["cmd"], who, _run_as(who.uid, gid, gids), events=["exec", "fork"])
-        ok = bool(res.get("target_pids")) and not res.get("error")
-        tried.append({"cmd": c["cmd"], "source": c["source"], "started_target": ok, "error": res.get("error", ""),
-                      "parents": res.get("parents", [])})
+    self_starts = False
+    always_on = _always_running(con, path)
+    info["always_running"] = always_on
+    if cands and not always_on:
+        base = fstrace.run_trace(path, min(seconds, 8), None, who, demote, events=["exec", "fork"])
+        self_starts = fstrace.started(base) and not base.get("error")
+        info["self_starts"] = self_starts
+    for c in cands:
+        if always_on:
+            # no trace can credit a trigger here, so skip the (slow) run and say why
+            tried.append({"cmd": c["cmd"], "source": c["source"], "started_target": True, "credited": False,
+                          "self_starts": True, "error": "always-running RunAtLoad/KeepAlive daemon: "
+                          "already up, so any start during a trace is coincidental", "parents": []})
+            continue
+        res = fstrace.run_trace(path, seconds, c["cmd"], who, demote, events=["exec", "fork"])
+        started = fstrace.started(res) and not res.get("error")
+        # credit the candidate only if the target does not start on its own
+        ok = started and not self_starts
+        tried.append({"cmd": c["cmd"], "source": c["source"], "started_target": started, "credited": ok,
+                      "self_starts": self_starts, "error": res.get("error", ""), "parents": res.get("parents", [])})
         if ok:
             con.execute("INSERT OR REPLACE INTO triggers VALUES (?,?,?,?,?)",
                         (path, c["cmd"], c["source"], 1, time.strftime("%Y-%m-%d %H:%M:%S")))
@@ -217,6 +272,24 @@ def auto(con, key: str, seconds: int = 12, who: Optional[system.Principal] = Non
             break
     info["tried"] = tried
     return info
+
+
+def idle_job(con, path: str, uid: int) -> Optional[str]:
+    """launchctl service target of a job we may start to trace ``path``, or None.
+
+    Only jobs that already start on their own (boot, interval) or for any client that connects
+    (MachServices) qualify, and callers start them without ``-k``: a running service is never restarted."""
+    if os.path.basename(path) in UNSAFE_CLI:
+        return None
+    b = con.execute("SELECT id, path, realpath FROM binaries WHERE path=?", (path,)).fetchone()
+    if not b:
+        return None
+    for j in sorted(_jobs_for(con, dict(b)), key=lambda j: "daemon" not in (j.get("domain") or "")):
+        if not j.get("label") or not (j.get("run_at_load") or j.get("keep_alive") or j.get("start_interval")
+                                      or j.get("mach_services")):
+            continue
+        return ("system/%s" if "daemon" in (j.get("domain") or "") else "gui/%d/%%s" % uid) % j["label"]
+    return None
 
 
 def best(con, path: str) -> Optional[str]:

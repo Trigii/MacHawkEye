@@ -307,7 +307,7 @@ def cmd_diff(a) -> int:
 
 
 def cmd_report(a) -> int:
-    out = report.render(_open(a.db), a.format, a.min_severity, a.finding)
+    out = report.render(_open(a.db), a.format, a.min_severity, a.finding, db_path=a.db)
     if a.output:
         with open(a.output, "w") as fh:
             fh.write(out)
@@ -354,6 +354,70 @@ def cmd_verify(a) -> int:
     return 0
 
 
+def _render_paths(paths, a) -> None:
+    from . import correlate
+    if getattr(a, "json", False):
+        print(json.dumps({"summary": correlate.summary(paths), "paths": [p.to_dict() for p in paths]},
+                         indent=2, default=str))
+    elif getattr(a, "md", False):
+        print(correlate.render_markdown(paths, limit=a.limit))
+    else:
+        correlate.render_text(paths, ui, limit=a.limit, verbose=a.verbose)
+
+
+def cmd_paths(a) -> int:
+    from . import correlate
+    con = _open(a.db)
+    paths = correlate.attack_paths(con, min_severity=a.min_severity, limit=a.limit, db_path=a.db)
+    _render_paths(paths, a)
+    if not (a.json or a.md):
+        print(ui.dim("verify the leads automatically: machawkeye auto --no-scan --active -d %s" % a.db))
+    return 0
+
+
+def cmd_auto(a) -> int:
+    from . import auto
+    from .scanner import ScanOptions, scan, DEFAULT_EXCLUDES
+    if not a.quiet:
+        print(ui.banner(), file=sys.stderr)
+    dbpath = a.output
+    if not a.no_scan:
+        print(ui.bold("[1/4] scanning") + (" (system locations only)" if not a.full else " (full /)"),
+              file=sys.stderr)
+        opts = ScanOptions(roots=a.roots or ["/"], sysroot=os.path.abspath(a.sysroot) if a.sysroot else "/",
+                           output=dbpath, as_uid=a.as_uid, jobs=a.jobs, system_only=not a.full,
+                           excludes=DEFAULT_EXCLUDES + [os.path.abspath(os.path.expanduser(e)) for e in a.exclude or []],
+                           tcc_dbs=a.tcc_db or [], auth_db=a.auth_db, quiet=a.quiet, limit=a.scan_limit)
+        scan(opts)
+    elif not os.path.exists(dbpath):
+        sys.exit("database %s not found: run without --no-scan, or point -o/--output at a scan" % dbpath)
+    con = db.connect(dbpath)
+    log = (lambda s: None) if a.quiet else (lambda s: print(ui.dim("[*] " + s), file=sys.stderr))
+    if not a.quiet:
+        print(ui.bold("[2/4] correlating attack paths") + (ui.dim("  (--active: verifying live)") if a.active else ""),
+              file=sys.stderr)
+    res = auto.run(con, {"active": a.active, "min_severity": a.min_severity, "limit": a.limit,
+                         "active_limit": a.active_limit, "db_path": dbpath}, log=log)
+    if not a.quiet:
+        print(ui.bold("[3/4] ranked attack paths"), file=sys.stderr)
+        print(file=sys.stderr)
+    paths = res["paths"]
+    if a.output_report:
+        from . import correlate
+        with open(a.output_report, "w") as fh:
+            fh.write(correlate.render_markdown(paths, limit=a.limit))
+        print("attack-path report written to %s" % a.output_report, file=sys.stderr)
+    _render_paths(paths, a)
+    if not (a.json or a.md):
+        tip = "machawkeye auto --no-scan --active -d %s   # run the probes for you" % dbpath
+        print(ui.dim("\n[4/4] next: %s" % (tip if not a.active else
+                                           "machawkeye serve -d %s --open   # explore in the dashboard" % dbpath)))
+    if a.serve:
+        from .server import serve
+        serve(dbpath, a.host, a.port, open_browser=True)
+    return 0
+
+
 def cmd_fstrace(a) -> int:
     from . import fstrace, macho, system
     from .verify import _principal_ids, _run_as
@@ -374,10 +438,16 @@ def cmd_fstrace(a) -> int:
         print("error: " + res["error"], file=sys.stderr)
         return 1
     flagged = fstrace.assess(res, who, a.privileged)
+    empty = fstrace.empty_reason(res)
+    if empty:
+        print("warning: %s. This says nothing about whether the target is safe." % empty, file=sys.stderr)
     if a.json:
         print(json.dumps({"flagged": flagged, "activity": fstrace.summarize_paths(res, 1000),
                           "children": res["children"], "probe_tmp": res.get("probe_tmp"),
-                          "target_pids": res["target_pids"], "trigger": res.get("trigger")}, indent=2, default=str))
+                          "target_pids": res["target_pids"], "seed_pids": res.get("seed_pids", []),
+                          "parents": res.get("parents", []), "trigger": res.get("trigger"),
+                          "events": res.get("events", 0), "events_subscribed": res.get("events_subscribed", []),
+                          "eslogger_stderr": res.get("eslogger_stderr", ""), "empty_reason": empty}, indent=2, default=str))
         return 0
     print(ui.bold("events: ") + "%d from eslogger (%s)" % (res.get("events", 0), " ".join(res.get("events_subscribed", []))))
     if res.get("eslogger_stderr", "").strip():
@@ -487,9 +557,17 @@ def cmd_triggers(a) -> int:
         print("  %-10s %-9s %-6s %s" % (c["source"], c["confidence"], c["safety"], c["detail"]))
         if c["cmd"]:
             print("      " + ui.dim("$ " + c["cmd"]))
+    if info.get("self_starts"):
+        print(ui.c("  note: the target starts on its own during a no-trigger baseline (busy system daemon); "
+                   "a candidate that 'starts' it is not credited as a verified trigger.", "33"))
     for t in info.get("tried", []):
-        print("  tried %-60s -> %s%s" % (t["cmd"], ui.c("STARTED TARGET", "1;92") if t["started_target"] else "no",
-                                         (" (" + t["error"] + ")") if t["error"] else ""))
+        if t.get("credited"):
+            verdict = ui.c("VERIFIED TRIGGER", "1;92")
+        elif t["started_target"]:
+            verdict = ui.c("ran, but coincidental (self-starting)", "33")
+        else:
+            verdict = "no"
+        print("  tried %-60s -> %s%s" % (t["cmd"], verdict, (" (" + t["error"] + ")") if t["error"] else ""))
     return 0
 
 
@@ -647,6 +725,43 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_verify)
 
+    s = sub.add_parser("auto", help="autonomous hunt: scan + correlate attack paths + (optionally) verify them live")
+    s.add_argument("roots", nargs="*", help="paths to scan (default: system locations)")
+    s.add_argument("-o", "--output", default=DEFAULT_DB, help="scan database to write/reuse (default %(default)s)")
+    s.add_argument("-d", "--db", dest="output", help="alias for --output")
+    s.add_argument("--no-scan", action="store_true", help="reuse the database in --output instead of scanning")
+    s.add_argument("--full", action="store_true", help="scan all of / (slower); default is system locations only")
+    s.add_argument("--active", action="store_true",
+                   help="verify the top paths on the live Mac (harmless probes + eslogger traces; sudo)")
+    s.add_argument("--active-limit", type=int, default=15, help="how many top paths to verify with --active")
+    s.add_argument("-s", "--min-severity", choices=SEVERITY_ORDER, default="medium")
+    s.add_argument("-n", "--limit", type=int, default=60, help="max attack paths to show")
+    s.add_argument("--as-uid", type=int, help="model this uid as the attacker (default: invoking user)")
+    s.add_argument("--sysroot", help="analyse a mounted/copied macOS filesystem offline")
+    s.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    s.add_argument("--tcc-db", action="append")
+    s.add_argument("--auth-db")
+    s.add_argument("--exclude", action="append", help="extra directory to skip (repeatable)")
+    s.add_argument("--scan-limit", type=int, help="stop the scan after N Mach-O files (quick smoke test)")
+    s.add_argument("--output-report", metavar="FILE", help="also write the paths as a Markdown report")
+    s.add_argument("--serve", action="store_true", help="open the web dashboard when done")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("-v", "--verbose", action="store_true", help="show the confirm-it commands for each path")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--md", action="store_true", help="print the paths as Markdown")
+    s.add_argument("-q", "--quiet", action="store_true")
+    s.set_defaults(fn=cmd_auto)
+
+    s = sub.add_parser("paths", help="correlated attack paths from an existing scan (door -> pivots -> prize)")
+    add_db(s)
+    s.add_argument("-s", "--min-severity", choices=SEVERITY_ORDER, default="medium")
+    s.add_argument("-n", "--limit", type=int, default=60)
+    s.add_argument("-v", "--verbose", action="store_true", help="show the confirm-it commands")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--md", action="store_true", help="print as Markdown")
+    s.set_defaults(fn=cmd_paths)
+
     s = sub.add_parser("sipgraph", help="SIP inheritance graph: what SIP-heritable binaries spawn, recursively")
     add_db(s)
     s.add_argument("--root", help="only this heritable binary (path, substring or id)")
@@ -715,7 +830,21 @@ def main(argv=None) -> int:
     try:
         return a.fn(a) or 0
     except BrokenPipeError:
+        # a closed pipe (e.g. `... | head`): silence the flush-at-exit error too
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
         return 0
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         return 130
+    except __import__("sqlite3").OperationalError as exc:
+        if "readonly" in str(exc).lower() or "read-only" in str(exc).lower():
+            db_arg = getattr(a, "db", None) or getattr(a, "output", None) or DEFAULT_DB
+            print("error: the database '%s' is read-only for this user. It was probably created with `sudo`; "
+                  "re-run this command with `sudo`, or `sudo chown $(id -u) '%s'` to own it."
+                  % (db_arg, db_arg), file=sys.stderr)
+            return 1
+        raise

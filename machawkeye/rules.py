@@ -17,6 +17,7 @@ import os
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Tuple
 
+from .codescan import SHARED_ROOTS, is_fixed_shared_path
 from .knowledge import (BOUNTY, DANGEROUS_SELECTOR_WORDS, REFERENCES, TCC_SERVICES, entitlement_truthy,
                         lookup_entitlement, tcc_services_in_entitlements)
 
@@ -61,6 +62,7 @@ def rule(rule_id: str, description: str):
 # Derived facts
 # --------------------------------------------------------------------------
 def _sev_from_prize(p: int, floor: str = "low") -> str:
+    """Severity for a prize score, never below ``floor`` (it is a minimum, not a cap)."""
     if p >= 85:
         s = "critical"
     elif p >= 60:
@@ -153,6 +155,43 @@ def _prize_summary(f, n=4) -> str:
     return ", ".join(caps[:n]) or "nothing obvious"
 
 
+# Capabilities an unprivileged attacker effectively already has against a binary they run as
+# themselves: being able to debug/JIT a process in your own session is not an escalation. They only
+# become a prize when the binary runs with privilege (root/suid/daemon), which adds its own prize.
+_SELF_ONLY_CAPS = {"debugger", "debugger (private)", "jit", "allow-unsigned"}
+_NO_GAIN = (" It runs as the current user and holds nothing beyond code execution you already have, so this is "
+            "not an escalation unless a more privileged process runs it.")
+
+
+_TCC_REQUEST_ENTS = ("com.apple.security.device.camera", "com.apple.security.device.audio-input",
+                     "com.apple.security.device.microphone", "com.apple.security.personal-information.")
+
+
+def _unknown_tcc_grants(f) -> bool:
+    """The program asks for camera, microphone or personal data and the user's TCC database was not read."""
+    ents = f.get("entitlements") or {}
+    unread = set(f.get("tcc_unread") or ()) - {"system"}  # these grants live in the user's database
+    return bool(unread) and any(k.startswith(_TCC_REQUEST_ENTS) and entitlement_truthy(ents, k) for k in ents)
+
+
+def _escalation_score(f, source: str = "") -> int:
+    """Prize score counting only capabilities that cross a privilege boundary.
+
+    ``source`` keeps only the prizes that come from there ("entitlement": what a copy of the
+    binary still has).
+
+    Injecting into a binary gains you whatever that binary can do. If its only 'prize' is that it is
+    debuggable/JIT-capable and it runs as you, injecting yields code execution you already have, so
+    it is not an escalation. ``run_as_root``/``suid`` add a real prize, so privileged targets keep a
+    high score."""
+    ps = [p for p in (f.get("prizes") or []) if p.get("cap") not in _SELF_ONLY_CAPS
+          and (not source or p.get("source") == source)]
+    if not ps:
+        return 0
+    ws = sorted((p["weight"] for p in ps), reverse=True)
+    return min(100, ws[0] + sum(3 for _ in ws[1:4]))
+
+
 def _bounty(f, kind="logic") -> str:
     return BOUNTY[kind] if f.get("is_apple") else BOUNTY["third_party"]
 
@@ -167,12 +206,17 @@ def _tcc_or_logic(f) -> str:
 @rule("INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES honored and library validation off on a valuable binary")
 def r_dyld_insert(f):
     if f["dyld_env_allowed"] and f["lib_validation_off"] and f["launch_prize_score"] >= 30:
-        p = f["launch_prize_score"]
+        # severity follows what you actually gain: a debuggable user binary with no privileged
+        # launcher yields code execution you already have, so it is not critical. run_as_root/suid
+        # add a real prize that keeps the escalation score (and severity) high.
+        esc = _escalation_score(f)
+        dead_end = esc == 0 and not (f.get("run_as_root") or f.get("suid"))
+        note = _NO_GAIN if dead_end else ""
         yield Finding(
-            "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f), _sev_from_prize(p, "critical"),
-            "injection",
+            "INJ-DYLD-INSERT", "DYLD_INSERT_LIBRARIES injection -> " + _prize_summary(f),
+            _sev_from_prize(esc), "injection",
             "dyld will load an attacker dylib through DYLD_INSERT_LIBRARIES and library validation will not "
-            "reject it. Code runs with this binary's entitlements/TCC grants (%s)." % _prize_summary(f),
+            "reject it. Code runs with this binary's entitlements/TCC grants (%s).%s" % (_prize_summary(f), note),
             {"dyld_env": f["dyld_env_reasons"], "library_validation": f["lib_validation_off_reasons"],
              "prizes": f["prizes"][:6]},
             "cc -dynamiclib -o /tmp/mhe.dylib poc.c  (constructor that logs getpid()/writes a marker)\n"
@@ -186,18 +230,25 @@ def r_dylib_hijack(f):
     hij = [d for d in f.get("dylibs") or [] if d.get("hijackable")]
     if not hij:
         return
-    p = f["prize_score"]
+    note = " The binary runs as root, so a planted dylib gives root." if f.get("run_as_root") else ""
     if f["lib_validation_off"]:
-        sev = _sev_from_prize(p, "critical") if p >= 30 else "medium"
+        esc = _escalation_score(f)
+        if f.get("run_as_root") or f.get("suid"):
+            sev = "critical"
+        else:
+            sev = _sev_from_prize(esc)
+            note = "" if esc else _NO_GAIN
+            if not esc and _unknown_tcc_grants(f):
+                sev, note = "medium", (" It asks for camera, microphone or personal data and the TCC database could "
+                                       "not be read: if the user granted that, the planted dylib gets it too.")
         lv = "library validation is off (%s)" % ", ".join(f["lib_validation_off_reasons"])
     else:
         # LV on: a planted unsigned dylib is rejected. Still worth noting for DoS / team-signed tricks.
         sev, lv = "low", "library validation ON: a planted dylib must be signed by the same team/Apple"
-    root_note = " The binary runs as root, so a planted dylib gives root." if f.get("run_as_root") else ""
     yield Finding(
         "INJ-DYLIB-HIJACK", "Dylib hijack (%d hijackable) -> %s" % (len(hij), _prize_summary(f)), sev, "injection",
         "A dylib this binary loads lives in (or is searched first in) a location the user can write; %s.%s"
-        % (lv, root_note),
+        % (lv, note),
         {"dylibs": hij[:10], "library_validation": f["lib_validation_off_reasons"]},
         "Build a dylib exporting the same symbols (or re-export the original with -reexport_library), "
         "drop it at: %s, then start '%s' (or wait for launchd)." % (hij[0]["resolved"], f["path"]),
@@ -209,11 +260,12 @@ def r_relocation(f):
     if not f["lib_validation_off"] or f.get("has_launch_constraints"):
         return
     rel = [d for d in f.get("dylibs") or [] if d.get("relative") and d.get("status") != "shared_cache"]
-    if not rel or f["ent_prize_score"] < 40 or f.get("suid"):
+    esc = _escalation_score(f, "entitlement")  # a copy keeps the entitlements, not the TCC grants or root
+    if not rel or esc < 40 or f.get("suid"):
         return
     yield Finding(
         "INJ-RELOCATE-HIJACK", "Copy & hijack relative dylib -> " + _prize_summary(f),
-        _sev_from_prize(f["ent_prize_score"], "high"), "injection",
+        _sev_from_prize(esc), "injection",
         "The binary loads dylibs relative to its own location (@executable_path/@loader_path/@rpath), has no "
         "launch constraints and no library validation. Entitlements travel with the code signature, so a copy "
         "placed in a user-writable directory next to a malicious dylib keeps its entitlements.",
@@ -225,7 +277,7 @@ def r_relocation(f):
 
 @rule("INJ-DLOPEN", "dlopen/NSBundle loading with LV off on a valuable binary")
 def r_dlopen(f):
-    if (f["lib_validation_off"] and "dlopen" in (f.get("imports") or {}) and f["prize_score"] >= 50
+    if (f["lib_validation_off"] and "dlopen" in (f.get("imports") or {}) and _escalation_score(f) >= 50
             and not any(d.get("hijackable") for d in f.get("dylibs") or [])):
         yield Finding(
             "INJ-DLOPEN", "Runtime dlopen with LV off -> " + _prize_summary(f), "medium", "injection",
@@ -240,8 +292,12 @@ def r_dlopen(f):
 @rule("INJ-TASK-PORT", "get-task-allow on a valuable binary")
 def r_task_port(f):
     if f["get_task_allow"] and f["prize_score"] >= 30:
-        # platform binaries: XNU hands non-platform callers only a restricted task port (verified on macOS 26/27)
-        sev = "low" if f.get("platform_binary") else _sev_from_prize(f["prize_score"], "critical")
+        # platform binaries: XNU hands non-platform callers only a restricted task port (verified on
+        # macOS 26/27). Otherwise severity follows the escalation value: taking the task port of a
+        # debuggable user binary that runs as you is not a privilege gain.
+        esc = _escalation_score(f)
+        sev = "low" if (f.get("platform_binary") or (esc == 0 and not (f.get("run_as_root") or f.get("suid")))) \
+            else _sev_from_prize(esc)
         yield Finding(
             "INJ-TASK-PORT", "get-task-allow -> task port injection -> " + _prize_summary(f)
             + (" (platform binary: likely restricted port)" if f.get("platform_binary") else ""),
@@ -274,8 +330,7 @@ def r_electron(f):
         vectors.append("fuse wire not found (old Electron: ELECTRON_RUN_AS_NODE / --inspect likely work)")
     if not vectors:
         return
-    p = max(f["prize_score"], 0)
-    sev = _sev_from_prize(p, "high") if p >= 35 else "medium"
+    sev = _sev_from_prize(_escalation_score(f), "medium")  # apps like these collect TCC grants later on
     yield Finding(
         "INJ-ELECTRON", "Electron code injection -> " + _prize_summary(f), sev, "injection",
         "Electron app whose fuses allow running attacker JavaScript inside the app process, inheriting its "
@@ -349,6 +404,14 @@ def r_xpc(f):
             _bounty(f, "logic"), [REFERENCES["xpc"]])
 
 
+def checks_client_entitlement(f) -> bool:
+    """True if the code can ask for an entitlement of the client that connects to it."""
+    imports = f.get("imports") or {}
+    task = imports.get("sec_task") or []  # SecTaskCopyValue... alone may read the program's own entitlements
+    return bool("client_entitlement" in imports or "valueForEntitlement:" in (f.get("objc_markers") or [])
+                or ("_SecTaskCreateWithAuditToken" in task and len(task) > 1))
+
+
 @rule("IPC-TCC-DEPUTY", "TCC-entitled binary exposing IPC / URL / document surface")
 def r_tcc_deputy(f):
     if f["tcc_prize_score"] < 50:
@@ -365,11 +428,14 @@ def r_tcc_deputy(f):
         surface["document_types"] = b["document_types"][:20]
     if not surface:
         return
+    guarded = set(surface) == {"mach_services"} and checks_client_entitlement(f)
     yield Finding(
-        "IPC-TCC-DEPUTY", "TCC confused-deputy surface -> " + _prize_summary(f), "medium", "ipc",
+        "IPC-TCC-DEPUTY", "TCC confused-deputy surface -> " + _prize_summary(f), "low" if guarded else "medium", "ipc",
         "Holds valuable TCC access and accepts input from other processes. Look for actions that read/write "
-        "files, take screenshots, or run scripts on behalf of the caller.",
-        {"surface": surface, "prizes": [p for p in f["prizes"] if p["source"].startswith("tcc")][:8]},
+        "files, take screenshots, or run scripts on behalf of the caller."
+        + (" Rated low because its only input is mach services and the code can check an entitlement of the client, "
+           "which normal programs do not have. Confirm that every service does it." if guarded else ""),
+        {"surface": surface, "client_entitlement_check": checks_client_entitlement(f), "prizes": [p for p in f["prizes"] if p["source"].startswith("tcc")][:8]},
         "Fuzz the URL handlers (open 'scheme://...'), Apple Events dictionary (sdef), and XPC methods for "
         "file paths controlled by the caller.", _bounty(f, "tcc"), [REFERENCES["tcc"]])
 
@@ -423,14 +489,31 @@ def r_launchd(f):
 def r_writable_binary(f):
     if not f.get("writable"):
         return
-    if f.get("suid") or f.get("run_as_root") or f["prize_score"] >= 50:
-        sev = "critical" if (f.get("suid") or f.get("run_as_root")) else "high"
+    suid_root = bool(f.get("suid") or f.get("run_as_root"))
+    if suid_root or f["prize_score"] >= 50:
         tcc_path = [g for g in f.get("tcc_grants") or [] if g.get("client_type") == 1]
         note = ""
-        if f["prize_score"] >= 50 and not (f.get("suid") or f.get("run_as_root")):
-            note = (" TCC grants are usually pinned to the code requirement (csreq): replacing the binary breaks "
-                    "them unless the grant is path-based without csreq%s." % (" (path-based grants found!)"
-                                                                               if tcc_path else ""))
+        if suid_root:
+            sev = "critical"  # replacing a root/setuid binary runs your code as root
+        else:
+            # A non-privileged app only escalates if its capability survives the swap. A TCC grant
+            # pinned to the code requirement (signed + hardened runtime, no path-based entry) is
+            # reset by macOS the moment the binary changes, and hardened runtime + library
+            # validation block injecting a payload into the launch -- so without a path-based grant
+            # or an injection vector, replacing the binary is a dead end, not a TCC bypass.
+            injectable = bool(f.get("lib_validation_off") or f.get("get_task_allow")
+                              or f.get("dyld_env_allowed") or not f.get("signed") or f.get("adhoc"))
+            if tcc_path:
+                sev, note = "high", " Path-based TCC grant found: it survives a binary swap."
+            elif not _escalation_score(f):
+                sev, note = "low", _NO_GAIN
+            elif injectable:
+                sev, note = "high", (" No hardened runtime / library validation: a payload can be "
+                                     "injected at the next launch.")
+            else:
+                sev, note = "low", (" TCC grants here are pinned to the code requirement (csreq): "
+                                    "replacing the binary resets them, and hardened runtime + library "
+                                    "validation block injection, so this is not a usable TCC bypass.")
         yield Finding(
             "FS-WRITABLE-PRIV-BINARY", "Writable privileged binary -> " + _prize_summary(f), sev, "filesystem",
             "The file (or its directory) is writable by the current user: %s.%s" % (f.get("writable_reason"), note),
@@ -491,6 +574,21 @@ def r_sip_flag_ops(f):
         BOUNTY["logic"] if f.get("is_apple") else BOUNTY["third_party"], [REFERENCES["sip"]])
 
 
+USE_TEXT = {"write": "a planted link can redirect the write", "limited": "reads it, or refuses symlinks only",
+            "safe": "does not follow a planted file or link"}
+
+
+def _describe_uses(uses: Dict[str, Any]) -> str:
+    """One sentence per path whose use was read in the code, the most promising first."""
+    out = []
+    for path, u in sorted(uses.items(), key=lambda x: (list(USE_TEXT) + ["unknown"]).index(x[1]["verdict"])):
+        if u["verdict"] in USE_TEXT:
+            calls = sorted({c["call"] + (" after an internal-build or installer check" if c.get("gated") else "")
+                            for c in u["uses"] if u["verdict"] != "write" or c["kind"] == "write"})
+            out.append("%s: %s (%s)" % (path, ", ".join(calls[:3]), USE_TEXT[u["verdict"]]))
+    return " Read in the code: %s." % "; ".join(out[:6]) if out else ""
+
+
 @rule("FS-TMP-RACE", "Privileged binary uses predictable paths in world-writable directories")
 def r_tmp(f):
     ents = f.get("entitlements") or {}
@@ -498,29 +596,40 @@ def r_tmp(f):
     root = f.get("run_as_root") or (f.get("suid") and f.get("uid") == 0)
     if not (root or heritable or f.get("prize_score", 0) >= 60):
         return
-    shared = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "/Users/Shared/")
-    paths = [s for s in f.get("interesting_strings") or [] if s.startswith(shared)]
-    if not paths:
+    paths = [s for s in f.get("interesting_strings") or [] if s.startswith(SHARED_ROOTS)]
+    launchd_out = sorted({p for j in f.get("launchd_jobs") or [] if j.get("user") == "root"
+                          for p in j.get("output_paths") or [] if p.startswith(SHARED_ROOTS)})
+    if not paths and not launchd_out:
         return
-    predictable = [p for p in paths if "XXX" not in p and "%" not in p and p.rstrip("/") not in
-                   ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users/Shared")]
+    predictable = [p for p in paths if is_fixed_shared_path(p)]
     templates = [p for p in paths if "XXX" in p]
     unsafe_tmp = [s for s in (f.get("imports") or {}).get("tempfile", []) if s in ("_mktemp", "_tmpnam", "_tempnam")]
     who = "SIP-heritable" if heritable else ("root" if root else "entitled")
     if predictable and (heritable or root):
         sev = "high"
-    elif predictable or unsafe_tmp:
+    elif predictable or unsafe_tmp or launchd_out:
         sev = "medium"
     else:
         sev = "low"
+    uses = {p: u for p, u in (f.get("tmp_uses") or {}).items() if p in predictable}
+    # what the code does with each path only lowers the severity when every path is fully understood
+    verdicts = {uses[p]["verdict"] if p in uses else "unknown" for p in predictable}
+    if verdicts and not launchd_out and not unsafe_tmp:
+        if verdicts <= {"safe"}:
+            sev = "low"
+        elif verdicts <= {"safe", "limited"}:
+            sev = "medium"
     yield Finding(
         "FS-TMP-RACE", "%s process uses %s paths in world-writable dirs (symlink / pre-create race)"
-        % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable else "temp"),
+        % (who.capitalize() if who != "SIP-heritable" else who, "predictable" if predictable or launchd_out else "temp"),
         sev, "filesystem",
         "Fixed paths in /tmp, /var/tmp or /Users/Shared used by a %s process are symlink, pre-creation and TOCTOU "
         "primitives: a planted symlink or attacker-owned directory can redirect its writes%s."
-        % (who, " into SIP-protected locations" if heritable else ""),
-        {"predictable": predictable[:25], "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
+        % (who, " into SIP-protected locations" if heritable else "")
+        + (" launchd also sends the job's output to %s: launchd opens those files, not the program, so test "
+           "separately whether it follows a symlink there." % ", ".join(launchd_out) if launchd_out else "")
+        + _describe_uses(uses),
+        {"predictable": predictable[:25], "uses": uses, "launchd_output": launchd_out, "templates": templates[:10], "unsafe_tempfile_api": unsafe_tmp},
         "sudo machawkeye verify <id> --trace 30 --trigger-cmd '<trigger>' --probe-tmp   "
         "(plants canary symlinks on the predictable paths and checks if they are followed; use a VM snapshot)",
         _bounty(f, "logic"), [REFERENCES["sip"]] if heritable else [])
