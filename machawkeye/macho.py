@@ -745,7 +745,10 @@ OBJC_MARKERS = {b"processIdentifier", b"auditToken", b"setCodeSigningRequirement
 # a property such as isEntitledToUseX
 ENTITLEMENT_CHECK_RE = re.compile(r"(?:has|check|verif|valid|require|ensure|for|connection|client|peer|token|bool)"
                                   r"\w*entitle(?:ment|d)|entitlement\w*:?\w*(?:connection|client|token|check|valid)"
-                                  r"|\bisEntitled(?:$|:|For|With)|isPeerTrusted", re.I)
+                                  r"|\bisEntitled(?:$|:|For|With)|isPeerTrusted"
+                                  # checks that live in a framework
+                                  r"|ValidateConnection|XPCPeerRequirement|ServicePermissions$|canAccessLocations:",
+                                  re.I)
 
 
 def _xpc_selectors(buf, base, sect, limit=300):
@@ -753,7 +756,7 @@ def _xpc_selectors(buf, base, sect, limit=300):
     data = bytes(buf[base + off:base + off + min(size, 8_000_000)])
     out, markers, checks = [], set(), set()
     for s in data.split(b"\x00"):
-        if len(checks) < 20 and b"ntitle" in s and ENTITLEMENT_CHECK_RE.search(s.decode("latin-1")):
+        if len(checks) < 20 and (b"ntitle" in s or b"onnection" in s or b"canAccess" in s or b"PeerTrusted" in s) and ENTITLEMENT_CHECK_RE.search(s.decode("latin-1")):
             checks.add(s.decode("utf-8", "replace"))
         if s in OBJC_MARKERS:
             markers.add(s.decode())

@@ -181,6 +181,8 @@ IMPORT_GROUPS: Dict[str, List[str]] = {
     "dynamic_code": ["_SecCodeCopyGuestWithAttributes", "_SecCodeCreateWithXPCMessage"],
     "pid_to_path": ["_proc_pidpath", "_proc_pidpath_audittoken"],
     "client_pid": ["_audit_token_to_pid", "_xpc_connection_get_pid"],  # often read only to log it
+    "client_user": ["_xpc_connection_get_euid"],
+    "own_user": ["_geteuid", "_getuid"],
     "requirement": ["_SecRequirementCreateWithString", "_SecRequirementCreateWithStringAndErrors"],
     "check_running": ["_SecCodeCheckValidity", "_SecCodeCheckValidityWithErrors", "_SecTaskValidateForRequirement",
                       "_SecCodeCopyGuestWithAttributes", "_SecCodeCreateWithXPCMessage",
@@ -188,7 +190,8 @@ IMPORT_GROUPS: Dict[str, List[str]] = {
     "view_service": ["_NSViewServiceApplicationMain"],
     "sandbox_check": ["_sandbox_check", "_sandbox_check_by_audit_token", "_sandbox_check_by_uniqueid"],
     "self_sandbox": ["_sandbox_init", "_sandbox_init_with_parameters", "_sandbox_apply", "_sandbox_apply_container",
-                     "_WFSandboxEnter", "_WBSInitializeSandboxWithEmbeddedProfile"],
+                     "_WFSandboxEnter", "_QLSandboxSetProfile",
+                     "_WBSInitializeSandboxWithEmbeddedProfile"],
     "mount": ["_mount", "_fmount", "_DADiskMount", "_DADiskMountWithArguments", "_DADiskMountWithArgumentsAndBlock",
               "_fs_snapshot_mount"],
     "unarchive": ["_archive_read_extract", "_archive_read_extract2", "_archive_write_disk_new", "_BOMCopierNew",

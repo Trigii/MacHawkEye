@@ -1631,6 +1631,23 @@ class PatternRulesTest(unittest.TestCase):
         self.assertIsNone(self.server("XPC-PATH-CHECK", {"static_code": imp["static_code"]}))
         self.assertIsNone(self.ev("XPC-PATH-CHECK", imports=dict(imp, xpc_server=["_xpc_main"])))  # not reachable
 
+    def test_client_check_of_apple_servers(self):
+        def sev(selectors=(), imports=(), **facts):
+            return self.server("XPC-CLIENT-CHECK", dict({"xpc_pid_check": ["_xpc_connection_get_pid"]}, **dict(imports)),
+                               xpc_selectors=list(selectors), **facts)
+        path = ["copyItemAtPath:withReply:"]
+        self.assertEqual(sev(path), "medium")
+        self.assertEqual(sev(["statusWithReply:"]), "low")
+        self.assertEqual(sev(), "low")  # plain C that reads the PID, probably to log it
+        self.assertEqual(self.server("XPC-CLIENT-CHECK"), "medium")  # plain C with no sign of a check
+        self.assertEqual(sev(path, entitlement_checks=["_xpc_connection_has_entitlement"]), "low")
+        for imp in ({"authorization": ["_AuthorizationCopyRights", "_AuthorizationCreateFromExternalForm"]},
+                    {"self_sandbox": ["_sandbox_init"]}, {"client_user": ["x"], "own_user": ["_geteuid"]}):
+            self.assertEqual(sev(path, imp), "low", imp)
+        self.assertEqual(sev(path, {"authorization": ["_AuthorizationCopyRights"]}), "medium")
+        # a vendor's helper keeps its severity: a check that exists is often the bug
+        self.assertEqual(sev(path, {"self_sandbox": ["x"]}, is_apple=False, platform_binary=False), "critical")
+
     def test_weak_requirement(self):
         pinned = 'anchor apple generic and identifier "com.x" and certificate leaf[subject.OU] = "T"'
         for reqs, sev in ((["anchor apple"], "medium"), (["anchor apple generic"], "high"),
@@ -1742,7 +1759,8 @@ class PatternRulesTest(unittest.TestCase):
                                   imports={"xpc_server": ["_xpc_main"]}))
 
     def test_names_of_entitlement_checks(self):
-        yes = ["hasEntitlement:", "isEntitled", "connectionHasRequiredEntitlement:", "entitlementForConnection:"]
+        yes = ["_DEUtilsValidateConnection", "_xpc_connection_has_entitlement", "canAccessLocations:forReading:error:",
+               "_OBJC_CLASS_$_PLAssetsdServicePermissions", "cuValueForEntitlementNoCache:", "hasEntitlement:", "isEntitled", "connectionHasRequiredEntitlement:", "entitlementForConnection:"]
         for n in yes:
             self.assertTrue(macho.ENTITLEMENT_CHECK_RE.search(n), n)
         for n in ("entitlements", "setEntitlements:", "isEntitledToUseX", "entitlementsDictionary"):
