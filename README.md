@@ -365,7 +365,8 @@ machawkeye gkbench serve                  # the real thing: download the files w
 machawkeye gkbench check ~/Downloads --launch                   # ...open them, then check them
 ```
 
-`lead` means that a mark is missing, `bypass` that an app ran without approval. Two control apps, one without the mark and
+`lead` means that a mark is missing, `bypass` that an app ran without approval. After each blocked app the bench closes the dialog
+by ending `CoreServicesUIAgent`, which macOS starts again. Two control apps, one without the mark and
 one with it, tell whether the answers can be trusted: when they fail, the results say `invalid`. The full reward needs a
 file that Safari downloaded, so repeat any lead with `serve` and `check`.
 

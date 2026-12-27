@@ -2106,6 +2106,15 @@ class GatekeeperBenchTest(unittest.TestCase):
             _, got = self.run_bench(lambda rel: True, broken)
             self.assertEqual(set(got.values()), {"invalid"})
 
+    def test_launches_stop_working_halfway(self):
+        opened = []
+
+        def launcher(app, marker):
+            opened.append(app)
+            return app not in self.marked and len(opened) < 3
+        _, got = self.run_bench(lambda rel: True, launcher)
+        self.assertEqual(set(got.values()), {"invalid"})
+
     def test_app_only_writes_its_marker(self):
         marker = os.path.join(self.tmp, "it's a marker")
         app = gkbench.make_app(self.tmp, "x", marker)

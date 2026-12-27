@@ -137,6 +137,11 @@ def _pack(case: str, src: str, app: str, out: str, tmp: str) -> str:
             _tool(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, f + ".zip"])
         finally:
             _tool(["chmod", "-N", app])
+        # the list travels in an AppleDouble file: without it this would be just another plain zip
+        with zipfile.ZipFile(f + ".zip") as z:
+            if not any(b"com.apple.acl.text" in z.read(n) for n in z.namelist() if "/._" in n or n.startswith("._")):
+                os.unlink(f + ".zip")
+                raise RuntimeError("ditto did not store the access list")
     elif case.startswith("tar") and not case.endswith("-in-zip"):
         comp = case[4:]
         _tar(src, f + ".tar" + ("." + comp if comp else ""), "w:" + comp)
@@ -283,23 +288,38 @@ def _volumes() -> set:
     return set(os.listdir("/Volumes")) if os.path.isdir("/Volumes") else set()
 
 
+def _open(args: List[str]) -> "subprocess.Popen[bytes]":
+    """`open` waits while a Gatekeeper dialog is on screen, so never wait for it."""
+    return subprocess.Popen(["open"] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _end(p: "subprocess.Popen[bytes]") -> bool:
+    """End an `open` that is still waiting. True when it was."""
+    waiting = p.poll() is None
+    if waiting:
+        p.kill()
+    p.wait()
+    return waiting
+
+
 def open_like_user(path: str, timeout: float = 30) -> Dict[str, Any]:
     """Open an archive or disk image with the program macOS uses. Returns where the content is."""
     folder = os.path.dirname(path)
     if path.endswith(".dmg"):
         before = _volumes()
-        subprocess.run(["open", "-g", path], capture_output=True, timeout=30)
-        end = time.time() + timeout
-        while time.time() < end:
-            new = [v for v in _volumes() - before if v.startswith("mhe-")]
-            if new:
-                time.sleep(1)
-                return {"folder": os.path.join("/Volumes", new[0]), "volume": True}
+        p = _open(["-g", path])
+        end, new = time.time() + timeout, []
+        while time.time() < end and not new:
             time.sleep(0.25)
-        return {"folder": "", "volume": True}
+            new = [v for v in _volumes() - before if v.startswith("mhe-")]
+        time.sleep(1)
+        _end(p)
+        return {"folder": os.path.join("/Volumes", new[0]) if new else "", "volume": True}
     before_tree = _tree(folder)
-    subprocess.run(["open", "-g", "-a", "Archive Utility", path], capture_output=True, timeout=30)
-    return {"folder": folder if wait_new(folder, before_tree, timeout) else "", "volume": False}
+    p = _open(["-g", "-a", "Archive Utility", path])
+    done = wait_new(folder, before_tree, timeout)
+    _end(p)
+    return {"folder": folder if done else "", "volume": False}
 
 
 def open_with(cmd: str) -> Callable[..., Dict[str, Any]]:
@@ -340,13 +360,18 @@ def launch(app: str, marker: str, timeout: float = 10) -> bool:
     """Open an app as a double click does. True when it ran."""
     if os.path.exists(marker):
         os.unlink(marker)
-    subprocess.run(["open", app], capture_output=True, timeout=60)
+    p = _open([app])
     end = time.time() + timeout
-    while time.time() < end:
-        if os.path.exists(marker):
-            return True
+    while time.time() < end and not os.path.exists(marker):
         time.sleep(0.25)
-    return False
+    ran = os.path.exists(marker)
+    _end(p)
+    if not ran:
+        # close the dialog by ending the agent that shows it (macOS starts it again): left open, it could hold back
+        # the check of the next app, and a bypass would look like a blocked one
+        subprocess.run(["killall", "CoreServicesUIAgent"], capture_output=True, timeout=30)
+        time.sleep(1)
+    return ran
 
 
 # --------------------------------------------------------------------------
@@ -429,6 +454,15 @@ def run(folder: str, do_launch: bool = False, handler: str = "", timeout: float 
         results += rows or [{"case": case, "what": c["what"], "verdict": "not opened", "steps": got["steps"]}]
         for v in got["volumes"]:
             subprocess.run(["hdiutil", "detach", "-quiet", "-force", v], capture_output=True, timeout=60)
+    if do_launch and ctl["launch_ok"]:
+        # the blocked apps must not have left this Mac unable to open anything
+        ctl["end_ran"] = launcher(os.path.join(folder, "work", "controls", "unmarked", app_name("control-unmarked")),
+                                  os.path.join(folder, "markers", "control-unmarked"))
+        if not ctl["end_ran"]:
+            ctl["launch_ok"] = False
+            for r in results:
+                if r.get("ran") is False:
+                    r["verdict"] = "invalid"
     return {"os": system.os_info(), "handler": handler or "Archive Utility / disk image mounter", "controls": ctl,
             "results": results, "skipped": m["skipped"]}
 

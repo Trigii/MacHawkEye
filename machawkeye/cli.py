@@ -443,7 +443,8 @@ def print_bench(res) -> None:
         print("  INVALID: the control apps did not show the expected marks")
     if ctl["launch_ok"] is False:
         print("  INVALID launches: unmarked control %s, marked control %s"
-              % tuple("ran" if ctl[k]["ran"] else "did not run" for k in ("unmarked", "marked")))
+              % tuple("ran" if ctl[k]["ran"] else "did not run" for k in ("unmarked", "marked"))
+              + ("" if ctl.get("end_ran", True) else "; the unmarked control no longer ran at the end"))
     for r in res["results"]:
         extra = "" if r.get("ran") is None else ", ran" if r["ran"] else ", did not run"
         print("  %-11s %-16s marks %s%s  %s" % (r["verdict"].upper(), r["case"], r.get("marks", "-"), extra, ui.dim(r["what"])))
