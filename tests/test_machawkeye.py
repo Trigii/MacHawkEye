@@ -1946,6 +1946,12 @@ class PkgScanTest(unittest.TestCase):
         self.assertEqual(answers([], b'<pkg-info identifier="com.old.a"/>'), ["no", "no"])
         self.assertEqual(answers([], b'<pkg-info identifier="com.x.pkg"><scripts prohibitSystemIntegrityProtection="true"/>'
                                      b'</pkg-info>'), ["no", "no"])
+        # PackageInfo may name the script, and then the element says the phase
+        make_pkg(p, {"go": b"echo > /tmp/x\n", "postinstall_actions/alert": b"\xcf\xfa\xed\xfe"}, apple,
+                 info=b'<pkg-info identifier="com.x.pkg"><scripts><postinstall file="./go"/></scripts></pkg-info>')
+        r = pkgscan.read(p, known)
+        self.assertEqual({k: v[:2] for k, v in r.keeps_sip.items()}, {"com.x.pkg/go": "no"})
+        self.assertTrue(r.issues[0]["entry"])
         self.assertEqual(answers([], rules=None), ["unknown", "unknown"])
         self.assertEqual(answers([], certs=["Developer ID Installer: X (T)"]), ["", ""])  # never had it
 

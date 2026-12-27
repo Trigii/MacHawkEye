@@ -259,14 +259,14 @@ def lint(text: str, installer: bool = True) -> List[Dict[str, Any]]:
     return out
 
 
-def _script(package: str, name: str, data: bytes) -> Optional[Script]:
+def _script(package: str, name: str, data: bytes, named: bool = False) -> Optional[Script]:
     if b"\x00" in data[:4096] or len(data) > MAX_SCRIPT:
         return None
     base = os.path.basename(name)
-    if not (base in ENTRY_SCRIPTS or data[:2] == b"#!" or base.endswith((".sh", ".zsh", ".bash", ".command"))):
+    if not (named or base in ENTRY_SCRIPTS or data[:2] == b"#!" or base.endswith((".sh", ".zsh", ".bash", ".command"))):
         return None
     return Script(package, name, data.decode("utf-8", "replace"),
-                  base in ENTRY_SCRIPTS)
+                  named or base in ENTRY_SCRIPTS)
 
 
 # --------------------------------------------------------------------------
@@ -298,8 +298,8 @@ def load_sip_rules(folder: str = PACKAGEKIT) -> Optional[SipRules]:
         return None
 
 
-def keeps_sip(identifier: str, script: str, files: Iterable[str], prohibited: bool, rules: Optional[SipRules]) -> str:
-    """``files``: every path in the Scripts folder. PackageKit decides for each script, not for the component."""
+def keeps_sip(identifier: str, phase: str, files: Iterable[str], prohibited: bool, rules: Optional[SipRules]) -> str:
+    """``phase``: preinstall, postinstall... ``files``: every path in the Scripts folder. PackageKit decides for each script, not for the component."""
     if prohibited:
         return "no (PackageInfo prohibits it)"
     if rules is None:
@@ -310,13 +310,13 @@ def keeps_sip(identifier: str, script: str, files: Iterable[str], prohibited: bo
         return "no (identifier listed by PackageKit)"
     files = set(files)
     for a in rules.actions:
-        if script not in (a.get("ScriptTypes") or []) or not (a.get("DropSIP") or a.get("Skip")):
+        if phase not in (a.get("ScriptTypes") or []) or not (a.get("DropSIP") or a.get("Skip")):
             continue
         if not any(re.search(r, identifier, re.M) for r in a.get("ComponentPackageIdentifiersRegex") or []):
             continue
         where = str(a.get("RelativePath") or "")
         if a.get("RelativePathTransformation"):
-            where = where.replace("%@", script)
+            where = where.replace("%@", phase)
         if where and os.path.normpath(where) in files:
             return "no (PackageKit %s because of %s)" % ("skips it" if a.get("Skip") else "drops it", where)
     return "yes"
@@ -338,6 +338,12 @@ def _signer(toc: ElementTree.Element) -> Tuple[str, bool]:
     return leaf, bool(names) and not third_party and any(n.startswith("Apple") for n in names)
 
 
+def _named_scripts(info: ElementTree.Element) -> Dict[str, str]:
+    """Script -> phase, for those PackageInfo names: <scripts><postinstall file="./other.sh"/></scripts>."""
+    return {os.path.normpath(str(el.get("file"))): el.tag for s in info.iter("scripts") for el in s.iter()
+            if el.get("file")}
+
+
 def read_flat(path: str, sip_rules: Optional[SipRules] = None) -> Package:
     pkg = Package(path)
     with open(path, "rb") as fh:
@@ -346,6 +352,7 @@ def read_flat(path: str, sip_rules: Optional[SipRules] = None) -> Package:
         files = dict(_xar_files(toc))
         ids: Dict[str, str] = {}
         prohibited: Dict[str, bool] = {}
+        named: Dict[str, Dict[str, str]] = {}
         for name, f in files.items():
             if os.path.basename(name) != "PackageInfo":
                 continue
@@ -359,6 +366,7 @@ def read_flat(path: str, sip_rules: Optional[SipRules] = None) -> Package:
                 pkg.warnings.append("%s: %s" % (name, exc))
                 continue
             ids[folder] = info.get("identifier", "")
+            named[folder] = _named_scripts(info)
             prohibited[folder] = any(str(s.get("prohibitSystemIntegrityProtection")).lower() in ("true", "yes", "1")
                                      for s in info.iter("scripts"))
             pkg.components.append({"folder": folder, "identifier": info.get("identifier", ""),
@@ -369,16 +377,21 @@ def read_flat(path: str, sip_rules: Optional[SipRules] = None) -> Package:
             folder = os.path.dirname(name)
             owner = ids.get(folder) or folder or os.path.basename(path)
             inside: List[str] = []
+            phases = named.get(folder, {})
             try:
                 for entry, data in _unpack_scripts(_xar_read(fh, heap, f, MAX_SCRIPTS)):
-                    _add(pkg, owner, entry, data)
-                    inside.append(os.path.normpath(entry))
+                    entry = os.path.normpath(entry)
+                    _add(pkg, owner, entry, data, entry in phases)
+                    inside.append(entry)
             except (PkgError, OSError, EOFError, zlib.error) as exc:
                 pkg.warnings.append("%s: %s" % (name, exc))
                 continue
-            for s in sorted(ENTRY_SCRIPTS.intersection(inside)) if pkg.apple_signed else ():
-                pkg.keeps_sip["%s/%s" % (owner, s)] = keeps_sip(ids.get(folder, ""), s, inside,
-                                                                prohibited.get(folder, False), sip_rules)
+            for s in sorted(set(inside) & (ENTRY_SCRIPTS | set(phases))) if pkg.apple_signed else ():
+                key = "%s/%s" % (owner, s)
+                if key in pkg.keeps_sip:  # two components with the same identifier
+                    key = "%s (%s)" % (key, folder)
+                pkg.keeps_sip[key] = keeps_sip(ids.get(folder, ""), phases.get(s, s), inside,
+                                               prohibited.get(folder, False), sip_rules)
     return _finish(pkg)
 
 
@@ -402,9 +415,9 @@ def read_folder(path: str) -> Package:
     return _finish(pkg)
 
 
-def _add(pkg: Package, owner: str, name: str, data: bytes) -> None:
+def _add(pkg: Package, owner: str, name: str, data: bytes, named: bool = False) -> None:
     name = name[2:] if name.startswith("./") else name
-    s = _script(owner, name, data)
+    s = _script(owner, name, data, named)
     if s:
         pkg.scripts.append(s)
     elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
