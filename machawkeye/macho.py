@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from . import codescan
+from .knowledge import IMPORT_GROUPS
 
 # --------------------------------------------------------------------------
 # Constants
@@ -265,6 +266,17 @@ class Slice:
     objc_markers: List[str] = field(default_factory=list)
     interesting_strings: List[str] = field(default_factory=list)
     path_strings: List[str] = field(default_factory=list)
+    env_strings: List[str] = field(default_factory=list)          # names that look like path-valued env variables
+    plugin_strings: List[str] = field(default_factory=list)       # plug-in folders
+    requirement_strings: List[str] = field(default_factory=list)  # code requirements ("anchor apple ...")
+    mentions_quarantine: bool = False
+    env_uses: Dict[str, str] = field(default_factory=dict)       # env_strings -> read | unknown | other
+    entitlement_checks: List[str] = field(default_factory=list)  # selectors and functions named after a check
+    path_check_calls: str = ""  # client path and static code object: made "together", "apart", or "" (not read)
+    requirement_calls: str = ""  # requirement built and running client checked: same three values
+    location_keys: List[str] = field(default_factory=list)  # possible message keys that name a path or URL
+    checks_mount: bool = False   # names the sandbox operation "file-mount"
+    asks_root: bool = False      # has a message such as "must be run as root"
     tmp_uses: Dict[str, Any] = field(default_factory=dict)  # shared temp path -> how the code opens it
     signature: Optional[CodeSignature] = None
     errors: List[str] = field(default_factory=list)
@@ -626,16 +638,35 @@ def _parse_slice(buf, sl: Slice, deep: bool = True) -> None:
     if "__TEXT,__launchd_plist" in sec:
         sl.launchd_plist = _section_plist(buf, base, sec["__TEXT,__launchd_plist"])
     if "__TEXT,__objc_methname" in sec:
-        sl.xpc_selectors, sl.objc_markers = _xpc_selectors(buf, base, sec["__TEXT,__objc_methname"])
+        sl.xpc_selectors, sl.objc_markers, sl.entitlement_checks = _xpc_selectors(buf, base, sec["__TEXT,__objc_methname"])
     if "__TEXT,__cstring" in sec:
         sl.interesting_strings = _interesting_strings(buf, base, sec["__TEXT,__cstring"])
         sl.path_strings = _path_strings(buf, base, sec["__TEXT,__cstring"])
-        fixed = [p for p in sl.interesting_strings if codescan.is_fixed_shared_path(p)]
-        if fixed and cputype == codescan.CPU_ARM64 and sl.is_64:
-            try:
-                sl.tmp_uses = codescan.path_uses(buf, base, fixed)
-            except Exception as exc:  # optional detail: never lose the binary over it
-                sl.errors.append("codescan: %s" % exc)
+        _pattern_strings(buf, base, sec["__TEXT,__cstring"], sl)
+    sl.entitlement_checks = sorted(set(sl.entitlement_checks) | {
+        s.lstrip("_") for s in imports if ENTITLEMENT_CHECK_RE.search(s) and not s.startswith("_SecTask")})[:20]
+    if cputype == codescan.CPU_ARM64 and sl.is_64:
+        try:
+            _read_code(buf, base, sl, imports)
+        except Exception as exc:  # optional detail: never lose the binary over it
+            sl.errors.append("codescan: %s" % exc)
+
+
+def _read_code(buf, base, sl: Slice, imports: set) -> None:
+    """Facts that only the instructions can tell."""
+    fixed = [p for p in sl.interesting_strings if codescan.is_fixed_shared_path(p)]
+    if fixed:
+        sl.tmp_uses = codescan.path_uses(buf, base, fixed)
+    if sl.env_strings and imports.intersection(IMPORT_GROUPS["env_read"]):
+        sl.env_uses = codescan.env_uses(buf, base, sl.env_strings)
+    static = imports.intersection(IMPORT_GROUPS["static_code"])
+    client = imports.intersection(IMPORT_GROUPS["pid_to_path"])
+    if static and client:
+        sl.path_check_calls = codescan.calls_together(buf, base, client, static)
+    requirement = imports.intersection(IMPORT_GROUPS["requirement"])
+    running = imports.intersection(IMPORT_GROUPS["check_running"])
+    if sl.requirement_strings and requirement and running:
+        sl.requirement_calls = codescan.calls_together(buf, base, requirement, running)
 
 
 def _ver(v: int) -> str:
@@ -704,19 +735,35 @@ def _section_plist(buf, base, sect) -> Dict[str, Any]:
 OBJC_MARKERS = {b"processIdentifier", b"auditToken", b"setCodeSigningRequirement:",
                 b"valueForEntitlement:", b"effectiveUserIdentifier", b"setExportedInterface:",
                 b"listener:shouldAcceptNewConnection:", b"initWithMachServiceName:",
-                b"setConnectionCodeSigningRequirement:", b"anonymousListener"}
+                b"setConnectionCodeSigningRequirement:", b"anonymousListener",
+                # decoding what a client sent: old unarchivers without secure coding, predicates that get evaluated
+                b"unarchiveObjectWithData:", b"unarchiveObjectWithFile:",
+                b"unarchiveTopLevelObjectWithData:error:", b"allowEvaluation",
+                b"applicationSupportsSecureRestorableState:"}
+
+
+# isEntitled, checkEntitlement:forConnection:, FooClientHasEntitlement... but not the "entitlements" of a file, nor
+# a property such as isEntitledToUseX
+ENTITLEMENT_CHECK_RE = re.compile(r"(?:has|check|verif|valid|require|ensure|for|connection|client|peer|token|bool)"
+                                  r"\w*entitle(?:ment|d)|entitlement\w*:?\w*(?:connection|client|token|check|valid)"
+                                  r"|\bisEntitled(?:$|:|For|With)|isPeerTrusted"
+                                  # checks that live in a framework
+                                  r"|ValidateConnection|XPCPeerRequirement|ServicePermissions$|canAccessLocations:",
+                                  re.I)
 
 
 def _xpc_selectors(buf, base, sect, limit=300):
     off, size = sect
     data = bytes(buf[base + off:base + off + min(size, 8_000_000)])
-    out, markers = [], set()
+    out, markers, checks = [], set(), set()
     for s in data.split(b"\x00"):
+        if len(checks) < 20 and (b"ntitle" in s or b"onnection" in s or b"canAccess" in s or b"PeerTrusted" in s) and ENTITLEMENT_CHECK_RE.search(s.decode("latin-1")):
+            checks.add(s.decode("utf-8", "replace"))
         if s in OBJC_MARKERS:
             markers.add(s.decode())
         if len(out) < limit and (s.endswith(b"Reply:") or b"withReply:" in s or b"WithReply:" in s):
             out.append(s.decode("utf-8", "replace"))
-    return out, sorted(markers)
+    return out, sorted(markers), sorted(checks)
 
 
 def _interesting_strings(buf, base, sect, limit=100) -> List[str]:
@@ -732,6 +779,53 @@ def _interesting_strings(buf, base, sect, limit=100) -> List[str]:
             if len(out) >= limit:
                 break
     return out
+
+
+ENV_NAME_RE = re.compile(rb"(?<![^\x00])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:DIR|DIRECTORY|PATH|FILE|FILENAME|LOG|LOGFILE|ROOT|"
+                         rb"PLUGINS?|CONFIG|DYLIB|LIBRARY|LIBRARIES|COMMAND|CMD|SHELL|EDITOR|OUTPUT)(?=\x00)")
+PLUGIN_RE = re.compile(rb"Plug-?[Ii]ns?(?=[/\x00])")
+# a folder, not a message that mentions plug-ins
+PLUGIN_DIR_RE = re.compile(r"/?(?:[A-Z][\w-]*)?Plug-?[Ii]ns/?|(?=.*/)[^:,;=!?\"'<>()|]*")
+# "tool must be run as root", but not "tool diagnose must be run as root": there only one command needs it
+ASKS_ROOT_RE = re.compile(rb"(?:[^:]{1,40}: )?(?:this [\w-]+ |\S+ )?(?:must|needs?|requires?)\b.{0,40}"
+                          rb"\b(?:root|super-?user|sudo)\b", re.I | re.S)
+LOCATION_KEY_RE = re.compile(rb"(?<![^\x00])([\w.-]{0,30}(?:[Pp]ath|PATH|[Uu]rl|URL|[Dd]irectory))(?=\x00)")
+ROOT_WORD_RE = re.compile(rb"root|super-?user|sudo", re.I)
+REQUIREMENT_RE = re.compile(rb"\banchor (?:apple|trusted)\b")
+
+
+def _whole_strings(data: bytes, regex, limit: int) -> List[str]:
+    """The complete C strings that contain a match of ``regex``."""
+    out: List[str] = []
+    for m in regex.finditer(data):
+        start = data.rfind(b"\x00", 0, m.start()) + 1
+        end = data.find(b"\x00", m.end())
+        s = data[start:end if end != -1 else len(data)].decode("utf-8", "replace")
+        if len(s) <= 1000 and s not in out:
+            out.append(s)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _asks_root(data: bytes) -> bool:
+    for m in ROOT_WORD_RE.finditer(data):  # rare word first: the full expression is slow over a whole section
+        start = data.rfind(b"\x00", 0, m.start()) + 1
+        if m.start() - start < 200 and ASKS_ROOT_RE.match(data[start:m.end() + 1]):
+            return True
+    return False
+
+
+def _pattern_strings(buf, base, sect, sl: Slice) -> None:
+    off, size = sect
+    data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
+    sl.env_strings = sorted({m.group(0).decode() for m in ENV_NAME_RE.finditer(data)})[:60]
+    sl.plugin_strings = [s for s in _whole_strings(data, PLUGIN_RE, 200) if PLUGIN_DIR_RE.fullmatch(s)][:30]
+    sl.location_keys = sorted({m.group(1).decode() for m in LOCATION_KEY_RE.finditer(data)})[:20]
+    sl.checks_mount = b"\x00file-mount" in b"\x00" + data
+    sl.asks_root = _asks_root(data)
+    sl.requirement_strings = _whole_strings(data, REQUIREMENT_RE, 20)
+    sl.mentions_quarantine = b"com.apple.quarantine" in data
 
 
 SOURCE_EXT = (".rs", ".c", ".cc", ".cpp", ".m", ".mm", ".h", ".hpp", ".swift", ".go", ".s")

@@ -2,6 +2,7 @@
 
 Run:  python3 -m unittest discover -s tests -v
 """
+import bz2
 import io
 import json
 import os
@@ -24,8 +25,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import (cli, codescan, correlate, db, diff, fstrace, macho, queries, report, rules, system,  # noqa: E402
-                        verify, views)
+from machawkeye import (cli, codescan, correlate, db, diff, fstrace, macho, patterns, pkgscan, precedents,  # noqa: E402
+                        queries, report, rules, system, verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -136,6 +137,15 @@ class EndToEndTest(unittest.TestCase):
         self.assertFinding("FS-LAUNCHD-WRITABLE", "/Library/PrivilegedHelperTools/com.vendor.helper")
         self.assertFinding("FS-TMP-RACE", "/Library/PrivilegedHelperTools/com.vendor.helper")
         self.assertFinding("FS-LAUNCHD-WRITABLE", "/Library/LaunchDaemons/com.vendor.updater.plist")
+        kit = "/System/Library/PrivateFrameworks/Kit.framework/Versions/A/XPCServices/%s.xpc/Contents/MacOS/%s"
+        self.assertFinding("XPC-SANDBOX-REACH", kit % ("Open", "Open"))
+        for n in ("Checked", "Boxed", "System"):
+            self.assertNotIn(("XPC-SANDBOX-REACH", kit % (n, n)), self.found)
+        self.assertFinding("FS-DAEMON-IN-APP", "/Applications/Tunnel.app/Contents/MacOS/tunneld")
+        self.assertFinding("SCRIPT-ROOT-UNSAFE", "/Library/Scripts/nightly.sh")
+        ev = json.loads(self.con.execute("SELECT evidence FROM findings WHERE rule='SCRIPT-ROOT-UNSAFE' AND path LIKE "
+                                         "'%nightly.sh'").fetchone()[0])
+        self.assertEqual({(i["kind"], i["line"]) for i in ev["issues"]}, {("tmp-path", 3), ("writable-path", 4), ("writable-path", 5)})
         self.assertFinding("INJ-ELECTRON", "/Applications/Chat.app/Contents/MacOS/Chat")
         self.assertFinding("INJ-DYLD-INSERT", "/Applications/Notes2.app/Contents/MacOS/Notes2")
         if os.geteuid() == 0:  # creating a root-owned setuid file needs root
@@ -218,12 +228,14 @@ class EndToEndTest(unittest.TestCase):
         c = db.connect(tmpdb)
         for t in ("binaries", "findings"):
             c.execute("UPDATE %s SET path=replace(path, ?, ?)" % t, (self.root, root2))
+        c.execute("UPDATE binaries SET run_as_root=1, is_running=1 WHERE path LIKE '%/Box'")
         c.commit()
         c.close()
         d = diff.diff(tmpdb, db2)
         changed = [x for x in d["entitlement_changes"] if x["path"].endswith("Box")]
         self.assertTrue(changed and "com.apple.private.tcc.manager" in changed[0]["added"])
         self.assertEqual(changed[0]["weight"], 95)
+        self.assertEqual([(os.path.basename(x["path"]), x["root_in"]) for x in d["running_changes"]], [("Box", "old")])
 
 
 class ServerTest(unittest.TestCase):
@@ -1555,7 +1567,7 @@ class CodeScanTest(unittest.TestCase):
         }
     """
 
-    def compiled(self, source, ext):
+    def compiled(self, source, ext, whole=False):
         lld = shutil.which("ld64.lld") or shutil.which("ld64.lld-18")
         if not shutil.which("clang") or not (sys.platform == "darwin" or lld):
             self.skipTest("no compiler for macOS binaries")
@@ -1572,7 +1584,8 @@ class CodeScanTest(unittest.TestCase):
             else:
                 subprocess.check_call([lld, "-arch", "arm64", "-platform_version", "macos", "13.0", "13.0", "-undefined",
                                        "dynamic_lookup", "-fixup_chains", "-e", "_main", "-o", out, obj])
-            return macho.parse(out).preferred.tmp_uses
+            found = macho.parse(out).preferred
+            return found if whole else found.tmp_uses
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1592,6 +1605,396 @@ class CodeScanTest(unittest.TestCase):
         self.assertEqual({p: (u["verdict"], u["uses"][0]["call"]) for p, u in uses.items()}, {
             "/tmp/read": ("limited", "dataWithContentsOfFile:"), "/tmp/file": ("write", "writeToFile:atomically:"),
             "/tmp/url": ("write", "writeToURL:atomically:")})
+
+
+class PatternRulesTest(unittest.TestCase):
+    """Rules taken from historical bugs: each one on the shape of the real case and on its usual false lead."""
+    FDA = {"com.apple.private.tcc.allow": ["kTCCServiceSystemPolicyAllFiles"]}
+
+    def ev(self, rule, **facts):
+        f = dict({"path": "/usr/libexec/x", "signed": True, "hardened_runtime": True, "platform_binary": True,
+                  "is_apple": True, "entitlements": {}, "imports": {}}, **facts)
+        found = [x for x in rules.evaluate(f) if x.rule == rule]
+        self.assertFalse(f.get("errors"), f.get("errors"))
+        return found[0].severity if found else None
+
+    def server(self, rule, imports=(), **facts):
+        return self.ev(rule, imports=dict({"xpc_server": ["_xpc_main"]}, **dict(imports)), run_as_root=True,
+                       mach_services=["com.x"], **facts)
+
+    def test_path_check(self):
+        imp = {"static_code": ["_SecStaticCodeCreateWithPath"], "pid_to_path": ["_proc_pidpath"]}
+        self.assertEqual(self.server("XPC-PATH-CHECK", imp), "medium")
+        self.assertEqual(self.server("XPC-PATH-CHECK", imp, is_apple=False, platform_binary=False), "high")
+        self.assertEqual(self.server("XPC-PATH-CHECK", dict(imp, dynamic_code=["_SecCodeCopyGuestWithAttributes"])), "low")
+        self.assertEqual(self.server("XPC-PATH-CHECK", imp, path_check_calls="together"), "medium")
+        self.assertEqual(self.server("XPC-PATH-CHECK", imp, path_check_calls="apart"), "low")
+        self.assertEqual(self.server("XPC-PATH-CHECK", {"static_code": imp["static_code"],
+                                                        "client_pid": ["_xpc_connection_get_pid"]}), "low")
+        self.assertIsNone(self.server("XPC-PATH-CHECK", {"static_code": imp["static_code"]}))
+        self.assertIsNone(self.ev("XPC-PATH-CHECK", imports=dict(imp, xpc_server=["_xpc_main"])))  # not reachable
+
+    def test_client_check_of_apple_servers(self):
+        def sev(selectors=(), imports=(), **facts):
+            return self.server("XPC-CLIENT-CHECK", dict({"xpc_pid_check": ["_xpc_connection_get_pid"]}, **dict(imports)),
+                               xpc_selectors=list(selectors), **facts)
+        path = ["copyItemAtPath:withReply:"]
+        self.assertEqual(sev(path), "medium")
+        self.assertEqual(sev(["statusWithReply:"]), "low")
+        self.assertEqual(sev(), "low")  # plain C that reads the PID, probably to log it
+        self.assertEqual(sev(imports={"message_string": ["x"]}, location_keys=["path"]), "medium")
+        self.assertEqual(sev(["runWithReply:"], {"message_string": ["x"]}, location_keys=["path"],
+                             entitlement_checks=["x"]), "low")
+        self.assertEqual(self.server("XPC-CLIENT-CHECK"), "medium")  # plain C with no sign of a check
+        self.assertEqual(sev(path, entitlement_checks=["_xpc_connection_has_entitlement"]), "low")
+        for imp in ({"authorization": ["_AuthorizationCopyRights", "_AuthorizationCreateFromExternalForm"]},
+                    {"self_sandbox": ["_sandbox_init"]}, {"client_user": ["x"], "own_user": ["_geteuid"]}):
+            self.assertEqual(sev(path, imp), "low", imp)
+        self.assertEqual(sev(path, {"authorization": ["_AuthorizationCopyRights"]}), "medium")
+        # a vendor's helper keeps its severity: a check that exists is often the bug
+        self.assertEqual(sev(path, {"self_sandbox": ["x"]}, is_apple=False, platform_binary=False), "critical")
+
+    def test_weak_requirement(self):
+        pinned = 'anchor apple generic and identifier "com.x" and certificate leaf[subject.OU] = "T"'
+        for reqs, sev in ((["anchor apple"], "medium"), (["anchor apple generic"], "high"),
+                          (["anchor apple", pinned], "low"), ([pinned], None)):
+            self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", {"dynamic_code": ["_SecCodeCopyGuestWithAttributes"]},
+                                         requirement_strings=reqs), sev)
+            if sev:
+                self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", {"dynamic_code": ["x"]}, requirement_strings=reqs,
+                                             requirement_calls="apart"), "low")
+            # nothing applies it to a client: it checks files
+            self.assertIsNone(self.server("XPC-WEAK-REQUIREMENT", {"static_code": ["_SecStaticCodeCreateWithPath"]},
+                                          requirement_strings=reqs))
+
+    def test_token_race(self):
+        imp = {"conn_audit_token": ["_xpc_connection_get_audit_token"], "async_dispatch": ["_dispatch_async"]}
+        self.assertEqual(self.server("XPC-TOKEN-RACE", imp), "low")
+        self.assertIsNone(self.server("XPC-TOKEN-RACE", dict(imp, msg_audit_token=["_xpc_dictionary_get_audit_token"])))
+
+    def test_unsafe_decode(self):
+        self.assertEqual(self.server("XPC-UNSAFE-DECODE", objc_markers=["unarchiveObjectWithData:"]), "medium")
+        self.assertEqual(self.server("XPC-UNSAFE-DECODE", objc_markers=["allowEvaluation", "valueForEntitlement:"]), "low")
+        self.assertIsNone(self.server("XPC-UNSAFE-DECODE"))
+
+    def test_mount_race(self):
+        both = {"mount": ["_mount"], "sandbox_check": ["_sandbox_check"]}
+        self.assertEqual(self.server("IPC-MOUNT-RACE", both, checks_mount=True), "medium")
+        self.assertEqual(self.server("IPC-MOUNT-RACE", both), "low")  # the check is about something else
+        self.assertEqual(self.server("IPC-MOUNT-RACE", {"mount": ["_mount"]}), "low")
+        self.assertIsNone(self.server("IPC-MOUNT-RACE", {"path_move": ["_rename"]}))
+
+    def test_plugin_dir(self):
+        kw = dict(entitlements=dict(self.FDA, **{"com.apple.security.cs.disable-library-validation": True}),
+                  imports={"dlopen": ["_dlopen"]})
+        self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["iLifeMediaBrowser/Plug-Ins"], **kw), "high")
+        self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["LoginPlugins"], **kw), "low")  # where is it?
+        self.assertIsNone(self.ev("INJ-PLUGIN-DIR", plugin_strings=["/System/Library/Plug-Ins"], **kw))
+        self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["/Library/Audio/Plug-Ins/HAL"], **kw), "medium")
+        self.assertIsNone(self.ev("INJ-PLUGIN-DIR", plugin_strings=["A/Plug-Ins"], imports=kw["imports"],
+                                  entitlements=self.FDA))  # library validation on
+
+    def test_saved_state(self):
+        kw = dict(is_bundle_main=True, bundle="/Applications/A.app", imports={"appkit_main": ["_NSApplicationMain"]},
+                  entitlements=self.FDA)
+        self.assertEqual(self.ev("INJ-SAVED-STATE", sdk="12.3.0", **kw), "medium")
+        self.assertIsNone(self.ev("INJ-SAVED-STATE", sdk="14.0.0", **kw))
+        self.assertIsNone(self.ev("INJ-SAVED-STATE", sdk="", **kw))
+        self.assertIsNone(self.ev("INJ-SAVED-STATE", sdk="12.3.0",
+                                  objc_markers=["applicationSupportsSecureRestorableState:"], **kw))
+
+    def test_env_path(self):
+        kw = dict(env_strings=["DUMP_FILE"], imports={"env_read": ["_getenv"]}, entitlements=self.FDA)
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "low")  # the read was not seen
+        self.assertIsNone(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "other"}, **kw))
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "relayed"}, **kw), "low")
+        self.assertIsNone(self.ev("ENV-PATH-CONTROL", **dict(kw, env_strings=["DARWIN_CACHE_DIR"])))
+        dyld = dict(kw, env_strings=["DYLD_ROOT_PATH"], env_uses={"DYLD_ROOT_PATH": "read"})
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", **dyld), "low")
+        kw["env_uses"] = {"DUMP_FILE": "read"}
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "medium")
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", suid=True, uid=0, **dict(kw, entitlements={})), "high")
+        self.assertIsNone(self.ev("ENV-PATH-CONTROL", is_daemon=True, **kw))
+        self.assertIsNone(self.ev("ENV-PATH-CONTROL", **dict(kw, entitlements={})))
+
+    def test_entitled_tool(self):
+        kw = dict(entitlements={"com.apple.system-task-ports.read": True}, imports={"arg_parsing": ["_getopt"]})
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", **kw), "medium")  # gcore on macOS 15.0
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", asks_root=True, **kw), "low")
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", path_strings=["/dev/disk", "/dev/null"], **kw), "low")
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", path_strings=["/dev/disk", "/cores/x"], **kw), "medium")
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", path_strings=["/dev/null"], **kw), "medium")
+        self.assertIsNone(self.ev("ENT-CLI-DEPUTY", launch_constraints={"parent": {"x": 1}}, **kw))
+        self.assertIsNone(self.ev("ENT-CLI-DEPUTY", launchd_jobs=[{"label": "x"}], **kw))
+
+    def test_sip_root_input(self):
+        kw = dict(entitlements={"com.apple.rootless.install.heritable": True},
+                  imports={"process_spawn": ["_posix_spawn"]})
+        self.assertEqual(self.ev("SIP-ROOT-INPUT", path_strings=["/Library/Filesystems"], **kw), "medium")
+        self.assertEqual(self.ev("SIP-ROOT-INPUT", path_strings=["/Library/Filesystems"], **dict(kw, imports={
+            "process_spawn": ["x"], "xpc_server": ["x"], "client_entitlement": ["x"]})), "low")
+        self.assertIsNone(self.ev("SIP-ROOT-INPUT", path_strings=["/System/x", "/Library/Apple/y"], **kw))
+
+    def test_quarantine_loss(self):
+        kw = dict(is_bundle_main=True, bundle="/Applications/Unzip.app", is_apple=False,
+                  bundle_info={"document_types": ["public.zip-archive"]})
+        imp = {"unarchive": ["_archive_read_extract2"]}
+        self.assertEqual(self.ev("GK-QUARANTINE-LOSS", imports=imp, **kw), "medium")
+        self.assertIsNone(self.ev("GK-QUARANTINE-LOSS", imports=imp, mentions_quarantine=True, **kw))
+        self.assertIsNone(self.ev("GK-QUARANTINE-LOSS", imports=imp,
+                                  entitlements={"com.apple.security.app-sandbox": True}, **kw))
+
+    def test_signs_of_a_client_check_lower_the_lead(self):
+        def reach(svc=(), **facts):
+            return self.ev("XPC-SANDBOX-REACH", is_bundle_main=True, entitlements=self.FDA,
+                           bundle="/System/Library/Frameworks/K.framework/XPCServices/S.xpc",
+                           bundle_info={"xpc_service": dict({"service_type": "Application"}, **dict(svc))},
+                           **dict({"imports": {"xpc_server": ["_xpc_main"]}}, **facts))
+        self.assertEqual(reach(), "high")
+        self.assertEqual(reach({"allowed_clients": ["com.x"]}), "medium")
+        self.assertEqual(reach(entitlement_checks=["connectionIsEntitled:"]), "medium")
+        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "view_service": ["x"]}), "medium")
+        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "self_sandbox": ["_sandbox_init"]}), "low")
+        self.assertIsNone(reach(entitlement_checks=["AuditTokenTaskHasEntitlement"]))
+        # a sandbox check may guard one method and not the rest
+        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]}), "high")
+        # only the services of the framework itself are registered for every app
+        self.assertIsNone(self.ev("XPC-SANDBOX-REACH", is_bundle_main=True, entitlements=self.FDA,
+                                  bundle="/System/Library/Frameworks/K.framework/A.bundle/Contents/XPCServices/S.xpc",
+                                  bundle_info={"xpc_service": {"service_type": "Application"}},
+                                  imports={"xpc_server": ["_xpc_main"]}))
+
+    def test_names_of_entitlement_checks(self):
+        yes = ["_DEUtilsValidateConnection", "_xpc_connection_has_entitlement", "canAccessLocations:forReading:error:",
+               "_OBJC_CLASS_$_PLAssetsdServicePermissions", "cuValueForEntitlementNoCache:", "hasEntitlement:", "isEntitled", "connectionHasRequiredEntitlement:", "entitlementForConnection:"]
+        for n in yes:
+            self.assertTrue(macho.ENTITLEMENT_CHECK_RE.search(n), n)
+        for n in ("entitlements", "setEntitlements:", "isEntitledToUseX", "entitlementsDictionary"):
+            self.assertFalse(macho.ENTITLEMENT_CHECK_RE.search(n), n)
+
+    def test_a_program_behind_a_symlink_is_analysed_once(self):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="mhe_dup_"))
+        try:
+            fakesys.build(root)
+            os.symlink("libexec", os.path.join(root, "usr/alias"))
+            jobs = "/Applications/Tunnel.app/Contents/Library/LaunchDaemons/"  # a job inside an app: second pass
+            for i, program in enumerate(("/usr/alias/tccdeputyd", "/usr/alias/tccdeputyd", "/usr/libexec/tccdeputyd")):
+                fakesys.plist(root, jobs + "j%d.plist" % i, {"Label": "j%d" % i, "ProgramArguments": [program]})
+            crypt = os.path.join(root, "System/Volumes/Preboot/Cryptexes/App/usr/libexec")  # as Safari is stored
+            os.makedirs(crypt)
+            shutil.copy(os.path.join(root, "usr/libexec/tccdeputyd"), os.path.join(crypt, "webd"))
+            os.makedirs(os.path.join(root, "System/Cryptexes"), exist_ok=True)
+            os.symlink("../Volumes/Preboot/Cryptexes/App", os.path.join(root, "System/Cryptexes/App"))
+            out = os.path.join(root, "x.db")
+            scan(ScanOptions(roots=["/"], sysroot=root, output=out, quiet=True, jobs=1))
+            con = db.connect(out)
+            n = con.execute("SELECT count(*) FROM binaries WHERE path LIKE '%tccdeputyd'").fetchone()[0]
+            web = [r[0] for r in con.execute("SELECT path FROM binaries WHERE path LIKE '%webd'")]
+            con.close()
+            self.assertEqual(n, 1)
+            self.assertEqual(len(web), 1, web)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_spawn_constraint(self):
+        pinned = system._pinned_by
+        self.assertEqual(pinned({"team-identifier": "T", "signing-identifier": "x"}), "team-identifier")
+        self.assertEqual(pinned({"$and-array": [["$and", {"cdhash": "00"}], ["$or", {}]]}), "cdhash")
+        self.assertEqual(pinned({"$or": {"team-identifier": "T", "signing-identifier": "x"}}), "")
+        self.assertEqual(pinned(None), "")
+
+    CALLS = """
+        #define NEW __attribute__((noinline))
+        char *getenv(const char *); int setenv(const char *, const char *, int); int puts(const char *);
+        int proc_pidpath(int, void *, unsigned); int SecStaticCodeCreateWithPath(void *, int, void *);
+        NEW char *lookup(const char *n) { char *v = getenv(n); puts(v); return v + 1; }
+        NEW int path(int pid, char *b) { return proc_pidpath(pid, b, 1024) + 1; }
+        NEW int %s(int pid) { char b[1024]; int n = path(pid, b); return n + %s; }
+        NEW int other(char *p) { return SecStaticCodeCreateWithPath(p, 0, p) + 1; }
+        int main(int n, char **v) {
+            puts(getenv("DIRECT_PATH")); lookup("HELPER_DIR"); setenv("GIVEN_FILE", "x", 1); puts("PRINTED_LOG");
+            puts(getenv("PASSED_ROOT")); setenv("PASSED_ROOT", v[1], 1);
+            v[0] = "STORED_ROOT"; return check(n) + other(v[1]);
+        }
+    """
+
+    def test_compiled_calls(self):
+        build = CodeScanTest.compiled
+        s = build(self, self.CALLS % ("check", "SecStaticCodeCreateWithPath(b, 0, b)"), ".c", whole=True)
+        self.assertEqual(s.env_uses, {"DIRECT_PATH": "read", "HELPER_DIR": "read", "GIVEN_FILE": "other",
+                                      "PRINTED_LOG": "other", "PASSED_ROOT": "relayed", "STORED_ROOT": "unknown"})
+        self.assertEqual(s.path_check_calls, "together")
+        self.assertEqual(build(self, self.CALLS % ("check", "1"), ".c", whole=True).path_check_calls, "apart")
+
+    def test_strings_are_read_from_the_binary(self):
+        s = macho.parse_bytes(mb.build(cstrings=[
+            "DUMP_FILE", "NOT_A_THING", "bundlePath", "/usr/path", "xDUMP_DIR", "iLife/Plug-Ins", 'anchor apple and identifier "a"',
+            "com.apple.quarantine", "Error: cannot load Plug-In a/b", "you must be root to run this"])).preferred
+        self.assertTrue(s.asks_root)
+        self.assertEqual(s.location_keys, ["bundlePath"])
+        for text, yes in (("tool: must be root", True), ("tool must be run as root", True),
+                          ("tool diagnose must run as root", False)):
+            self.assertEqual(macho._asks_root(b"a\0" + text.encode() + b"\0"), yes, text)
+        for text, yes in (("LoginPlugins", True), ("/Library/Audio/Plug-Ins/HAL", True), ("loadPlugIns", False),
+                          ("Loading Plug-Ins", False)):
+            self.assertEqual(bool(macho.PLUGIN_DIR_RE.fullmatch(text)), yes, text)
+        self.assertEqual(s.env_strings, ["DUMP_FILE"])
+        self.assertEqual(s.plugin_strings, ["iLife/Plug-Ins"])
+        self.assertEqual(s.requirement_strings, ['anchor apple and identifier "a"'])
+        self.assertTrue(s.mentions_quarantine)
+
+    def test_catalogue_is_consistent(self):
+        known = {r["id"] for r in rules.rules_catalog()}
+        commands = {"sipgraph", "watch", "pkg", "fstrace", "diff"}
+        for m in precedents.METHODS:
+            self.assertFalse(set(m.rules) - known - commands, m.id)
+            self.assertTrue(all(c.url.startswith("https://") for c in m.cases), m.id)
+        with open(os.path.join(os.path.dirname(HERE), "docs", "METHODOLOGY.md"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), precedents.markdown(), "run: ./mhe methods --md > docs/METHODOLOGY.md")
+        # every rule of patterns.py names the bugs it comes from
+        for rid, _d, fn in rules.RULES:
+            if fn.__module__ == patterns.__name__:
+                self.assertTrue(precedents.urls_for(rid), rid)
+                self.assertIn(rid, set(correlate.DOORS) | correlate.CONTEXT_RULES)
+
+
+def make_pkg(path, scripts, certs=(), gz=True, style="x-gzip", info=None):
+    """A flat package with one component, as pkgbuild writes it."""
+    import base64
+    import gzip
+    import struct
+    import zlib
+
+    def odc(name, data):
+        return (b"070707" + b"0" * 6 * 2 + b"100755" + b"0" * 6 * 4 + b"0" * 11 + b"%06o%011o" % (len(name) + 1, len(data))
+                + name.encode() + b"\0" + data)
+    cpio = b"".join(odc("./" + n, d) for n, d in scripts.items()) + odc("TRAILER!!!", b"")
+    blob = gzip.compress(cpio) if gz else cpio
+    info = (bz2.compress if style == "x-bzip2" else zlib.compress)(
+        info or b'<pkg-info identifier="com.x.pkg" version="1" auth="root"/>')
+    x509 = "".join("<X509Certificate>%s</X509Certificate>" % base64.b64encode(mb.fake_cms([c])).decode() for c in certs)
+    toc = ('<xar><toc><signature style="RSA"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data>%s</X509Data>'
+           '</KeyInfo></signature><file id="1"><name>x.pkg</name><type>directory</type>'
+           '<file id="2"><name>PackageInfo</name><type>file</type><data><offset>0</offset><length>%d</length>'
+           '<encoding style="application/%s"/></data></file>'
+           '<file id="3"><name>Scripts</name><type>file</type><data><offset>%d</offset><length>%d</length>'
+           '<encoding style="application/octet-stream"/></data></file></file></toc></xar>'
+           % (x509, len(info), style, len(info), len(blob))).encode()
+    z = zlib.compress(toc)
+    with open(path, "wb") as fh:
+        fh.write(b"xar!" + struct.pack(">HHQQI", 28, 1, len(z), len(toc), 1) + z + info + blob)
+
+
+class PkgScanTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mhe_pkg_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def kinds(self, text, **kw):
+        return {(i["kind"], i["severity"]) for i in pkgscan.lint(text, **kw)}
+
+    def test_flat_package(self):
+        for gz in (True, False):
+            p = os.path.join(self.tmp, "a.pkg")
+            make_pkg(p, {"postinstall": b'#!/bin/sh\nps aux > /tmp/ps.txt\nsudo -u $USER /usr/bin/true\n',
+                         "tool": b"\xcf\xfa\xed\xfe" + b"\0" * 60},
+                     ["Software Update", "Apple Software Update Certification Authority", "Apple Root CA"], gz)
+            r = pkgscan.read(p)
+            self.assertEqual(r.warnings, [])
+            self.assertTrue(r.apple_signed)
+            self.assertEqual(r.components[0]["identifier"], "com.x.pkg")
+            self.assertEqual([(i["kind"], i["severity"], i["line"]) for i in r.issues],
+                             [("tmp-path", "high", 2), ("environment", "high", 3)])
+            self.assertEqual(r.binaries, ["com.x.pkg/tool"])
+
+    def test_compression_of_the_entries(self):
+        p = os.path.join(self.tmp, "a.pkg")
+        make_pkg(p, {}, style="x-bzip2")
+        r = pkgscan.read(p)
+        self.assertEqual((r.warnings, r.components[0]["identifier"]), ([], "com.x.pkg"))
+        make_pkg(p, {}, style="x-lzma")
+        self.assertIn("unknown compression", pkgscan.read(p).warnings[0])
+        self.assertEqual(pkgscan._bunzip(bz2.compress(b"a" * 50), 50), b"a" * 50)
+        for data in (bz2.compress(b"a" * 51), bz2.compress(b"a" * 50)[:-4]):
+            with self.assertRaises(pkgscan.PkgError):
+                pkgscan._bunzip(data, 50)
+
+    def test_which_scripts_keep_the_sip_right(self):
+        res = os.path.join(self.tmp, "Resources")
+        os.makedirs(res)
+        self.assertIsNone(pkgscan.load_sip_rules(res))
+        rule = {"ComponentPackageIdentifiersRegex": ["^com\\.x\\..*$"], "ScriptTypes": ["preinstall", "postinstall"]}
+        for name, value in (("Tries", {"DropSIP": ["com.old."]}), ("Actions", [
+                dict(rule, DropSIP=True, RelativePath="%@_actions/alert", RelativePathTransformation=True),
+                dict(rule, DropSIP=False, PerformMutation="M", RelativePath="changed"),
+                dict(rule, Skip=True, RelativePath="skipped")])):
+            with open(os.path.join(res, "InstallScript%s.plist" % name), "wb") as fh:
+                plistlib.dump(value, fh)
+        known = pkgscan.load_sip_rules(res)
+        p, apple = os.path.join(self.tmp, "a.pkg"), ["Software Update", "Apple Root CA"]
+
+        def answers(files, info=None, rules=known, certs=apple):
+            make_pkg(p, dict({"preinstall": b"#!/bin/sh\n", "postinstall": b"#!/bin/sh\n"},
+                             **{f: b"\xcf\xfa\xed\xfe" for f in files}), certs, info=info)
+            got = pkgscan.read(p, rules).keeps_sip
+            return [got.get("%s/%s" % (i, s), "").split(" ")[0] for s in ("preinstall", "postinstall")
+                    for i in ("com.old.a" if info and b"com.old" in info else "com.x.pkg",)]
+        self.assertEqual(answers([]), ["yes", "yes"])
+        self.assertEqual(answers(["preinstall_actions/alert"]), ["no", "yes"])  # decided for each script
+        self.assertEqual(answers(["changed"]), ["yes", "yes"])                  # rewritten, but keeps the right
+        self.assertEqual(answers(["skipped"]), ["no", "no"])
+        self.assertEqual(answers([], b'<pkg-info identifier="com.old.a"/>'), ["no", "no"])
+        self.assertEqual(answers([], b'<pkg-info identifier="com.x.pkg"><scripts prohibitSystemIntegrityProtection="true"/>'
+                                     b'</pkg-info>'), ["no", "no"])
+        # PackageInfo may name the script, and then the element says the phase
+        make_pkg(p, {"go": b"echo > /tmp/x\n", "postinstall_actions/alert": b"\xcf\xfa\xed\xfe"}, apple,
+                 info=b'<pkg-info identifier="com.x.pkg"><scripts><postinstall file="./go"/></scripts></pkg-info>')
+        r = pkgscan.read(p, known)
+        self.assertEqual({k: v[:2] for k, v in r.keeps_sip.items()}, {"com.x.pkg/go": "no"})
+        self.assertTrue(r.issues[0]["entry"])
+        self.assertEqual(answers([], rules=None), ["unknown", "unknown"])
+        self.assertEqual(answers([], certs=["Developer ID Installer: X (T)"]), ["", ""])  # never had it
+
+    def test_developer_id_is_not_apple(self):
+        p = os.path.join(self.tmp, "b.pkg")
+        make_pkg(p, {}, ["Developer ID Installer: X (T)", "Developer ID Certification Authority", "Apple Root CA"])
+        self.assertFalse(pkgscan.read(p).apple_signed)
+
+    def test_known_mistakes(self):
+        self.assertIn(("target-volume", "high"), self.kinds('"$3/usr/bin/tool" --x'))
+        self.assertIn(("tmp-path", "high"), self.kinds("/bin/sh /tmp/run.sh"))
+        self.assertIn(("app-bundle", "medium"), self.kinds('"/Applications/A B.app/Contents/MacOS/x" install'))
+        self.assertIn(("sip-change", "medium"), self.kinds("/usr/bin/chflags -h norestricted $x"))
+        self.assertIn(("world-writable", "medium"), self.kinds("chmod -R 777 /Library/X"))
+
+    def test_harmless_lines(self):
+        for line in ("# rm /tmp/x", "T=$(mktemp /tmp/x.XXXXXX)", "USER=$(stat -f %Su /dev/console)\nsudo -u $USER ls",
+                     "chmod 755 /x", 'cp "$3/a" "$3/b"', ". /etc/rc.common"):
+            self.assertEqual(self.kinds(line), set(), line)
+        self.assertEqual(self.kinds("sudo -u $USER ls", installer=False), set())
+
+    def test_hostile_files_are_reported_not_raised(self):
+        import struct
+        import zlib
+        bomb = zlib.compress(b"<!DOCTYPE x [<!ENTITY a 'b'>]><xar><toc/></xar>")
+        for i, data in enumerate((b"", b"PK\x03\x04" + b"\0" * 60, b"xar!" + b"\xff" * 40,
+                                  b"xar!" + struct.pack(">HHQQI", 28, 1, len(bomb), 60, 1) + bomb)):
+            p = os.path.join(self.tmp, "%d.pkg" % i)
+            with open(p, "wb") as fh:
+                fh.write(data)
+            self.assertTrue(pkgscan.read(p).warnings, i)
+
+    def test_expanded_folder_and_cli(self):
+        d = os.path.join(self.tmp, "x", "c.pkg", "Scripts")
+        os.makedirs(d)
+        with open(os.path.join(d, "preinstall"), "w") as fh:
+            fh.write("#!/bin/zsh\ncp a /tmp/fixed\n")
+        make_pkg(os.path.join(self.tmp, "x", "d.pkg"), {"preinstall": b"#!/bin/zsh\ncp a /tmp/fixed\n"})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["pkg", self.tmp]), 0)
+        self.assertIn("2 package(s), 2 script(s), 2 issue(s)", out.getvalue())
+        self.assertEqual(out.getvalue().count("cp a /tmp/fixed"), 1)  # repeated script shown once
 
 
 class RulesUnitTest(unittest.TestCase):

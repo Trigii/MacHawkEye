@@ -164,6 +164,36 @@ def build(root, variant=1):
           {"Label": "com.apple.system_installd", "Program": "/usr/libexec/system_installd",
            "MachServices": {"com.apple.system_installd": True}})
 
+    # 12) framework XPC services: one open to everybody, one that checks an entitlement, one sandboxed
+    for name, imports, svc in (("Open", [], {"ServiceType": "Application"}),
+                               ("Checked", ["_xpc_connection_copy_entitlement_value"], {"ServiceType": "Application"}),
+                               ("Boxed", [], {"ServiceType": "Application", "_SandboxProfile": "boxed"}),
+                               ("System", [], {"ServiceType": "System"})):
+        x = "/System/Library/PrivateFrameworks/Kit.framework/Versions/A/XPCServices/%s.xpc/Contents" % name
+        plist(root, x + "/Info.plist", {"CFBundleIdentifier": "com.apple.kit." + name, "CFBundleExecutable": name,
+                                        "XPCService": svc})
+        w(root, x + "/MacOS/" + name, mb.build(
+            imports=["_OBJC_CLASS_$_NSXPCListener"] + imports,
+            selectors=["listener:shouldAcceptNewConnection:", "extractArchiveAtPath:withReply:"],
+            identifier="com.apple.kit." + name, platform=0x0e, cs_flags=RUNTIME, cms_cns=APPLE_CHAIN))
+
+    # 13) third-party root daemon running from an app the user dragged into /Applications
+    vpn = "/Applications/Tunnel.app/Contents"
+    plist(root, vpn + "/Info.plist", {"CFBundleIdentifier": "com.tunnel.app", "CFBundleExecutable": "Tunnel"})
+    w(root, vpn + "/MacOS/tunneld", mb.build(identifier="com.tunnel.daemon", team="TUNL123456", cs_flags=RUNTIME,
+                                            cms_cns=DEVID("Tunnel", "TUNL123456")))
+    plist(root, "/Library/LaunchDaemons/com.tunnel.daemon.plist",
+          {"Label": "com.tunnel.daemon", "Program": "/Applications/Tunnel.app/Contents/MacOS/tunneld",
+           "RunAtLoad": True})
+
+    # 14) root shell script that runs from a shared folder and a helper anyone can change
+    w(root, "/Library/Scripts/nightly.sh", b"#!/bin/sh\n# /tmp/comment.sh\n/tmp/job.sh\n"
+      b"'/Library/Application Support/Vendor/update.sh'\n/Library/Vendor/run.sh\n")
+    w(root, "/Library/Vendor/run.sh", b"#!/bin/sh\n", 0o777)
+    plist(root, "/Library/LaunchDaemons/com.vendor.nightly.plist",
+          {"Label": "com.vendor.nightly", "ProgramArguments": ["/bin/sh", "/Library/Scripts/nightly.sh"],
+           "StartInterval": 3600})
+
     # 10) user agent + TCC databases
     home = mkdir(root, "/Users/alice", 0o755, ATTACKER_UID, 20)
     plist(root, "/Users/alice/Library/LaunchAgents/com.alice.agent.plist",

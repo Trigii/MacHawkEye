@@ -175,6 +175,16 @@ def _swappable(path: str, who: Principal) -> bool:
     return not pst.st_mode & stat.S_ISVTX or who.uid in (0, st.st_uid)
 
 
+def swappable_ancestor(path: str, who: Principal) -> str:
+    """The outermost folder above ``path`` that ``who`` can move away and replace, or "". A root-owned file is
+    still theirs to replace when a folder above it (say a whole .app bundle) can be swapped."""
+    path = os.path.abspath(path)
+    for d in _parents(path, who.base):
+        if os.path.lexists(d) and _swappable(d, who) and can_reach(d, who):
+            return d
+    return ""
+
+
 def can_create(path: str, who: Principal) -> Tuple[bool, str]:
     """Can ``who`` create ``path`` (it does not exist)?
 
@@ -446,6 +456,24 @@ def launchd_dirs(sysroot: str = "/") -> List[Tuple[str, str]]:
     return out
 
 
+def _pinned_by(constraint: Any) -> str:
+    """The fact that ties a launchd SpawnConstraint to one vendor or one build, or "" if nothing does."""
+    if not isinstance(constraint, dict):
+        return ""
+    for key in ("team-identifier", "cdhash"):
+        if constraint.get(key):
+            return key
+    # $and / $and-array need every part; any other operator could be met without the pinned one
+    for op in ("$and", "$and-array"):
+        parts = constraint.get(op)
+        parts = parts if isinstance(parts, list) else [parts]
+        for p in parts:
+            found = _pinned_by(p[-1] if isinstance(p, list) and p else p)
+            if found:
+                return found
+    return ""
+
+
 def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = "",
                         sysroot: str = "/") -> Optional[Dict[str, Any]]:
     try:
@@ -473,6 +501,12 @@ def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = ""
     prog_create = (False, "")
     if program and program.startswith("/") and not os.path.exists(program):
         prog_create = can_create(program, who)
+    # a daemon that runs from inside an app bundle: who could swap that bundle for their own?
+    app_swap: Dict[str, Any] = {}
+    if is_daemon and not bundle and "/Applications/" in program and ".app/" in program and os.path.exists(program):
+        app = program[:program.index(".app/") + 4]
+        std, adm = swappable_ancestor(program, without_admin(who)), swappable_ancestor(program, who)
+        app_swap = {"app": app, "ancestor": std or adm, "by": "any user" if std else "admin user" if adm else ""}
     writable_args = []
     for a in args[1:]:
         ra = rooted(sysroot, a)
@@ -498,6 +532,8 @@ def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = ""
         "program_missing_creatable": prog_create[0],
         "program_missing_reason": prog_create[1],
         "writable_args": writable_args,
+        "app_swap": app_swap,
+        "spawn_constraint": _pinned_by(pl.get("SpawnConstraint")),
         "bundle": bundle,
         "env": pl.get("EnvironmentVariables") or {},
         "sockets": list((pl.get("Sockets") or {}).keys()) if isinstance(pl.get("Sockets"), dict) else [],

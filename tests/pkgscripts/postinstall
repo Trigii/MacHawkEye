@@ -1,0 +1,3 @@
+#!/bin/sh
+# Input for `machawkeye pkg` in CI: the package is built and read, never installed.
+date > /tmp/mhe-example.log

@@ -13,14 +13,23 @@ from . import db
 from .knowledge import lookup_entitlement
 
 
+# Groups of imports that decide who may use a service. One that appears in an update is often a silent fix.
+CLIENT_CHECKS = {"client_entitlement": "a client entitlement check", "msg_audit_token": "the audit token of each message",
+                 "dynamic_code": "a check of the running client's signature", "self_sandbox": "its own sandbox"}
+
+
 def _load(path: str):
     con = db.readonly(path)
     bins = {}
     for r in con.execute("SELECT path, identifier, entitlements, hardened_runtime, lib_validation_off, "
-                         "has_launch_constraints, is_apple, risk_score, cdhash FROM binaries"):
+                         "has_launch_constraints, is_apple, risk_score, cdhash, run_as_root, is_running FROM binaries"):
         d = dict(r)
         d["entitlements"] = json.loads(d["entitlements"] or "{}")
+        d["checks"] = set()
         bins[d["path"]] = d
+    for p, grp in con.execute("SELECT DISTINCT b.path, i.grp FROM imports i JOIN binaries b ON b.id=i.binary_id "
+                              "WHERE i.grp IN (%s)" % ",".join("?" * len(CLIENT_CHECKS)), list(CLIENT_CHECKS)):
+        bins[p]["checks"].add(grp)
     mach = {r[0]: (r[1], r[2]) for r in con.execute(
         "SELECT m.name, m.user, j.program FROM mach_services m LEFT JOIN launchd_jobs j ON j.id=m.job_id")}
     jobs = {r[0]: (r[1], r[2], r[3]) for r in con.execute("SELECT label, domain, user, program FROM launchd_jobs")}
@@ -42,8 +51,14 @@ def diff(old_path: str, new_path: str) -> Dict[str, Any]:
                              for p in added]
     out["removed_binaries"] = sorted(set(ob) - set(nb))
     ent_changes, hardening = [], []
+    old_knows_checks = any(b["checks"] & {"dynamic_code", "msg_audit_token", "self_sandbox"} for b in ob.values())
+    out["running_changes"] = []
     for p in sorted(set(nb) & set(ob)):
         o, n = ob[p], nb[p]
+        # root only because a process was seen running: a difference between two moments, not between two systems
+        if o["run_as_root"] != n["run_as_root"] and o["run_as_root"] == o["is_running"] \
+                and n["run_as_root"] == n["is_running"]:
+            out["running_changes"].append({"path": p, "root_in": "new" if n["run_as_root"] else "old"})
         oe, ne = o["entitlements"], n["entitlements"]
         add = {k: ne[k] for k in ne if k not in oe}
         rem = sorted(k for k in oe if k not in ne)
@@ -56,6 +71,11 @@ def diff(old_path: str, new_path: str) -> Dict[str, Any]:
                 hardening.append({"path": p, "change": "lost " + label})
             elif n[fld] and not o[fld]:
                 hardening.append({"path": p, "change": "gained " + label})
+        # a scan made before these groups existed has none of them: that is not a change
+        if old_knows_checks:
+            hardening += [{"path": p, "change": "gained " + CLIENT_CHECKS[c] + " (possible silent fix: look at older "
+                           "releases and at similar services)"} for c in sorted(n["checks"] - o["checks"])]
+            hardening += [{"path": p, "change": "lost " + CLIENT_CHECKS[c]} for c in sorted(o["checks"] - n["checks"])]
         if n["lib_validation_off"] and not o["lib_validation_off"]:
             hardening.append({"path": p, "change": "library validation now OFF"})
     # entitlements on brand new binaries count as "added" too

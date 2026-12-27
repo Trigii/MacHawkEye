@@ -593,8 +593,9 @@ class _Code:
         return out
 
 
-def path_uses(buf, base: int, paths: List[str]) -> Dict[str, Dict[str, Any]]:
-    """{path: {"verdict": write|unknown|limited|safe, "uses": [...], "unresolved": n}} for one 64-bit arm slice."""
+def path_uses(buf, base: int, paths: List[str], longer: bool = True) -> Dict[str, Dict[str, Any]]:
+    """{path: {"verdict": write|unknown|limited|safe, "uses": [...], "unresolved": n}} for one 64-bit arm slice.
+    ``longer``: also distrust a path that appears inside a longer string."""
     img = _Image(buf, base)
     text = img.sects.get("__TEXT,__text")
     if not paths or not text or not 0 < text[1] <= MAX_TEXT:
@@ -603,7 +604,8 @@ def path_uses(buf, base: int, paths: List[str]) -> Dict[str, Dict[str, Any]]:
     if not tracked:
         return {}
     out = {p: {"verdict": "unknown", "uses": [], "unresolved": 0} for p in tracked.values()}
-    for p in _data_references(img, tracked) + _longer_strings(img, set(tracked.values()), set(paths)):
+    for p in _data_references(img, tracked) + (_longer_strings(img, set(tracked.values()), set(paths))
+                                               if longer else []):
         out[p]["unresolved"] += 1
     code = _Code(img, tracked, gates)
     loaders = code.loaders()
@@ -662,6 +664,64 @@ def _follow(code: _Code, start: int, args: State, out: Dict[str, Dict[str, Any]]
     for p in fn.suspects if depth == 0 else ():
         out[p]["unresolved"] += 1
     return True
+
+
+GETENV = {"getenv", "secure_getenv"}
+
+
+def env_uses(buf, base: int, names: List[str]) -> Dict[str, str]:
+    """{name: "read" | "relayed" | "unknown" | "other"}: is each string really the name of a variable the code reads?
+
+    "read": it reaches getenv(). "relayed": it is read and set again, usually for a child process. "other": every use is understood and none of them is a read. "unknown": the rest,
+    such as a key looked up in a dictionary, which may be the environment."""
+    out = {}
+    for name, u in path_uses(buf, base, names, longer=False).items():
+        calls = {x["call"] for x in u["uses"]}
+        if calls & GETENV:
+            out[name] = "relayed" if "setenv" in calls else "read"
+        elif not calls or u["unresolved"] or any(c.startswith(("sub_", "(indirect")) or ":" in c for c in calls):
+            out[name] = "unknown"
+        else:
+            out[name] = "other"
+    return out
+
+
+def calls_together(buf, base: int, first, second) -> str:
+    """Do calls to a name in ``first`` and to one in ``second`` happen in the same function or in one it calls?
+
+    "together" or "apart"; "" when the code cannot be read. Calls through pointers and blocks are not followed, so
+    "apart" makes a link less likely but does not rule it out."""
+    img = _Image(buf, base)
+    text = img.sects.get("__TEXT,__text")
+    if not text or not 0 < text[1] <= MAX_TEXT:
+        return ""
+    code = _Code(img, {})
+    if not code.funcs:
+        return ""
+    wanted = {a: (n in first, n in second) for a, n in code.names.items() if n in first or n in second}
+    own: Dict[int, set] = {}      # function -> which of the two groups it calls itself
+    callees: Dict[int, set] = {}
+    starts = set(code.funcs)
+    for i, w in enumerate(code.words):
+        if w & 0x7C000000 != 0x14000000:
+            continue
+        pc = code.lo + 4 * i
+        target = _branch(w, pc)[1]
+        hit = wanted.get(target)
+        if hit is None and target not in starts:
+            continue
+        fn = code.funcs[max(bisect_right(code.funcs, pc) - 1, 0)]
+        if hit:
+            own.setdefault(fn, set()).update(k for k, yes in enumerate(hit) if yes)
+        elif target != fn:
+            callees.setdefault(fn, set()).add(target)
+    for fn in set(own) | set(callees):
+        seen = set(own.get(fn, ()))
+        for c in callees.get(fn, ()):
+            seen |= own.get(c, set())
+        if len(seen) == 2:
+            return "together"
+    return "apart"
 
 
 def _find_strings(img: _Image, paths: List[str]) -> Tuple[Dict[int, str], frozenset]:

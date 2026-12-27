@@ -14,6 +14,7 @@ by writing a function decorated with ``@rule`` that yields ``Finding``s.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Tuple
 
@@ -351,6 +352,36 @@ def _dangerous_selectors(f) -> List[str]:
     return out
 
 
+def client_check_signs(f) -> List[str]:
+    """Signs that a server limits its clients in a way the plain API names do not show. They say that a check
+    exists, not that every method goes through it."""
+    imports, out = f.get("imports") or {}, []
+    if f.get("entitlement_checks"):
+        out.append("code named after a client check (%s)" % ", ".join(f["entitlement_checks"][:3]))
+    if {"_AuthorizationCreateFromExternalForm", "_AuthorizationCopyRights"} <= set(imports.get("authorization") or []):
+        out.append("an authorization right the client must hold")
+    if "self_sandbox" in imports:
+        out.append("a sandbox it enters itself (%s)" % imports["self_sandbox"][0].lstrip("_"))
+    if "client_user" in imports and "own_user" in imports:
+        out.append("a comparison of the client's user with its own")
+    return out
+
+
+PATH_METHOD_RE = re.compile(r"[Pp]ath|URL|[Dd]irectory")
+
+
+def _apple_server_severity(f, signs: List[str]) -> str:
+    """Reading Apple's servers showed that the PID is almost always only logged. A lead stays at medium when nothing
+    limits the clients and a method takes a location, or when the methods are not visible (plain C)."""
+    selectors = f.get("xpc_selectors") or []
+    if signs or (selectors and not any(PATH_METHOD_RE.search(s) for s in selectors)):
+        return "low"
+    if f.get("run_as_root") and f.get("location_keys") and "message_string" in (f.get("imports") or {}):
+        return "medium"  # a root server that may read a path out of a plain C message
+    pid_only = "xpc_pid_check" in (f.get("imports") or {}) or "processIdentifier" in (f.get("objc_markers") or [])
+    return "medium" if selectors or not pid_only else "low"
+
+
 @rule("XPC-CLIENT-CHECK", "Privileged XPC server with missing / PID-based client validation")
 def r_xpc(f):
     imports = f.get("imports") or {}
@@ -373,23 +404,28 @@ def r_xpc(f):
           "dangerous_selectors": danger[:30], "all_selectors": (f.get("xpc_selectors") or [])[:60],
           "authorized_clients": (f.get("embedded_info_plist") or {}).get("SMAuthorizedClients")}
     base = 2 if f.get("run_as_root") else 1
+    signs = client_check_signs(f)
+    ev["check_signs"] = signs
+    seen = " It does show %s: find out which methods that protects." % "; ".join(signs) if signs else ""
     if not strong and pid_based:
-        # Apple daemons often only log the PID and validate in private frameworks: lower confidence
-        sev = ("critical" if base == 2 else "high") if not f.get("is_apple") else "medium"
+        sev = ("critical" if base == 2 else "high") if not f.get("is_apple") else _apple_server_severity(f, signs)
         yield Finding(
             "XPC-CLIENT-CHECK", "XPC client validated by PID only (PID reuse) -> " + _prize_summary(f), sev, "ipc",
             "The XPC server references processIdentifier/xpc_connection_get_pid but no audit-token / code "
-            "requirement API. PID-based checks are bypassable with posix_spawn PID reuse races.",
+            "requirement API. PID-based checks are bypassable with posix_spawn PID reuse races. The PID may also be "
+            "read only to log it." + seen,
             ev, "Enumerate the protocol (class-dump / ipsw class-dump), connect with NSXPCConnection to %s, "
             "and race exec of an allowed client binary after sending the message." %
             ", ".join(f.get("mach_services") or ["<service>"]),
             _bounty(f, "logic"), [REFERENCES["xpc"], REFERENCES["pid_reuse"]])
     elif not strong:
-        sev = ("critical" if danger else "high") if base == 2 and not f.get("is_apple") else "medium"
+        sev = _apple_server_severity(f, signs) if f.get("is_apple") else \
+            ("critical" if danger else "high") if base == 2 else "medium"
         yield Finding(
             "XPC-CLIENT-CHECK", "XPC server without visible client validation -> " + _prize_summary(f), sev, "ipc",
             "No audit-token, code-signing-requirement or entitlement check API is referenced. Any local "
-            "process may be able to call its methods%s." % (" (dangerous-looking selectors present)" if danger else ""),
+            "process may be able to call its methods%s.%s"
+            % (" (dangerous-looking selectors present)" if danger else "", seen),
             ev, "Dump the exported protocol and call the methods from an unsigned client; check "
             "shouldAcceptNewConnection: in a disassembler (it may validate via a helper library).",
             _bounty(f, "logic"), [REFERENCES["xpc"]])
@@ -741,7 +777,7 @@ def evaluate_job(j: Dict[str, Any]) -> List[Finding]:
     """Findings for a launchd job whose program was not analysed (script, missing binary...)."""
     f = {"path": j["plist_path"], "launchd_jobs": [j],
          "is_apple": j["plist_path"].startswith("/System/") or "/System/Library/" in j["plist_path"]}
-    return sorted(r_launchd(f), key=lambda x: -x.score)
+    return sorted(list(r_launchd(f)) + list(patterns.r_daemon_in_app(f)), key=lambda x: -x.score)
 
 
 def evaluate(f: Dict[str, Any], disabled: Iterable[str] = ()) -> List[Finding]:
@@ -784,6 +820,14 @@ GRAPH_RULES = [
 ]
 
 
+SCRIPT_RULES = [
+    ("SCRIPT-ROOT-UNSAFE", "Script run by a root launchd job uses paths the attacker controls"),
+]
+
+
 def rules_catalog() -> List[Dict[str, str]]:
     return [{"id": rid, "description": desc} for rid, desc, _ in RULES] + \
-        [{"id": rid, "description": desc} for rid, desc in GRAPH_RULES]
+        [{"id": rid, "description": desc} for rid, desc in GRAPH_RULES + SCRIPT_RULES]
+
+
+from . import patterns  # noqa: E402  (registers its rules; it needs everything above)
