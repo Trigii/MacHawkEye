@@ -46,6 +46,10 @@ For full coverage give your terminal **Full Disk Access** (to read the TCC datab
 `/var/db/auth.db`. When run with `sudo`, writability is still evaluated for the *invoking* user (the attacker model),
 not root. Optional: `pip3 install pyimg4` + [trustcache](https://github.com/CRKatri/trustcache) for `--trust-cache`.
 
+macOS 27 moved the per-user TCC database to a protected folder that Full Disk Access does not open. The scan then warns
+that user grants (camera, microphone, contacts...) are unknown, and apps that ask for them are not treated as worthless.
+To include those grants, scan an offline disk image or pass a copy with `--tcc-db`.
+
 ## Quick start
 
 ```bash
