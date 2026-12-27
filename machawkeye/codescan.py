@@ -670,15 +670,15 @@ GETENV = {"getenv", "secure_getenv"}
 
 
 def env_uses(buf, base: int, names: List[str]) -> Dict[str, str]:
-    """{name: "read" | "unknown" | "other"}: is each string really the name of a variable the code reads?
+    """{name: "read" | "relayed" | "unknown" | "other"}: is each string really the name of a variable the code reads?
 
-    "read": it reaches getenv(). "other": every use is understood and none of them is a read. "unknown": the rest,
+    "read": it reaches getenv(). "relayed": it is read and set again, usually for a child process. "other": every use is understood and none of them is a read. "unknown": the rest,
     such as a key looked up in a dictionary, which may be the environment."""
     out = {}
     for name, u in path_uses(buf, base, names, longer=False).items():
         calls = {x["call"] for x in u["uses"]}
         if calls & GETENV:
-            out[name] = "read"
+            out[name] = "relayed" if "setenv" in calls else "read"
         elif not calls or u["unresolved"] or any(c.startswith(("sub_", "(indirect")) or ":" in c for c in calls):
             out[name] = "unknown"
         else:

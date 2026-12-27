@@ -121,6 +121,7 @@ def analyze_file(path: str, who: Principal, sysroot: str = "/") -> Dict[str, Any
         xpc_selectors=sl.xpc_selectors, objc_markers=sl.objc_markers, interesting_strings=sl.interesting_strings,
         path_strings=sl.path_strings, tmp_uses=sl.tmp_uses,
         env_strings=sl.env_strings, env_uses=sl.env_uses, path_check_calls=sl.path_check_calls,
+        requirement_calls=sl.requirement_calls, asks_root=sl.asks_root,
         entitlement_checks=sl.entitlement_checks, plugin_strings=sl.plugin_strings,
         requirement_strings=sl.requirement_strings, mentions_quarantine=sl.mentions_quarantine,
         embedded_info_plist=_jsonable(sl.info_plist), embedded_launchd_plist=_jsonable(sl.launchd_plist),

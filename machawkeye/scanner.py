@@ -355,11 +355,14 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
             j = system.parse_launchd_plist(plist, domain, ctx.principal, b, opts.sysroot)
             if j:
                 ctx.launchd.append(j)
-        missing = [j["program"] for j in ctx.launchd if j["program"].startswith("/")
-                   and j["program"] not in targets and os.path.isfile(j["program"])
-                   and macho.sniff(j["program"]) is not None]
+        known = {f.get("realpath") or f["path"] for f in results}
+        missing = {}  # real path -> path: a program may serve several jobs, or be reached through a symlink
+        for p in (j["program"] for j in ctx.launchd):
+            if p.startswith("/") and os.path.isfile(p) and os.path.realpath(p) not in known \
+                    and macho.sniff(p) is not None:
+                missing.setdefault(os.path.realpath(p), p)
         if missing:
-            results += _analyze_all(missing, ctx.principal, opts, progress)
+            results += _analyze_all(list(missing.values()), ctx.principal, opts, progress)
 
     jobs_by_prog: Dict[str, List[Dict[str, Any]]] = {}
     for j in ctx.launchd:

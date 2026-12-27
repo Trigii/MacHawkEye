@@ -1626,6 +1626,8 @@ class PatternRulesTest(unittest.TestCase):
         self.assertEqual(self.server("XPC-PATH-CHECK", dict(imp, dynamic_code=["_SecCodeCopyGuestWithAttributes"])), "low")
         self.assertEqual(self.server("XPC-PATH-CHECK", imp, path_check_calls="together"), "medium")
         self.assertEqual(self.server("XPC-PATH-CHECK", imp, path_check_calls="apart"), "low")
+        self.assertEqual(self.server("XPC-PATH-CHECK", {"static_code": imp["static_code"],
+                                                        "client_pid": ["_xpc_connection_get_pid"]}), "low")
         self.assertIsNone(self.server("XPC-PATH-CHECK", {"static_code": imp["static_code"]}))
         self.assertIsNone(self.ev("XPC-PATH-CHECK", imports=dict(imp, xpc_server=["_xpc_main"])))  # not reachable
 
@@ -1635,6 +1637,9 @@ class PatternRulesTest(unittest.TestCase):
                           (["anchor apple", pinned], "low"), ([pinned], None)):
             self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", {"dynamic_code": ["_SecCodeCopyGuestWithAttributes"]},
                                          requirement_strings=reqs), sev)
+            if sev:
+                self.assertEqual(self.server("XPC-WEAK-REQUIREMENT", {"dynamic_code": ["x"]}, requirement_strings=reqs,
+                                             requirement_calls="apart"), "low")
             # nothing applies it to a client: it checks files
             self.assertIsNone(self.server("XPC-WEAK-REQUIREMENT", {"static_code": ["_SecStaticCodeCreateWithPath"]},
                                           requirement_strings=reqs))
@@ -1675,6 +1680,8 @@ class PatternRulesTest(unittest.TestCase):
         kw = dict(env_strings=["DUMP_FILE"], imports={"env_read": ["_getenv"]}, entitlements=self.FDA)
         self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "low")  # the read was not seen
         self.assertIsNone(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "other"}, **kw))
+        self.assertEqual(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "relayed"}, **kw), "low")
+        self.assertIsNone(self.ev("ENV-PATH-CONTROL", **dict(kw, env_strings=["DARWIN_CACHE_DIR"])))
         kw["env_uses"] = {"DUMP_FILE": "read"}
         self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "medium")
         self.assertEqual(self.ev("ENV-PATH-CONTROL", suid=True, uid=0, **dict(kw, entitlements={})), "high")
@@ -1684,6 +1691,7 @@ class PatternRulesTest(unittest.TestCase):
     def test_entitled_tool(self):
         kw = dict(entitlements={"com.apple.system-task-ports.read": True}, imports={"arg_parsing": ["_getopt"]})
         self.assertEqual(self.ev("ENT-CLI-DEPUTY", **kw), "medium")  # gcore on macOS 15.0
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", asks_root=True, **kw), "low")
         self.assertIsNone(self.ev("ENT-CLI-DEPUTY", launch_constraints={"parent": {"x": 1}}, **kw))
         self.assertIsNone(self.ev("ENT-CLI-DEPUTY", launchd_jobs=[{"label": "x"}], **kw))
 
@@ -1711,14 +1719,39 @@ class PatternRulesTest(unittest.TestCase):
         self.assertEqual(reach(), "high")
         self.assertEqual(reach({"allowed_clients": ["com.x"]}), "medium")
         self.assertEqual(reach(entitlement_checks=["connectionIsEntitled:"]), "medium")
-        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]}), "medium")
+        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "view_service": ["x"]}), "medium")
+        self.assertIsNone(reach(entitlement_checks=["AuditTokenTaskHasEntitlement"]))
+        # a sandbox check may guard one method and not the rest
+        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]}), "high")
+        # only the services of the framework itself are registered for every app
+        self.assertIsNone(self.ev("XPC-SANDBOX-REACH", is_bundle_main=True, entitlements=self.FDA,
+                                  bundle="/System/Library/Frameworks/K.framework/A.bundle/Contents/XPCServices/S.xpc",
+                                  bundle_info={"xpc_service": {"service_type": "Application"}},
+                                  imports={"xpc_server": ["_xpc_main"]}))
 
     def test_names_of_entitlement_checks(self):
         yes = ["hasEntitlement:", "isEntitled", "connectionHasRequiredEntitlement:", "entitlementForConnection:"]
         for n in yes:
             self.assertTrue(macho.ENTITLEMENT_CHECK_RE.search(n), n)
-        for n in ("entitlements", "setEntitlements:", "entitlementsDictionary"):
+        for n in ("entitlements", "setEntitlements:", "isEntitledToUseX", "entitlementsDictionary"):
             self.assertFalse(macho.ENTITLEMENT_CHECK_RE.search(n), n)
+
+    def test_a_program_behind_a_symlink_is_analysed_once(self):
+        root = os.path.realpath(tempfile.mkdtemp(prefix="mhe_dup_"))
+        try:
+            fakesys.build(root)
+            os.symlink("libexec", os.path.join(root, "usr/alias"))
+            jobs = "/Applications/Tunnel.app/Contents/Library/LaunchDaemons/"  # a job inside an app: second pass
+            for i, program in enumerate(("/usr/alias/tccdeputyd", "/usr/alias/tccdeputyd", "/usr/libexec/tccdeputyd")):
+                fakesys.plist(root, jobs + "j%d.plist" % i, {"Label": "j%d" % i, "ProgramArguments": [program]})
+            out = os.path.join(root, "x.db")
+            scan(ScanOptions(roots=[root], sysroot=root, output=out, quiet=True, jobs=1))
+            con = db.connect(out)
+            n = con.execute("SELECT count(*) FROM binaries WHERE path LIKE '%tccdeputyd'").fetchone()[0]
+            con.close()
+            self.assertEqual(n, 1)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def test_spawn_constraint(self):
         pinned = system._pinned_by
@@ -1737,6 +1770,7 @@ class PatternRulesTest(unittest.TestCase):
         NEW int other(char *p) { return SecStaticCodeCreateWithPath(p, 0, p) + 1; }
         int main(int n, char **v) {
             puts(getenv("DIRECT_PATH")); lookup("HELPER_DIR"); setenv("GIVEN_FILE", "x", 1); puts("PRINTED_LOG");
+            puts(getenv("PASSED_ROOT")); setenv("PASSED_ROOT", v[1], 1);
             v[0] = "STORED_ROOT"; return check(n) + other(v[1]);
         }
     """
@@ -1745,14 +1779,15 @@ class PatternRulesTest(unittest.TestCase):
         build = CodeScanTest.compiled
         s = build(self, self.CALLS % ("check", "SecStaticCodeCreateWithPath(b, 0, b)"), ".c", whole=True)
         self.assertEqual(s.env_uses, {"DIRECT_PATH": "read", "HELPER_DIR": "read", "GIVEN_FILE": "other",
-                                      "PRINTED_LOG": "other", "STORED_ROOT": "unknown"})
+                                      "PRINTED_LOG": "other", "PASSED_ROOT": "relayed", "STORED_ROOT": "unknown"})
         self.assertEqual(s.path_check_calls, "together")
         self.assertEqual(build(self, self.CALLS % ("check", "1"), ".c", whole=True).path_check_calls, "apart")
 
     def test_strings_are_read_from_the_binary(self):
         s = macho.parse_bytes(mb.build(cstrings=[
             "DUMP_FILE", "NOT_A_THING", "xDUMP_DIR", "iLife/Plug-Ins", 'anchor apple and identifier "a"',
-            "com.apple.quarantine"])).preferred
+            "com.apple.quarantine", "Error: cannot load Plug-In a/b", "you must be root to run this"])).preferred
+        self.assertTrue(s.asks_root)
         self.assertEqual(s.env_strings, ["DUMP_FILE"])
         self.assertEqual(s.plugin_strings, ["iLife/Plug-Ins"])
         self.assertEqual(s.requirement_strings, ['anchor apple and identifier "a"'])

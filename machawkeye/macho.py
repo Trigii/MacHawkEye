@@ -273,6 +273,8 @@ class Slice:
     env_uses: Dict[str, str] = field(default_factory=dict)       # env_strings -> read | unknown | other
     entitlement_checks: List[str] = field(default_factory=list)  # selectors and functions named after a check
     path_check_calls: str = ""  # client path and static code object: made "together", "apart", or "" (not read)
+    requirement_calls: str = ""  # requirement built and running client checked: same three values
+    asks_root: bool = False      # has a message such as "must be run as root"
     tmp_uses: Dict[str, Any] = field(default_factory=dict)  # shared temp path -> how the code opens it
     signature: Optional[CodeSignature] = None
     errors: List[str] = field(default_factory=list)
@@ -656,10 +658,13 @@ def _read_code(buf, base, sl: Slice, imports: set) -> None:
     if sl.env_strings and imports.intersection(IMPORT_GROUPS["env_read"]):
         sl.env_uses = codescan.env_uses(buf, base, sl.env_strings)
     static = imports.intersection(IMPORT_GROUPS["static_code"])
-    client = imports.intersection(IMPORT_GROUPS["pid_to_path"]) | (
-        {"-processIdentifier"} if "processIdentifier" in sl.objc_markers else set())
+    client = imports.intersection(IMPORT_GROUPS["pid_to_path"])
     if static and client:
         sl.path_check_calls = codescan.calls_together(buf, base, client, static)
+    requirement = imports.intersection(IMPORT_GROUPS["requirement"])
+    running = imports.intersection(IMPORT_GROUPS["check_running"])
+    if sl.requirement_strings and requirement and running:
+        sl.requirement_calls = codescan.calls_together(buf, base, requirement, running)
 
 
 def _ver(v: int) -> str:
@@ -735,9 +740,11 @@ OBJC_MARKERS = {b"processIdentifier", b"auditToken", b"setCodeSigningRequirement
                 b"applicationSupportsSecureRestorableState:"}
 
 
-# isEntitled, checkEntitlement:forConnection:, FooClientHasEntitlement... but not "entitlements" of a file
-ENTITLEMENT_CHECK_RE = re.compile(r"(?:has|check|verif|valid|require|is|ensure|for|connection|client|peer|token|bool)"
-                                  r"\w*entitle(?:ment|d)|entitlement\w*:?\w*(?:connection|client|token|check|valid)", re.I)
+# isEntitled, checkEntitlement:forConnection:, FooClientHasEntitlement... but not the "entitlements" of a file, nor
+# a property such as isEntitledToUseX
+ENTITLEMENT_CHECK_RE = re.compile(r"(?:has|check|verif|valid|require|ensure|for|connection|client|peer|token|bool)"
+                                  r"\w*entitle(?:ment|d)|entitlement\w*:?\w*(?:connection|client|token|check|valid)"
+                                  r"|\bisEntitled(?:$|:|For|With)|isPeerTrusted", re.I)
 
 
 def _xpc_selectors(buf, base, sect, limit=300):
@@ -772,6 +779,9 @@ def _interesting_strings(buf, base, sect, limit=100) -> List[str]:
 ENV_NAME_RE = re.compile(rb"(?<![^\x00])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:DIR|DIRECTORY|PATH|FILE|FILENAME|LOG|LOGFILE|ROOT|"
                          rb"PLUGINS?|CONFIG|DYLIB|LIBRARY|LIBRARIES|COMMAND|CMD|SHELL|EDITOR|OUTPUT)(?=\x00)")
 PLUGIN_RE = re.compile(rb"Plug-?[Ii]ns?(?=[/\x00])")
+# a folder, not a message that mentions plug-ins
+PLUGIN_DIR_RE = re.compile(r"/?Plug-?[Ii]ns/?|(?=.*/)[^:,;=!?\"'<>()|]*")
+ASKS_ROOT_RE = re.compile(rb"(?:must|needs?|requires?|only)\b[^\x00]{0,40}\b(?:root|super-?user|sudo)\b", re.I)
 REQUIREMENT_RE = re.compile(rb"\banchor (?:apple|trusted)\b")
 
 
@@ -793,7 +803,8 @@ def _pattern_strings(buf, base, sect, sl: Slice) -> None:
     off, size = sect
     data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
     sl.env_strings = sorted({m.group(0).decode() for m in ENV_NAME_RE.finditer(data)})[:60]
-    sl.plugin_strings = _whole_strings(data, PLUGIN_RE, 30)
+    sl.plugin_strings = [s for s in _whole_strings(data, PLUGIN_RE, 200) if PLUGIN_DIR_RE.fullmatch(s)][:30]
+    sl.asks_root = bool(ASKS_ROOT_RE.search(data))
     sl.requirement_strings = _whole_strings(data, REQUIREMENT_RE, 20)
     sl.mentions_quarantine = b"com.apple.quarantine" in data
 

@@ -15,6 +15,8 @@ from .precedents import urls_for
 from .rules import (BOUNTY, SEVERITY_ORDER, Finding, _bounty, _dangerous_selectors, _escalation_score, _prize_summary,
                     _sev_from_prize, _tcc_or_logic, checks_client_entitlement, rule, sip_power)
 
+# launchd registers only the services in the XPCServices folder of the framework itself
+FRAMEWORK_XPC_RE = re.compile(r"\.framework/(?:Versions/[^/]+/)?XPCServices/[^/]+\.xpc$")
 SYSTEM_XPC_DIRS = ("/System/Library/Frameworks/", "/System/Library/PrivateFrameworks/", "/System/iOSSupport/",
                    "/Library/Frameworks/")
 
@@ -62,6 +64,7 @@ def _checks_client(f) -> bool:
     m = _markers(f)
     return bool(checks_client_entitlement(f) or "dynamic_code" in _imports(f)
                 or m & {"setCodeSigningRequirement:", "setConnectionCodeSigningRequirement:"}
+                or any(re.search("Token.*Entitlement", s) for s in f.get("entitlement_checks") or [])
                 or any("_xpc_connection_set_peer_" in s for s in _imports(f).get("xpc_audit_token", [])))
 
 
@@ -71,9 +74,9 @@ def _check_hint(f) -> str:
     if allowed:
         return "Info.plist lists its clients (_AllowedClients: %s)" % ", ".join(allowed[:3])
     if f.get("entitlement_checks"):
-        return "it has code named after an entitlement check (%s)" % ", ".join(f["entitlement_checks"][:3])
-    if "sandbox_check" in _imports(f):
-        return "it asks about the caller's sandbox (%s)" % _imports(f)["sandbox_check"][0].lstrip("_")
+        return "it has code named after a client check (%s)" % ", ".join(f["entitlement_checks"][:3])
+    if "view_service" in _imports(f):
+        return "it is a view service, made to be started by any app"
     return ""
 
 
@@ -100,7 +103,7 @@ def r_xpc_sandbox_reach(f):
     bundle = f.get("bundle") or ""
     if not svc or not f.get("is_bundle_main") or svc["service_type"] != "Application":
         return
-    if not any(d in bundle for d in SYSTEM_XPC_DIRS) or not _is_server(f) or _checks_client(f):
+    if not any(d in bundle for d in SYSTEM_XPC_DIRS) or not FRAMEWORK_XPC_RE.search(bundle) or not _is_server(f) or _checks_client(f):
         return
     esc, sandbox = _escalation_score(f), is_sandboxed(f)
     danger = _dangerous_selectors(f)
@@ -118,8 +121,11 @@ def r_xpc_sandbox_reach(f):
         % ("" if sandbox else "unsandboxed ", _prize_summary(f) if esc else "outside the sandbox"), sev, "sandbox",
         "ServiceType is Application, so launchd registers the service in the domain of any process that loads its "
         "framework, whatever the app's sandbox profile says about mach-lookup. The program shows no entitlement or "
-        "code-signature check of its client%s. %s Files it writes are not quarantined unless it does so itself."
-        % (", but " + hint if hint else "", "It runs in a sandbox (%s), but holds more than its caller." % sandbox if sandbox else
+        "code-signature check of its client%s. %s%s Files it writes are not quarantined unless it does so itself."
+        % (", but " + hint if hint else "",
+           "It asks about the caller's sandbox (%s): check that every method does, not only some. "
+           % _imports(f)["sandbox_check"][0].lstrip("_") if "sandbox_check" in _imports(f) else "",
+           "It runs in a sandbox (%s), but holds more than its caller." % sandbox if sandbox else
            "Nothing says it runs in a sandbox."),
         {"service": svc, "sandbox": sandbox, "check_hint": hint, "dangerous_selectors": danger[:30],
          "all_selectors": (f.get("xpc_selectors") or [])[:60], "bundle_id": (f.get("bundle_info") or {}).get("bundle_id")},
@@ -134,20 +140,21 @@ def r_xpc_path_check(f):
     imp = _imports(f)
     if not _serves_clients(f) or "static_code" not in imp:
         return
-    if not ("pid_to_path" in imp or "processIdentifier" in _markers(f)):
+    if not ("pid_to_path" in imp or "client_pid" in imp or "processIdentifier" in _markers(f)):
         return
     root, esc = _is_root(f), _escalation_score(f)
     if not root and esc < 50:
         return
     dynamic = "dynamic_code" in imp
     calls = f.get("path_check_calls")
-    sev = "low" if dynamic or calls == "apart" else "high" if root and not f.get("is_apple") else "medium"
+    # without a call that turns the PID into a path, the PID is probably only logged
+    sev = "low" if dynamic or calls == "apart" or "pid_to_path" not in imp else "high" if root and not f.get("is_apple") else "medium"
     yield Finding(
         "XPC-PATH-CHECK", "XPC client may be identified by its path on disk -> " + _prize_summary(f), sev, "ipc",
         "The server turns the client into a path (%s) and builds a static code object from a path (%s). The file can "
         "be swapped between the check and the decision, and a genuine binary can be left at the path of a process "
         "that is running other code.%s%s"
-        % (", ".join(s.lstrip("_") for s in imp.get("pid_to_path", [])) or "processIdentifier",
+        % (", ".join(s.lstrip("_") for s in imp.get("pid_to_path") or imp.get("client_pid") or []) or "processIdentifier",
            ", ".join(s.lstrip("_") for s in imp["static_code"]),
            " It also uses SecCodeCopyGuestWithAttributes, which checks the running process: find out which of the two "
            "protects the connection." if dynamic else "",
@@ -178,7 +185,9 @@ def r_xpc_weak_requirement(f):
         return  # nothing here applies a requirement to a running client: it is used on files
     pinned = [r for r in reqs if r not in weak]
     generic = any("generic" in r or "trusted" in r for r in weak)
-    sev = "low" if pinned else "high" if generic and _is_root(f) else "medium"
+    selector = m & {"setCodeSigningRequirement:", "setConnectionCodeSigningRequirement:"}
+    on_files = f.get("requirement_calls") == "apart" and not selector  # built far from any check of a running client
+    sev = "low" if pinned or on_files else "high" if generic and _is_root(f) else "medium"
     yield Finding(
         "XPC-WEAK-REQUIREMENT", "Client requirement does not name a program -> " + _prize_summary(f), sev, "ipc",
         "The requirement %s accepts %s. Code running inside one of those (a script in an Apple interpreter, an old "
@@ -312,7 +321,8 @@ def r_saved_state(f):
 @rule("ENV-PATH-CONTROL", "Valuable program that takes file paths from environment variables")
 def r_env_path(f):
     uses = f.get("env_uses") or {}
-    names = [n for n in f.get("env_strings") or [] if uses.get(n) != "other"]
+    names = [n for n in f.get("env_strings") or [] if uses.get(n) != "other"
+             and (uses.get(n) == "read" or not n.startswith("DARWIN_"))]  # DARWIN_CACHE_DIR: a sandbox profile parameter
     if not names or "env_read" not in _imports(f):
         return
     read = [n for n in names if uses.get(n) == "read"]
@@ -350,15 +360,18 @@ def r_cli_deputy(f):
     constraints = f.get("launch_constraints") or {}
     if constraints.get("parent") or constraints.get("responsible"):
         return  # only a given parent may start it
+    root = bool(f.get("asks_root"))
     strong = [p for p in f.get("prizes") or [] if p["weight"] >= 80 and p["source"] in ("entitlement", "tcc-entitlement")]
     if not strong:
         return
     yield Finding(
-        "ENT-CLI-DEPUTY", "Entitled command line tool: ask it to do the work -> " + _prize_summary(f), "medium", "platform",
+        "ENT-CLI-DEPUTY", "Entitled command line tool: ask it to do the work -> " + _prize_summary(f),
+        "low" if root else "medium", "platform",
         "It takes command line options, holds %s, and nothing limits who starts it. No injection is needed if one of "
-        "its options reads, writes, dumps or loads what the caller chooses."
-        % ", ".join("%s (%s)" % (p["key"], p["cap"]) for p in strong[:4]),
-        {"entitlements": strong[:8], "launch_constraints": constraints},
+        "its options reads, writes, dumps or loads what the caller chooses.%s"
+        % (", ".join("%s (%s)" % (p["key"], p["cap"]) for p in strong[:4]),
+           " It has a message that asks for root, so the gain may be only what root cannot do (TCC, SIP)." if root else ""),
+        {"entitlements": strong[:8], "asks_root": root, "launch_constraints": constraints},
         "Read its options (man page, usage strings). Look for output files, dumps, plug-in or config paths. Check "
         "first whether it needs root, or refuses callers without an entitlement.",
         _bounty(f, _tcc_or_logic(f)), _refs("ENT-CLI-DEPUTY", "entitlements"))
@@ -406,6 +419,8 @@ def r_quarantine_loss(f):
     opens = [t for t in b.get("document_types") or [] if re.search(r"zip|archive|tar|gzip|cpio|rar|7z|xar", t, re.I)]
     service = bool(b.get("xpc_service")) and any(d in (f.get("bundle") or "") for d in SYSTEM_XPC_DIRS)
     sev = "medium" if opens or (service and not _checks_client(f)) else "low"
+    if service and (_check_hint(f) or "sandbox_check" in imp):
+        sev = "low"
     yield Finding(
         "GK-QUARANTINE-LOSS", "Extracted files may lose their quarantine mark", sev, "gatekeeper",
         "The program extracts archives (%s) but has no quarantine call and no com.apple.quarantine string. Gatekeeper "
