@@ -110,7 +110,8 @@ def r_xpc_sandbox_reach(f):
     if sandbox:
         if esc < 50:
             return  # it can do no more than the app that calls it
-        sev = "medium"
+        # a profile it enters itself is written for its task; the app sandbox leaves its other rights in place
+        sev = "low" if "self_sandbox" in _imports(f) else "medium"
     else:
         sev = "high" if esc >= 60 else "medium" if (danger or esc or "unarchive" in _imports(f)) else "low"
     hint = _check_hint(f)
@@ -274,7 +275,7 @@ def r_mount_race(f):
 # --------------------------------------------------------------------------
 @rule("INJ-PLUGIN-DIR", "Valuable program that loads plug-ins from a folder and accepts any signature")
 def r_plugin_dir(f):
-    dirs = f.get("plugin_strings") or []
+    dirs = [d for d in f.get("plugin_strings") or [] if not d.startswith("/System/")]  # SIP protects those
     if not dirs or not f["lib_validation_off"] or "dlopen" not in _imports(f):
         return
     esc = _escalation_score(f)
@@ -282,9 +283,10 @@ def r_plugin_dir(f):
         return
     # "/Library/..." needs root; anything else is built from the home folder or found at run time
     root_only = all(d.startswith(("/Library/", "/System/", "/usr/", "/Applications/")) for d in dirs)
+    bare = not any("/" in d for d in dirs)  # a name alone does not say where the folder is
     yield Finding(
         "INJ-PLUGIN-DIR", "Plug-in folder + no library validation -> " + _prize_summary(f),
-        _sev_capped(esc, "medium" if root_only or not any("/" in d for d in dirs) else "high"), "injection",
+        _sev_capped(esc, "low" if bare else "medium" if root_only else "high"), "injection",
         "The program names plug-in folders (%s) and library validation is off (%s), so a plug-in signed by anyone "
         "runs with its rights.%s" % (", ".join(dirs[:4]), ", ".join(f["lib_validation_off_reasons"]),
                                      " These folders are writable only by root, so the gain is what root cannot do "
@@ -324,6 +326,8 @@ def r_env_path(f):
     uses = f.get("env_uses") or {}
     names = [n for n in f.get("env_strings") or [] if uses.get(n) != "other"
              and (uses.get(n) == "read" or not n.startswith("DARWIN_"))]  # DARWIN_CACHE_DIR: a sandbox profile parameter
+    if f.get("is_apple"):  # Apple tools read these to pass them on; loading code with them is INJ-DYLD-INSERT
+        names = [n for n in names if not n.startswith("DYLD_")]
     if not names or "env_read" not in _imports(f):
         return
     read = [n for n in names if uses.get(n) == "read"]
@@ -362,16 +366,19 @@ def r_cli_deputy(f):
     if constraints.get("parent") or constraints.get("responsible"):
         return  # only a given parent may start it
     root = bool(f.get("asks_root"))
+    paths = [p for p in f.get("path_strings") or [] if p not in ("/dev/null", "/dev/tty")]
+    disks = bool(paths) and all(p.startswith("/dev/") for p in paths)
     strong = [p for p in f.get("prizes") or [] if p["weight"] >= 80 and p["source"] in ("entitlement", "tcc-entitlement")]
     if not strong:
         return
     yield Finding(
         "ENT-CLI-DEPUTY", "Entitled command line tool: ask it to do the work -> " + _prize_summary(f),
-        "low" if root else "medium", "platform",
+        "low" if root or disks else "medium", "platform",
         "It takes command line options, holds %s, and nothing limits who starts it. No injection is needed if one of "
         "its options reads, writes, dumps or loads what the caller chooses.%s"
         % (", ".join("%s (%s)" % (p["key"], p["cap"]) for p in strong[:4]),
-           " It has a message that asks for root, so the gain may be only what root cannot do (TCC, SIP)." if root else ""),
+           " It has a message that asks for root, so the gain may be only what root cannot do (TCC, SIP)." if root else
+           " Every path it names is a device, which only root can open." if disks else ""),
         {"entitlements": strong[:8], "asks_root": root, "launch_constraints": constraints},
         "Read its options (man page, usage strings). Look for output files, dumps, plug-in or config paths. Check "
         "first whether it needs root, or refuses callers without an entitlement.",
@@ -391,9 +398,10 @@ def r_sip_root_input(f):
     if not inputs:
         return
     spawns = "process_spawn" in _imports(f)
+    entitled = _is_server(f) and checks_client_entitlement(f)  # root alone cannot ask it to work
     yield Finding(
         "SIP-ROOT-INPUT", "SIP-capable program reads or runs from folders outside SIP",
-        "medium" if power == "heritable" and spawns else "low", "sip",
+        "medium" if power == "heritable" and spawns and not entitled else "low", "sip",
         "It can write SIP-protected places%s and names paths that root can change (%s). SIP exists to stop root, so "
         "root controlling a program, config file or bundle it loads from there is a SIP bypass."
         % (" and so can its children" if power == "heritable" else "", ", ".join(inputs[:6])),

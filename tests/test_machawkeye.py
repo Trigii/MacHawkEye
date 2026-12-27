@@ -1665,7 +1665,8 @@ class PatternRulesTest(unittest.TestCase):
         kw = dict(entitlements=dict(self.FDA, **{"com.apple.security.cs.disable-library-validation": True}),
                   imports={"dlopen": ["_dlopen"]})
         self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["iLifeMediaBrowser/Plug-Ins"], **kw), "high")
-        self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["LoginPlugins"], **kw), "medium")  # where is it?
+        self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["LoginPlugins"], **kw), "low")  # where is it?
+        self.assertIsNone(self.ev("INJ-PLUGIN-DIR", plugin_strings=["/System/Library/Plug-Ins"], **kw))
         self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["/Library/Audio/Plug-Ins/HAL"], **kw), "medium")
         self.assertIsNone(self.ev("INJ-PLUGIN-DIR", plugin_strings=["A/Plug-Ins"], imports=kw["imports"],
                                   entitlements=self.FDA))  # library validation on
@@ -1685,6 +1686,8 @@ class PatternRulesTest(unittest.TestCase):
         self.assertIsNone(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "other"}, **kw))
         self.assertEqual(self.ev("ENV-PATH-CONTROL", env_uses={"DUMP_FILE": "relayed"}, **kw), "low")
         self.assertIsNone(self.ev("ENV-PATH-CONTROL", **dict(kw, env_strings=["DARWIN_CACHE_DIR"])))
+        dyld = dict(kw, env_strings=["DYLD_ROOT_PATH"], env_uses={"DYLD_ROOT_PATH": "read"})
+        self.assertIsNone(self.ev("ENV-PATH-CONTROL", **dyld))
         kw["env_uses"] = {"DUMP_FILE": "read"}
         self.assertEqual(self.ev("ENV-PATH-CONTROL", **kw), "medium")
         self.assertEqual(self.ev("ENV-PATH-CONTROL", suid=True, uid=0, **dict(kw, entitlements={})), "high")
@@ -1695,6 +1698,9 @@ class PatternRulesTest(unittest.TestCase):
         kw = dict(entitlements={"com.apple.system-task-ports.read": True}, imports={"arg_parsing": ["_getopt"]})
         self.assertEqual(self.ev("ENT-CLI-DEPUTY", **kw), "medium")  # gcore on macOS 15.0
         self.assertEqual(self.ev("ENT-CLI-DEPUTY", asks_root=True, **kw), "low")
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", path_strings=["/dev/disk", "/dev/null"], **kw), "low")
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", path_strings=["/dev/disk", "/cores/x"], **kw), "medium")
+        self.assertEqual(self.ev("ENT-CLI-DEPUTY", path_strings=["/dev/null"], **kw), "medium")
         self.assertIsNone(self.ev("ENT-CLI-DEPUTY", launch_constraints={"parent": {"x": 1}}, **kw))
         self.assertIsNone(self.ev("ENT-CLI-DEPUTY", launchd_jobs=[{"label": "x"}], **kw))
 
@@ -1702,6 +1708,8 @@ class PatternRulesTest(unittest.TestCase):
         kw = dict(entitlements={"com.apple.rootless.install.heritable": True},
                   imports={"process_spawn": ["_posix_spawn"]})
         self.assertEqual(self.ev("SIP-ROOT-INPUT", path_strings=["/Library/Filesystems"], **kw), "medium")
+        self.assertEqual(self.ev("SIP-ROOT-INPUT", path_strings=["/Library/Filesystems"], **dict(kw, imports={
+            "process_spawn": ["x"], "xpc_server": ["x"], "client_entitlement": ["x"]})), "low")
         self.assertIsNone(self.ev("SIP-ROOT-INPUT", path_strings=["/System/x", "/Library/Apple/y"], **kw))
 
     def test_quarantine_loss(self):
@@ -1723,6 +1731,7 @@ class PatternRulesTest(unittest.TestCase):
         self.assertEqual(reach({"allowed_clients": ["com.x"]}), "medium")
         self.assertEqual(reach(entitlement_checks=["connectionIsEntitled:"]), "medium")
         self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "view_service": ["x"]}), "medium")
+        self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "self_sandbox": ["_sandbox_init"]}), "low")
         self.assertIsNone(reach(entitlement_checks=["AuditTokenTaskHasEntitlement"]))
         # a sandbox check may guard one method and not the rest
         self.assertEqual(reach(imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]}), "high")
