@@ -2,6 +2,7 @@
 
 Run:  python3 -m unittest discover -s tests -v
 """
+import bz2
 import io
 import json
 import os
@@ -1857,7 +1858,7 @@ class PatternRulesTest(unittest.TestCase):
                 self.assertIn(rid, set(correlate.DOORS) | correlate.CONTEXT_RULES)
 
 
-def make_pkg(path, scripts, certs=(), gz=True):
+def make_pkg(path, scripts, certs=(), gz=True, style="x-gzip", info=None):
     """A flat package with one component, as pkgbuild writes it."""
     import base64
     import gzip
@@ -1869,15 +1870,16 @@ def make_pkg(path, scripts, certs=(), gz=True):
                 + name.encode() + b"\0" + data)
     cpio = b"".join(odc("./" + n, d) for n, d in scripts.items()) + odc("TRAILER!!!", b"")
     blob = gzip.compress(cpio) if gz else cpio
-    info = zlib.compress(b'<pkg-info identifier="com.x.pkg" version="1" auth="root"/>')
+    info = (bz2.compress if style == "x-bzip2" else zlib.compress)(
+        info or b'<pkg-info identifier="com.x.pkg" version="1" auth="root"/>')
     x509 = "".join("<X509Certificate>%s</X509Certificate>" % base64.b64encode(mb.fake_cms([c])).decode() for c in certs)
     toc = ('<xar><toc><signature style="RSA"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data>%s</X509Data>'
            '</KeyInfo></signature><file id="1"><name>x.pkg</name><type>directory</type>'
            '<file id="2"><name>PackageInfo</name><type>file</type><data><offset>0</offset><length>%d</length>'
-           '<encoding style="application/x-gzip"/></data></file>'
+           '<encoding style="application/%s"/></data></file>'
            '<file id="3"><name>Scripts</name><type>file</type><data><offset>%d</offset><length>%d</length>'
            '<encoding style="application/octet-stream"/></data></file></file></toc></xar>'
-           % (x509, len(info), len(info), len(blob))).encode()
+           % (x509, len(info), style, len(info), len(blob))).encode()
     z = zlib.compress(toc)
     with open(path, "wb") as fh:
         fh.write(b"xar!" + struct.pack(">HHQQI", 28, 1, len(z), len(toc), 1) + z + info + blob)
@@ -1904,6 +1906,48 @@ class PkgScanTest(unittest.TestCase):
             self.assertEqual([(i["kind"], i["severity"], i["line"]) for i in r.issues],
                              [("tmp-path", "high", 2), ("environment", "high", 3)])
             self.assertEqual(r.binaries, ["com.x.pkg/tool"])
+
+    def test_compression_of_the_entries(self):
+        p = os.path.join(self.tmp, "a.pkg")
+        make_pkg(p, {}, style="x-bzip2")
+        r = pkgscan.read(p)
+        self.assertEqual((r.warnings, r.components[0]["identifier"]), ([], "com.x.pkg"))
+        make_pkg(p, {}, style="x-lzma")
+        self.assertIn("unknown compression", pkgscan.read(p).warnings[0])
+        self.assertEqual(pkgscan._bunzip(bz2.compress(b"a" * 50), 50), b"a" * 50)
+        for data in (bz2.compress(b"a" * 51), bz2.compress(b"a" * 50)[:-4]):
+            with self.assertRaises(pkgscan.PkgError):
+                pkgscan._bunzip(data, 50)
+
+    def test_which_scripts_keep_the_sip_right(self):
+        res = os.path.join(self.tmp, "Resources")
+        os.makedirs(res)
+        self.assertIsNone(pkgscan.load_sip_rules(res))
+        rule = {"ComponentPackageIdentifiersRegex": ["^com\\.x\\..*$"], "ScriptTypes": ["preinstall", "postinstall"]}
+        for name, value in (("Tries", {"DropSIP": ["com.old."]}), ("Actions", [
+                dict(rule, DropSIP=True, RelativePath="%@_actions/alert", RelativePathTransformation=True),
+                dict(rule, DropSIP=False, PerformMutation="M", RelativePath="changed"),
+                dict(rule, Skip=True, RelativePath="skipped")])):
+            with open(os.path.join(res, "InstallScript%s.plist" % name), "wb") as fh:
+                plistlib.dump(value, fh)
+        known = pkgscan.load_sip_rules(res)
+        p, apple = os.path.join(self.tmp, "a.pkg"), ["Software Update", "Apple Root CA"]
+
+        def answers(files, info=None, rules=known, certs=apple):
+            make_pkg(p, dict({"preinstall": b"#!/bin/sh\n", "postinstall": b"#!/bin/sh\n"},
+                             **{f: b"\xcf\xfa\xed\xfe" for f in files}), certs, info=info)
+            got = pkgscan.read(p, rules).keeps_sip
+            return [got.get("%s/%s" % (i, s), "").split(" ")[0] for s in ("preinstall", "postinstall")
+                    for i in ("com.old.a" if info and b"com.old" in info else "com.x.pkg",)]
+        self.assertEqual(answers([]), ["yes", "yes"])
+        self.assertEqual(answers(["preinstall_actions/alert"]), ["no", "yes"])  # decided for each script
+        self.assertEqual(answers(["changed"]), ["yes", "yes"])                  # rewritten, but keeps the right
+        self.assertEqual(answers(["skipped"]), ["no", "no"])
+        self.assertEqual(answers([], b'<pkg-info identifier="com.old.a"/>'), ["no", "no"])
+        self.assertEqual(answers([], b'<pkg-info identifier="com.x.pkg"><scripts prohibitSystemIntegrityProtection="true"/>'
+                                     b'</pkg-info>'), ["no", "no"])
+        self.assertEqual(answers([], rules=None), ["unknown", "unknown"])
+        self.assertEqual(answers([], certs=["Developer ID Installer: X (T)"]), ["", ""])  # never had it
 
     def test_developer_id_is_not_apple(self):
         p = os.path.join(self.tmp, "b.pkg")

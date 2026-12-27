@@ -337,7 +337,8 @@ def cmd_methods(a) -> int:
 def cmd_pkg(a) -> int:
     from . import pkgscan
     keep = pkgscan.SEVERITIES[:pkgscan.SEVERITIES.index(a.min_severity) + 1]
-    found = [pkgscan.read(p) for p in pkgscan.find_packages(a.paths)]
+    sip_rules = pkgscan.load_sip_rules()
+    found = [pkgscan.read(p, sip_rules) for p in pkgscan.find_packages(a.paths)]
     if not found:
         sys.exit("no packages found in %s" % ", ".join(a.paths))
     if a.json:
@@ -361,6 +362,8 @@ def cmd_pkg(a) -> int:
         who = p.signer or "no certificate found"
         print("  signed by: %s%s" % (who, "  -> Apple certificate: its scripts may run with SIP rights"
                                      if p.apple_signed else ""))
+        for script, answer in p.keeps_sip.items():
+            print("  keeps the SIP right: %s  %s" % (answer, script))
         for w in p.warnings:
             print("  warning: " + w)
         for i in fresh:

@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+import bz2
 import gzip
 import io
 import os
+import plistlib
 import re
 import struct
 import zlib
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 from xml.etree import ElementTree
 
 from .macho import _extract_cns
@@ -56,11 +58,14 @@ class Package:
     binaries: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     issues: List[Dict[str, Any]] = field(default_factory=list)
+    # script Installer runs -> does it keep the right to change SIP files: "yes", "no (why)" or "unknown (why)"
+    keeps_sip: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"path": self.path, "signer": self.signer, "apple_signed": self.apple_signed,
                 "components": self.components, "scripts": ["%s/%s" % (s.package, s.name) for s in self.scripts],
-                "binaries": self.binaries, "warnings": self.warnings, "issues": self.issues}
+                "binaries": self.binaries, "warnings": self.warnings, "issues": self.issues,
+                "keeps_sip": self.keeps_sip}
 
 
 # --------------------------------------------------------------------------
@@ -71,6 +76,14 @@ def _inflate(data: bytes, limit: int, wbits: int = 15) -> bytes:
     out = d.decompress(data, limit)
     if d.unconsumed_tail:
         raise PkgError("compressed data larger than %d bytes" % limit)
+    return out
+
+
+def _bunzip(data: bytes, limit: int) -> bytes:
+    d = bz2.BZ2Decompressor()
+    out = d.decompress(data, limit)
+    if not d.eof:
+        raise PkgError("bzip2 data cut short or larger than %d bytes" % limit)
     return out
 
 
@@ -122,7 +135,13 @@ def _xar_read(fh, heap: int, f: ElementTree.Element, limit: int) -> bytes:
     enc = data.find("encoding")
     style = enc.get("style", "") if enc is not None else ""
     # XAR writers label zlib streams "application/x-gzip"
-    return _inflate(raw, limit) if style.endswith("x-gzip") else raw
+    if style.endswith("x-gzip"):
+        return _inflate(raw, limit)
+    if style.endswith("x-bzip2"):
+        return _bunzip(raw, limit)
+    if style and not style.endswith("octet-stream"):
+        raise PkgError("unknown compression %s" % style[:60])
+    return raw
 
 
 def _cpio(data: bytes) -> Iterator[Tuple[str, bytes]]:
@@ -251,6 +270,59 @@ def _script(package: str, name: str, data: bytes) -> Optional[Script]:
 
 
 # --------------------------------------------------------------------------
+# Does a script of an Apple-signed package keep the SIP right?
+# --------------------------------------------------------------------------
+PACKAGEKIT = "/System/Library/PrivateFrameworks/PackageKit.framework/Resources"
+
+
+@dataclass
+class SipRules:
+    """PackageKit's own lists of the scripts that must run without the SIP right, on the macOS they come from."""
+    prefixes: List[str]
+    actions: List[Dict[str, Any]]
+
+
+def load_sip_rules(folder: str = PACKAGEKIT) -> Optional[SipRules]:
+    try:
+        with open(os.path.join(folder, "InstallScriptTries.plist"), "rb") as fh:
+            prefixes = plistlib.load(fh)["DropSIP"]
+        with open(os.path.join(folder, "InstallScriptActions.plist"), "rb") as fh:
+            actions = plistlib.load(fh)
+        if not isinstance(prefixes, list) or not isinstance(actions, list):
+            return None
+        for a in actions:
+            for r in a.get("ComponentPackageIdentifiersRegex") or []:
+                re.compile(r)
+        return SipRules([str(p) for p in prefixes], actions)
+    except Exception:  # not macOS, or a layout we do not know: the answer is "unknown"
+        return None
+
+
+def keeps_sip(identifier: str, script: str, files: Iterable[str], prohibited: bool, rules: Optional[SipRules]) -> str:
+    """``files``: every path in the Scripts folder. PackageKit decides for each script, not for the component."""
+    if prohibited:
+        return "no (PackageInfo prohibits it)"
+    if rules is None:
+        return "unknown (PackageKit's lists are not on this system)"
+    if not identifier:
+        return "unknown (no component identifier)"
+    if identifier.startswith(tuple(rules.prefixes)):
+        return "no (identifier listed by PackageKit)"
+    files = set(files)
+    for a in rules.actions:
+        if script not in (a.get("ScriptTypes") or []) or not (a.get("DropSIP") or a.get("Skip")):
+            continue
+        if not any(re.search(r, identifier, re.M) for r in a.get("ComponentPackageIdentifiersRegex") or []):
+            continue
+        where = str(a.get("RelativePath") or "")
+        if a.get("RelativePathTransformation"):
+            where = where.replace("%@", script)
+        if where and os.path.normpath(where) in files:
+            return "no (PackageKit %s because of %s)" % ("skips it" if a.get("Skip") else "drops it", where)
+    return "yes"
+
+
+# --------------------------------------------------------------------------
 # Packages
 # --------------------------------------------------------------------------
 def _signer(toc: ElementTree.Element) -> Tuple[str, bool]:
@@ -266,13 +338,14 @@ def _signer(toc: ElementTree.Element) -> Tuple[str, bool]:
     return leaf, bool(names) and not third_party and any(n.startswith("Apple") for n in names)
 
 
-def read_flat(path: str) -> Package:
+def read_flat(path: str, sip_rules: Optional[SipRules] = None) -> Package:
     pkg = Package(path)
     with open(path, "rb") as fh:
         toc, heap = _xar_toc(fh)
         pkg.signer, pkg.apple_signed = _signer(toc)
         files = dict(_xar_files(toc))
         ids: Dict[str, str] = {}
+        prohibited: Dict[str, bool] = {}
         for name, f in files.items():
             if os.path.basename(name) != "PackageInfo":
                 continue
@@ -286,6 +359,8 @@ def read_flat(path: str) -> Package:
                 pkg.warnings.append("%s: %s" % (name, exc))
                 continue
             ids[folder] = info.get("identifier", "")
+            prohibited[folder] = any(str(s.get("prohibitSystemIntegrityProtection")).lower() in ("true", "yes", "1")
+                                     for s in info.iter("scripts"))
             pkg.components.append({"folder": folder, "identifier": info.get("identifier", ""),
                                    "version": info.get("version", ""), "auth": info.get("auth", "")})
         for name, f in files.items():
@@ -293,11 +368,17 @@ def read_flat(path: str) -> Package:
                 continue
             folder = os.path.dirname(name)
             owner = ids.get(folder) or folder or os.path.basename(path)
+            inside: List[str] = []
             try:
                 for entry, data in _unpack_scripts(_xar_read(fh, heap, f, MAX_SCRIPTS)):
                     _add(pkg, owner, entry, data)
+                    inside.append(os.path.normpath(entry))
             except (PkgError, OSError, EOFError, zlib.error) as exc:
                 pkg.warnings.append("%s: %s" % (name, exc))
+                continue
+            for s in sorted(ENTRY_SCRIPTS.intersection(inside)) if pkg.apple_signed else ():
+                pkg.keeps_sip["%s/%s" % (owner, s)] = keeps_sip(ids.get(folder, ""), s, inside,
+                                                                prohibited.get(folder, False), sip_rules)
     return _finish(pkg)
 
 
@@ -352,8 +433,8 @@ def find_packages(paths: List[str]) -> Iterator[str]:
                 yield os.path.join(d, x)
 
 
-def read(path: str) -> Package:
+def read(path: str, sip_rules: Optional[SipRules] = None) -> Package:
     try:
-        return read_folder(path.rstrip("/")) if os.path.isdir(path) else read_flat(path)
+        return read_folder(path.rstrip("/")) if os.path.isdir(path) else read_flat(path, sip_rules)
     except (PkgError, OSError) as exc:
         return Package(path, warnings=[str(exc)])
