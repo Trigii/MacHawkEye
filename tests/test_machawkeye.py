@@ -1655,7 +1655,9 @@ class PatternRulesTest(unittest.TestCase):
         self.assertIsNone(self.server("XPC-UNSAFE-DECODE"))
 
     def test_mount_race(self):
-        self.assertEqual(self.server("IPC-MOUNT-RACE", {"mount": ["_mount"], "sandbox_check": ["_sandbox_check"]}), "medium")
+        both = {"mount": ["_mount"], "sandbox_check": ["_sandbox_check"]}
+        self.assertEqual(self.server("IPC-MOUNT-RACE", both, checks_mount=True), "medium")
+        self.assertEqual(self.server("IPC-MOUNT-RACE", both), "low")  # the check is about something else
         self.assertEqual(self.server("IPC-MOUNT-RACE", {"mount": ["_mount"]}), "low")
         self.assertIsNone(self.server("IPC-MOUNT-RACE", {"path_move": ["_rename"]}))
 

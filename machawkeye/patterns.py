@@ -253,7 +253,8 @@ def r_mount_race(f):
         return
     if not check and f.get("is_apple") and checks_client_entitlement(f):
         return
-    sev = "medium" if mount and check else "low"
+    # it asks whether its client may mount, so it mounts for its clients
+    sev = "medium" if mount and check and f.get("checks_mount") else "low"
     yield Finding(
         "IPC-MOUNT-RACE", "Root service %s on behalf of clients (check / use race)"
         % ("mounts volumes" if mount else "moves files"), sev, "filesystem",

@@ -274,6 +274,7 @@ class Slice:
     entitlement_checks: List[str] = field(default_factory=list)  # selectors and functions named after a check
     path_check_calls: str = ""  # client path and static code object: made "together", "apart", or "" (not read)
     requirement_calls: str = ""  # requirement built and running client checked: same three values
+    checks_mount: bool = False   # names the sandbox operation "file-mount"
     asks_root: bool = False      # has a message such as "must be run as root"
     tmp_uses: Dict[str, Any] = field(default_factory=dict)  # shared temp path -> how the code opens it
     signature: Optional[CodeSignature] = None
@@ -815,6 +816,7 @@ def _pattern_strings(buf, base, sect, sl: Slice) -> None:
     data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
     sl.env_strings = sorted({m.group(0).decode() for m in ENV_NAME_RE.finditer(data)})[:60]
     sl.plugin_strings = [s for s in _whole_strings(data, PLUGIN_RE, 200) if PLUGIN_DIR_RE.fullmatch(s)][:30]
+    sl.checks_mount = b"\x00file-mount" in b"\x00" + data
     sl.asks_root = _asks_root(data)
     sl.requirement_strings = _whole_strings(data, REQUIREMENT_RE, 20)
     sl.mentions_quarantine = b"com.apple.quarantine" in data
