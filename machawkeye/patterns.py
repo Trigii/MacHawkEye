@@ -283,7 +283,7 @@ def r_plugin_dir(f):
     root_only = all(d.startswith(("/Library/", "/System/", "/usr/", "/Applications/")) for d in dirs)
     yield Finding(
         "INJ-PLUGIN-DIR", "Plug-in folder + no library validation -> " + _prize_summary(f),
-        _sev_capped(esc, "medium" if root_only else "high"), "injection",
+        _sev_capped(esc, "medium" if root_only or not any("/" in d for d in dirs) else "high"), "injection",
         "The program names plug-in folders (%s) and library validation is off (%s), so a plug-in signed by anyone "
         "runs with its rights.%s" % (", ".join(dirs[:4]), ", ".join(f["lib_validation_off_reasons"]),
                                      " These folders are writable only by root, so the gain is what root cannot do "

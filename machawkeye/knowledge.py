@@ -188,7 +188,7 @@ IMPORT_GROUPS: Dict[str, List[str]] = {
     "view_service": ["_NSViewServiceApplicationMain"],
     "sandbox_check": ["_sandbox_check", "_sandbox_check_by_audit_token", "_sandbox_check_by_uniqueid"],
     "self_sandbox": ["_sandbox_init", "_sandbox_init_with_parameters", "_sandbox_apply", "_sandbox_apply_container",
-                     "_WFSandboxEnter"],
+                     "_WFSandboxEnter", "_WBSInitializeSandboxWithEmbeddedProfile"],
     "mount": ["_mount", "_fmount", "_DADiskMount", "_DADiskMountWithArguments", "_DADiskMountWithArgumentsAndBlock",
               "_fs_snapshot_mount"],
     "unarchive": ["_archive_read_extract", "_archive_read_extract2", "_archive_write_disk_new", "_BOMCopierNew",

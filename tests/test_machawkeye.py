@@ -1663,6 +1663,7 @@ class PatternRulesTest(unittest.TestCase):
         kw = dict(entitlements=dict(self.FDA, **{"com.apple.security.cs.disable-library-validation": True}),
                   imports={"dlopen": ["_dlopen"]})
         self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["iLifeMediaBrowser/Plug-Ins"], **kw), "high")
+        self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["LoginPlugins"], **kw), "medium")  # where is it?
         self.assertEqual(self.ev("INJ-PLUGIN-DIR", plugin_strings=["/Library/Audio/Plug-Ins/HAL"], **kw), "medium")
         self.assertIsNone(self.ev("INJ-PLUGIN-DIR", plugin_strings=["A/Plug-Ins"], imports=kw["imports"],
                                   entitlements=self.FDA))  # library validation on
@@ -1797,7 +1798,7 @@ class PatternRulesTest(unittest.TestCase):
         self.assertTrue(s.asks_root)
         for text, yes in (("tool: must be root", True), ("tool must be run as root", True),
                           ("tool diagnose must run as root", False)):
-            self.assertEqual(bool(macho.ASKS_ROOT_RE.search(b"\0" + text.encode() + b"\0")), yes, text)
+            self.assertEqual(macho._asks_root(b"a\0" + text.encode() + b"\0"), yes, text)
         for text, yes in (("LoginPlugins", True), ("/Library/Audio/Plug-Ins/HAL", True), ("loadPlugIns", False),
                           ("Loading Plug-Ins", False)):
             self.assertEqual(bool(macho.PLUGIN_DIR_RE.fullmatch(text)), yes, text)

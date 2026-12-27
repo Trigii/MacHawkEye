@@ -782,7 +782,9 @@ PLUGIN_RE = re.compile(rb"Plug-?[Ii]ns?(?=[/\x00])")
 # a folder, not a message that mentions plug-ins
 PLUGIN_DIR_RE = re.compile(r"/?(?:[A-Z][\w-]*)?Plug-?[Ii]ns/?|(?=.*/)[^:,;=!?\"'<>()|]*")
 # "tool must be run as root", but not "tool diagnose must be run as root": there only one command needs it
-ASKS_ROOT_RE = re.compile(rb"(?<![^\x00])(?:[^\x00:]{1,40}: )?(?:this [\w-]+ |\S+ )?(?:must|needs?|requires?)\b[^\x00]{0,40}\b(?:root|super-?user|sudo)\b", re.I)
+ASKS_ROOT_RE = re.compile(rb"(?:[^:]{1,40}: )?(?:this [\w-]+ |\S+ )?(?:must|needs?|requires?)\b.{0,40}"
+                          rb"\b(?:root|super-?user|sudo)\b", re.I | re.S)
+ROOT_WORD_RE = re.compile(rb"root|super-?user|sudo", re.I)
 REQUIREMENT_RE = re.compile(rb"\banchor (?:apple|trusted)\b")
 
 
@@ -800,12 +802,20 @@ def _whole_strings(data: bytes, regex, limit: int) -> List[str]:
     return out
 
 
+def _asks_root(data: bytes) -> bool:
+    for m in ROOT_WORD_RE.finditer(data):  # rare word first: the full expression is slow over a whole section
+        start = data.rfind(b"\x00", 0, m.start()) + 1
+        if m.start() - start < 200 and ASKS_ROOT_RE.match(data[start:m.end() + 1]):
+            return True
+    return False
+
+
 def _pattern_strings(buf, base, sect, sl: Slice) -> None:
     off, size = sect
     data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
     sl.env_strings = sorted({m.group(0).decode() for m in ENV_NAME_RE.finditer(data)})[:60]
     sl.plugin_strings = [s for s in _whole_strings(data, PLUGIN_RE, 200) if PLUGIN_DIR_RE.fullmatch(s)][:30]
-    sl.asks_root = bool(ASKS_ROOT_RE.search(data))
+    sl.asks_root = _asks_root(data)
     sl.requirement_strings = _whole_strings(data, REQUIREMENT_RE, 20)
     sl.mentions_quarantine = b"com.apple.quarantine" in data
 
