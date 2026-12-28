@@ -441,6 +441,9 @@ def print_bench(res) -> None:
     print(ui.bold("%s %s" % (res["os"].get("version", ""), res["os"].get("build", ""))) + "  " + res["handler"])
     if not ctl["marks_ok"]:
         print("  INVALID: the control apps did not show the expected marks")
+    if ctl["marks_ok"] and ctl["launch_ok"] is not False:
+        print("  controls passed: the unmarked app has no mark%s, the marked one has it%s"
+              % (("", "") if ctl["launch_ok"] is None else (" and ran", " and was blocked")))
     if ctl["launch_ok"] is False:
         print("  INVALID launches: unmarked control %s, marked control %s"
               % tuple("ran" if ctl[k]["ran"] else "did not run" for k in ("unmarked", "marked"))

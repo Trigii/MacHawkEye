@@ -358,7 +358,7 @@ package files, including the shapes of past bugs: links, access lists, long path
 ```bash
 machawkeye gkbench build                  # test files in ~/mhe-gkbench
 machawkeye gkbench run -o 27.3.json       # mark them as Safari does, open them, read the marks of what comes out
-machawkeye gkbench run --launch           # also open the apps. VM only: dialogs appear, and nobody must press Open
+machawkeye gkbench run --launch           # also open the apps. VM only: dialogs appear, and press Done, never Open
 machawkeye gkbench run --compare 27.3.json                      # what changed after an update
 machawkeye gkbench run --handler './client {in} {out}'          # another program or service that extracts archives
 machawkeye gkbench serve                  # the real thing: download the files with Safari...

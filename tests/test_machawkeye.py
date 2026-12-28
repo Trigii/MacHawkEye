@@ -2098,13 +2098,21 @@ class GatekeeperBenchTest(unittest.TestCase):
 
     def test_launch_needs_working_controls(self):
         good = lambda app, marker: app not in self.marked  # noqa: E731
-        _, got = self.run_bench(lambda rel: True, good)
+        res, got = self.run_bench(lambda rel: True, good)
         self.assertEqual(set(got.values()), {"ok"})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.print_bench(res)
+        self.assertIn("controls passed", out.getvalue())
         _, got = self.run_bench(None, good)
         self.assertEqual(set(got.values()), {"bypass"})
         for broken in (lambda app, marker: True, lambda app, marker: False):  # Gatekeeper off, or no app can start
-            _, got = self.run_bench(lambda rel: True, broken)
+            res, got = self.run_bench(lambda rel: True, broken)
             self.assertEqual(set(got.values()), {"invalid"})
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cli.print_bench(res)
+            self.assertNotIn("controls passed", out.getvalue())
 
     def test_launches_stop_working_halfway(self):
         opened = []
