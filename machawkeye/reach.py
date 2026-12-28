@@ -168,15 +168,20 @@ def judge(f: Dict[str, Any], sandboxed: Optional[bool] = None) -> Dict[str, Any]
     paths = [s for s in selectors if PATH_METHOD_RE.search(s)]
     if paths:
         inputs.append("methods that take a location (%s)" % ", ".join(paths[:3]))
-    if f.get("location_keys") and "message_string" in imports:
+    # without a C listener of its own, the strings come from events that launchd sends
+    if f.get("location_keys") and "message_string" in imports and "own_listener" in imports:
         inputs.append("plain messages with a location (%s)" % ", ".join(list(f["location_keys"])[:3]))
     if "unarchive" in imports:
         inputs.append("it extracts archives")
+    if "message_port" in imports:
+        inputs.append("CFMessagePort messages, which do not say who sent them")
     checks = [s for s in rules.client_check_signs(f) if not s.startswith("a sandbox")]
     if patterns._checks_client(f):
         checks.append("a check of the client's entitlement or signature")
     if "sandbox_check" in imports:
         checks.append("a question about the client's own sandbox")
+    if "msg_audit_token" in imports:
+        checks.append("the audit token of each message")
     if own and gain < 50:
         sev = "info"  # it can do little more than the app that calls it
     elif not inputs or not (root or gain >= 50 or not own):
@@ -186,6 +191,7 @@ def judge(f: Dict[str, Any], sandboxed: Optional[bool] = None) -> Dict[str, Any]
     else:
         sev = "medium"
     return {"severity": sev, "gain": gain, "root": root, "sandbox": own, "inputs": inputs, "checks": checks,
+            "mig": "mig_server" in imports,
             "prize": rules._prize_summary(f) if gain else ("root" if root else "outside the sandbox")}
 
 

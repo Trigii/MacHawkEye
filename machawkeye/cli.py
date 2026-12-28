@@ -473,6 +473,8 @@ def cmd_reach(a) -> int:
         print("         services: " + ", ".join(n + ("" if w != reach.PUBLIC else " (needs an entitlement)")
                                                 for n, w in sorted(p["services"].items())))
         print("         gains: %s" % p["prize"] + ("; sandbox: " + p["sandbox"] if p["sandbox"] else ""))
+        if p["mig"]:
+            print("         also: a MIG server, so memory bugs are possible (fuzzing target)")
         for label, items in (("takes", p["inputs"]), ("checks", p["checks"])):
             if items:
                 print("         %s: %s" % (label, "; ".join(items)))

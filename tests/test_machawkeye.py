@@ -2192,6 +2192,26 @@ class SandboxReachTest(unittest.TestCase):
         reach.store(self.con, {"pid 5": ["com.x.open"]}, reach.rank(self.con, {"pid 5": ["com.x.open"]}))
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM findings").fetchone()[0], 1)
 
+    def test_inputs(self):
+        def inputs(**imports):
+            return reach.judge({"imports": imports, "run_as_root": True, "location_keys": ["url"]})["inputs"]
+        self.assertEqual(inputs(message_string=["x"]), [])  # only launchd events
+        self.assertEqual(len(inputs(message_string=["x"], own_listener=["_xpc_main"])), 1)
+        self.assertEqual(len(inputs(message_port=["_CFMessagePortCreateLocal"])), 1)
+
+    def test_names_that_only_look_right(self):
+        for name in ("_invalidateConnection", "_validateConnectionInterval:", "_predicateForEntitlementIdentifier:"):
+            self.assertIsNone(macho.ENTITLEMENT_CHECK_RE.search(name), name)
+        for name in ("_validateConnection:", "valueForEntitlement:", "hasEntitlement:"):
+            self.assertIsNotNone(macho.ENTITLEMENT_CHECK_RE.search(name), name)
+        for name in (b"__Apple_FindProxyForURL", b"IsDirectory", b"_SECURITY_MESSAGES_PATH"):
+            self.assertIsNotNone(macho.NO_LOCATION_RE.fullmatch(name), name)
+        for name in (b"bundlePath", b"itemURL", b"PATH"):
+            self.assertIsNone(macho.NO_LOCATION_RE.fullmatch(name), name)
+        for text in (b"Client is not properly entitled or asking for an icon", b"Missing entitlement!",
+                     b"requires the com.x.y entitlement"):
+            self.assertIsNotNone(macho.REFUSAL_RE.search(text), text)
+
     def test_a_running_server_without_a_sandbox_wins_over_the_file(self):
         f = {"imports": {"self_sandbox": ["_sandbox_init"]}, "xpc_selectors": ["openURL:"], "run_as_root": True}
         self.assertTrue(reach.judge(f)["sandbox"])

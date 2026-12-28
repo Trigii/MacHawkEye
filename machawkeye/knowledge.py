@@ -136,6 +136,9 @@ TCC_SERVICES: Dict[str, Tuple[int, str]] = {
 IMPORT_GROUPS: Dict[str, List[str]] = {
     "xpc_server": ["_xpc_connection_create_mach_service", "_xpc_main", "_OBJC_CLASS_$_NSXPCListener",
                    "_xpc_connection_set_event_handler", "_xpc_listener_create"],
+    "own_listener": ["_xpc_connection_create_mach_service", "_xpc_main", "_xpc_listener_create"],
+    "message_port": ["_CFMessagePortCreateLocal"],
+    "mig_server": ["_mach_msg_server", "_mach_msg_server_once", "_dispatch_mig_server"],
     "xpc_pid_check": ["_xpc_connection_get_pid"],
     "xpc_audit_token": ["_xpc_connection_get_audit_token", "_SecTaskCreateWithAuditToken",
                         "_xpc_connection_set_peer_code_signing_requirement",
