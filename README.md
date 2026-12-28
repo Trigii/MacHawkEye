@@ -140,6 +140,7 @@ percentage, rate and ETA once the total is known.
 | `SANDBOX-EXCEPTIONS` | sandbox temporary exceptions (mach-lookup, files, raw SBPL) |
 | `PLATFORM-NO-LAUNCH-CONSTRAINTS` | very powerful Apple binary without launch constraints |
 | `XPC-SANDBOX-REACH` | XPC service inside a system framework that any sandboxed app can start (`ServiceType` Application), with no visible client check |
+| `SANDBOX-MACH-REACH` | service that macOS lets a sandboxed app call, takes locations or archives and shows no client check (from `machawkeye reach`) |
 | `XPC-PATH-CHECK` | privileged XPC server that identifies its client by the file at its path instead of the running process |
 | `XPC-WEAK-REQUIREMENT` | client requirement such as `anchor apple`, which any Apple-signed program meets |
 | `XPC-TOKEN-RACE` | the audit token of the connection may be read outside the message it belongs to |
@@ -349,6 +350,24 @@ A change does not count when something else explains it: the terminal has Full D
 the flag was already modified. The flags are never reset for you: `tccutil flag reset` does it.
 
 Findings with `-v`, reports and drafts also show the reward row of each finding and the evidence Apple asks for.
+
+## What a sandboxed app can reach
+
+`machawkeye reach` answers which system services an app in the App Sandbox may call, and which are worth reading:
+
+```bash
+machawkeye reach -d mac.db                 # after a scan, on the same Mac (needs the Command Line Tools)
+machawkeye reach -d mac.db --pid 1234      # the same for a running process, such as WebContent
+```
+
+It compiles a small app, signs it with the App Sandbox entitlement and asks macOS about each mach service of the scan, so
+conditions and deny rules of the profile are applied. A second copy has the entitlements any developer may add. Only the
+sandbox is asked: no service is looked up or started. The test app leaves an empty container named
+`com.example.mhe.sandbox-probe` in `~/Library/Containers`.
+
+Programs are ranked by what they hold (root, private rights, no sandbox), what they accept (locations, archives) and the
+signs of a client check. Those without a visible check become `SANDBOX-MACH-REACH` findings. XPC services inside
+frameworks do not need the profile's permission: see `XPC-SANDBOX-REACH`.
 
 ## Gatekeeper test bench
 

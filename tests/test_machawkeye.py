@@ -27,7 +27,7 @@ import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
 from machawkeye import (bounty, cli, codescan, correlate, db, diff, flags, fstrace, gkbench, knowledge,  # noqa: E402
                         macho, patterns, pkgscan, precedents,
-                        queries, report, rules, system, verify, views)
+                        queries, reach, report, rules, system, verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -2143,6 +2143,59 @@ class GatekeeperBenchTest(unittest.TestCase):
         res = gkbench.run(self.dir, handler="unzip -q {in} -d {out}" if shutil.which("unzip") else
                           "python3 -m zipfile -e {in} {out}", cases=["zip"], marker_fn=self.marked.add, marks=self.marks)
         self.assertEqual([r["verdict"] for r in res["results"]], ["lead"])
+
+
+class SandboxReachTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.con = db.init(os.path.join(self.tmp, "x.db"))
+        self.addCleanup(self.con.close)
+
+    def serve(self, name, disabled=0, **facts):
+        f = dict({"path": "/usr/libexec/" + name, "is_apple": True, "run_as_root": True, "entitlements": {},
+                  "imports": {"xpc_server": ["_xpc_main"]}, "xpc_selectors": ["copyItemAtPath:withReply:"]}, **facts)
+        bid = db.insert_binary(self.con, f, [])
+        job = self.con.execute("INSERT INTO launchd_jobs(label, program, disabled) VALUES (?,?,?)",
+                               (name, f["path"], disabled)).lastrowid
+        self.con.execute("INSERT INTO mach_services VALUES (?,?,?,?,?)", ("com.x." + name, job, bid, "daemon", "root"))
+
+    def test_answers_are_checked(self):
+        text = "p\t10\t%d\nn\tcom.a\t0\nn\tcom.b\t1\nn\tcom.c\t-1\nn\t" + reach.NOBODY + "\t%d\n"
+        self.assertEqual(reach.allowed(reach.parse(text % (1, 1)), "x"), ["com.a"])
+        for bad in ((0, 1), (1, 0), (-1, 1)):  # no sandbox, a sandbox that allows everything, an error
+            with self.assertRaises(reach.ReachError):
+                reach.allowed(reach.parse(text % bad), "x")
+
+    def test_rank_and_store(self):
+        self.serve("open")
+        self.serve("checked", imports={"xpc_server": ["_xpc_main"],
+                                       "client_entitlement": ["_xpc_connection_copy_entitlement_value"]})
+        self.serve("asks", imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]})
+        self.serve("nopath", xpc_selectors=["statusWithReply:"])
+        self.serve("boxed", run_as_root=False)
+        self.serve("off", disabled=1)
+        self.serve("unreachable")
+        names = ["com.x." + n for n in ("open", "checked", "asks", "nopath", "boxed", "off")]
+        got = {reach.BASE: names[1:], reach.PUBLIC: names}
+        ranked = reach.rank(self.con, got, {"/usr/libexec/boxed": True})
+        sev = {os.path.basename(p["path"]): p["severity"] for p in ranked["programs"]}
+        self.assertEqual(sev, {"open": "medium", "checked": "low", "asks": "low", "nopath": "info", "boxed": "info",
+                               "off": "low"})
+        self.assertEqual(ranked["programs"][0]["services"], {"com.x.open": reach.PUBLIC})
+        self.assertEqual(reach.store(self.con, got, ranked), 1)
+        self.con.execute("UPDATE findings SET status='false-positive', notes='read'")
+        self.assertEqual(reach.store(self.con, got, ranked), 1)  # replaced, and the triage survives
+        rows = [tuple(r) for r in self.con.execute("SELECT rule, path, status, notes FROM findings")]
+        self.assertEqual(rows, [(reach.RULE, "/usr/libexec/open", "false-positive", "read")])
+        # the answers for one process do not touch the findings
+        reach.store(self.con, {"pid 5": ["com.x.open"]}, reach.rank(self.con, {"pid 5": ["com.x.open"]}))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM findings").fetchone()[0], 1)
+
+    def test_a_running_server_without_a_sandbox_wins_over_the_file(self):
+        f = {"imports": {"self_sandbox": ["_sandbox_init"]}, "xpc_selectors": ["openURL:"], "run_as_root": True}
+        self.assertTrue(reach.judge(f)["sandbox"])
+        self.assertEqual(reach.judge(f, False)["sandbox"], "")
 
 
 class RulesUnitTest(unittest.TestCase):

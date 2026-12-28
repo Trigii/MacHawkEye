@@ -71,6 +71,7 @@ DOORS: Dict[str, Dict[str, Any]] = {
     "XPC-PRIV-METHODS":      {"label": "call the privileged XPC methods", "ease": 30, "kind": "ipc"},
     "FS-DAEMON-IN-APP":      {"label": "swap the app bundle the root daemon runs from", "ease": 70, "kind": "fs-write"},
     "INJ-PLUGIN-DIR":        {"label": "drop a plug-in in the folder it loads from", "ease": 65, "kind": "inject"},
+    "SANDBOX-MACH-REACH":    {"label": "call the mach service from a sandboxed app", "ease": 50, "kind": "ipc"},
     "XPC-SANDBOX-REACH":     {"label": "call the framework XPC service from a sandboxed app", "ease": 50, "kind": "ipc"},
     "ENV-PATH-CONTROL":      {"label": "point its environment variables at your files", "ease": 45, "kind": "env"},
     "XPC-WEAK-REQUIREMENT":  {"label": "connect from a program its loose requirement accepts", "ease": 40, "kind": "ipc"},

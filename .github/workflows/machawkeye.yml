@@ -55,6 +55,19 @@ jobs:
           python -m machawkeye gkbench build
           python -m machawkeye gkbench run --launch --timeout 20 -o gk.json
           python -c "import json; d = json.load(open('gk.json')); print(d['controls']); assert d['controls']['marks_ok']"
+      - name: Services a sandboxed app can reach (counts only)
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye reach -d hist.db --json > reach.json
+          python - <<'EOF'
+          import collections, json
+          d = json.load(open("reach.json"))
+          print(d["counts"], "not scanned:", len(d["unknown"]))
+          print(collections.Counter(p["severity"] for p in d["programs"]))
+          print("sandboxed servers:", sum(bool(p["sandbox"]) for p in d["programs"]))
+          a, b = d["counts"]["app"], d["counts"]["app+public entitlements"]
+          assert 20 < a <= b < 700, (a, b)
+          EOF
       - name: Global exec watch (system processes are visible to ES on hosted runners)
         if: runner.os == 'macOS'
         continue-on-error: true

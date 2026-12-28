@@ -436,6 +436,51 @@ def cmd_flag(a) -> int:
     return 0 if state else 1
 
 
+def cmd_reach(a) -> int:
+    from . import reach, verify
+    con = _open(a.db)
+    meta = db.get_meta(con)
+    if (meta.get("sysroot") or "/") != "/":
+        sys.exit("this scan is of another system: only that Mac can say what its sandbox allows")
+    who = verify._meta_principal(meta)
+    gid, gids = verify._principal_ids(who)
+    try:
+        res = reach.live([r[0] for r in con.execute("SELECT DISTINCT name FROM mach_services")], a.pid,
+                         verify._run_as(who.uid, gid, gids))
+    except reach.ReachError as exc:
+        sys.exit(str(exc))
+    ranked = reach.rank(con, res["reach"], res["sandboxed"])
+    saved = reach.store(con, res["reach"], ranked)
+    for p in ranked["programs"]:
+        del p["facts"]
+    if a.json:
+        print(json.dumps(ranked, indent=2))
+        return 0
+    total = con.execute("SELECT COUNT(DISTINCT name) FROM mach_services").fetchone()[0]
+    for w, n in ranked["counts"].items():
+        print("%s: %d of %d services" % (w, n, total))
+    if ranked["unknown"]:
+        print(ui.dim("%d reachable services belong to programs that are not in this scan" % len(ranked["unknown"])))
+    by = {}
+    for p in ranked["programs"]:
+        by[p["severity"]] = by.get(p["severity"], 0) + 1
+    print("%d programs: %s" % (len(ranked["programs"]), ", ".join("%d %s" % (by[s], s) for s in SEVERITY_ORDER if s in by)))
+    print()
+    for p in ranked["programs"]:
+        if p["severity"] == "info" and not a.all:
+            continue
+        print("%s %s  %s" % (ui.sev(p["severity"]), ui.bold(p["path"]), "root" if p["root"] else p["user"] or ""))
+        print("         services: " + ", ".join(n + ("" if w != reach.PUBLIC else " (needs an entitlement)")
+                                                for n, w in sorted(p["services"].items())))
+        print("         gains: %s" % p["prize"] + ("; sandbox: " + p["sandbox"] if p["sandbox"] else ""))
+        for label, items in (("takes", p["inputs"]), ("checks", p["checks"])):
+            if items:
+                print("         %s: %s" % (label, "; ".join(items)))
+    if not a.pid:
+        print(ui.dim("%d findings saved with rule %s" % (saved, reach.RULE)))
+    return 0
+
+
 def print_bench(res) -> None:
     ctl = res["controls"]
     print(ui.bold("%s %s" % (res["os"].get("version", ""), res["os"].get("build", ""))) + "  " + res["handler"])
@@ -936,6 +981,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--target", nargs=2, metavar=("VALUE", "ADDRESS"), help="target in hex, for a crash of another boot")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_flag)
+
+    s = sub.add_parser("reach", help="ask macOS which system services a sandboxed app may call, and rank them")
+    add_db(s)
+    s.add_argument("--pid", type=int, help="ask about this running process instead (for example WebContent)")
+    s.add_argument("--all", action="store_true", help="also show programs with nothing that looks useful")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_reach)
 
     s = sub.add_parser("gkbench", help="Gatekeeper test bench: harmless apps in many containers (use a VM)")
     s.add_argument("action", choices=["build", "run", "serve", "check"])
