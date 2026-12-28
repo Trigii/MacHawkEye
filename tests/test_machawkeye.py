@@ -2200,17 +2200,27 @@ class SandboxReachTest(unittest.TestCase):
         self.assertEqual(len(inputs(message_port=["_CFMessagePortCreateLocal"])), 1)
 
     def test_names_that_only_look_right(self):
-        for name in ("_invalidateConnection", "_validateConnectionInterval:", "_predicateForEntitlementIdentifier:"):
+        for name in ("_invalidateConnection", "_validateConnectionInterval:", "_predicateForEntitlementIdentifier:",
+                     "_validateConnectionLatency:", "_propertySettersForPassEntitlement"):
             self.assertIsNone(macho.ENTITLEMENT_CHECK_RE.search(name), name)
         for name in ("_validateConnection:", "valueForEntitlement:", "hasEntitlement:"):
             self.assertIsNotNone(macho.ENTITLEMENT_CHECK_RE.search(name), name)
         for name in (b"__Apple_FindProxyForURL", b"IsDirectory", b"_SECURITY_MESSAGES_PATH"):
             self.assertIsNotNone(macho.NO_LOCATION_RE.fullmatch(name), name)
-        for name in (b"bundlePath", b"itemURL", b"PATH"):
+        for name in (b"bundlePath", b"itemURL", b"PATH", b"BUNDLE_PATH"):
             self.assertIsNone(macho.NO_LOCATION_RE.fullmatch(name), name)
         for text in (b"Client is not properly entitled or asking for an icon", b"Missing entitlement!",
                      b"requires the com.x.y entitlement"):
             self.assertIsNotNone(macho.REFUSAL_RE.search(text), text)
+        self.assertIsNone(macho.REFUSAL_RE.search(b"missing file\0 entitlement"))
+
+    def test_a_check_may_cover_one_job_only(self):
+        self.serve("two", imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]})
+        self.serve("one", imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]})
+        self.con.execute("INSERT INTO launchd_jobs(label, program) VALUES ('two.agent', '/usr/libexec/two')")
+        got = reach.rank(self.con, {reach.BASE: ["com.x.one", "com.x.two"]})["programs"]
+        self.assertEqual([(p["path"], p["partial"]) for p in got],
+                         [("/usr/libexec/two", True), ("/usr/libexec/one", False)])
 
     def test_a_running_server_without_a_sandbox_wins_over_the_file(self):
         f = {"imports": {"self_sandbox": ["_sandbox_init"]}, "xpc_selectors": ["openURL:"], "run_as_root": True}

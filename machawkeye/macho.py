@@ -643,6 +643,9 @@ def _parse_slice(buf, sl: Slice, deep: bool = True) -> None:
         sl.interesting_strings = _interesting_strings(buf, base, sec["__TEXT,__cstring"])
         sl.path_strings = _path_strings(buf, base, sec["__TEXT,__cstring"])
         _pattern_strings(buf, base, sec["__TEXT,__cstring"], sl)
+    if "__TEXT,__oslogstring" in sec:  # texts that are only logged live in a section of their own
+        off, size = sec["__TEXT,__oslogstring"]
+        _refusals(bytes(buf[base + off:base + off + min(size, 16_000_000)]), sl)
     sl.entitlement_checks = sorted(set(sl.entitlement_checks) | {
         s.lstrip("_") for s in imports if ENTITLEMENT_CHECK_RE.search(s) and not s.startswith("_SecTask")})[:20]
     if cputype == codescan.CPU_ARM64 and sl.is_64:
@@ -744,11 +747,11 @@ OBJC_MARKERS = {b"processIdentifier", b"auditToken", b"setCodeSigningRequirement
 
 # isEntitled, checkEntitlement:forConnection:, FooClientHasEntitlement... but not the "entitlements" of a file, nor
 # a property such as isEntitledToUseX
-ENTITLEMENT_CHECK_RE = re.compile(r"(?:has|check|verif|valid|require|ensure|(?<!predicate)for|connection|client|peer|token|bool)"
+ENTITLEMENT_CHECK_RE = re.compile(r"(?:has|check|verif|valid|require|ensure|(?<!predicate)for(?=entitle)|connection|client|peer|token|bool)"
                                   r"\w*entitle(?:ment|d)|entitlement\w*:?\w*(?:connection|client|token|check|valid)"
                                   r"|\bisEntitled(?:$|:|For|With)|isPeerTrusted"
                                   # checks that live in a framework
-                                  r"|(?<!in)ValidateConnection(?!Interval)|XPCPeerRequirement|ServicePermissions$|canAccessLocations:",
+                                  r"|(?<!in)ValidateConnection(?!Interval|Latency)|XPCPeerRequirement|ServicePermissions$|canAccessLocations:",
                                   re.I)
 
 
@@ -791,9 +794,9 @@ ASKS_ROOT_RE = re.compile(rb"(?:[^:]{1,40}: )?(?:this [\w-]+ |\S+ )?(?:must|need
                           rb"\b(?:root|super-?user|sudo)\b", re.I | re.S)
 LOCATION_KEY_RE = re.compile(rb"(?<![^\x00])([\w.-]{0,30}(?:[Pp]ath|PATH|[Uu]rl|URL|[Dd]irectory))(?=\x00)")
 # names that end like a location and are none: C and JavaScript functions, settings of the environment, services
-NO_LOCATION_RE = re.compile(rb"__.*|[A-Z0-9_]+_[A-Z0-9_]+|(?:Is|Active|Open)Directory|XCTest.*")
+NO_LOCATION_RE = re.compile(rb"__.*|_[A-Z0-9_]+|(?:Is|Active|Open)Directory|XCTest.*")
 # what a server logs or answers when the client may not ask
-REFUSAL_RE = re.compile(rb"\b(?:not (?:\w+ )?entitled|(?:missing|lacks?|without|requires?|does not have)(?: \S+){0,3} "
+REFUSAL_RE = re.compile(rb"\b(?:not (?:\w+ )?entitled|(?:missing|lacks?|without|requires?|does not have)(?: [^\s\x00]+){0,3} "
                         rb"entitlement)\b", re.I)
 ROOT_WORD_RE = re.compile(rb"root|super-?user|sudo", re.I)
 REQUIREMENT_RE = re.compile(rb"\banchor (?:apple|trusted)\b")
@@ -821,6 +824,10 @@ def _asks_root(data: bytes) -> bool:
     return False
 
 
+def _refusals(data: bytes, sl: Slice) -> None:
+    sl.entitlement_checks += ["message: " + s[:80] for s in _whole_strings(data, REFUSAL_RE, 3)]
+
+
 def _pattern_strings(buf, base, sect, sl: Slice) -> None:
     off, size = sect
     data = bytes(buf[base + off:base + off + min(size, 16_000_000)])
@@ -828,7 +835,7 @@ def _pattern_strings(buf, base, sect, sl: Slice) -> None:
     sl.plugin_strings = [s for s in _whole_strings(data, PLUGIN_RE, 200) if PLUGIN_DIR_RE.fullmatch(s)][:30]
     sl.location_keys = sorted({m.group(1).decode() for m in LOCATION_KEY_RE.finditer(data)
                                if not NO_LOCATION_RE.fullmatch(m.group(1))})[:20]
-    sl.entitlement_checks += ["message: " + s[:80] for s in _whole_strings(data, REFUSAL_RE, 3)]
+    _refusals(data, sl)
     sl.checks_mount = b"\x00file-mount" in b"\x00" + data
     sl.asks_root = _asks_root(data)
     sl.requirement_strings = _whole_strings(data, REQUIREMENT_RE, 20)

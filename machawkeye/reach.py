@@ -219,10 +219,14 @@ def rank(con, reach: Dict[str, List[str]], sandboxed: Optional[Dict[str, bool]] 
         p["services"][s["name"]] = who_of[s["name"]]
         p["disabled"] = p["disabled"] and bool(s["disabled"])
     out = list(programs.values())
+    jobs = {r[0]: r[1] for r in con.execute("SELECT program, COUNT(DISTINCT label) FROM launchd_jobs GROUP BY program")}
     for p in out:
+        # one program, several services: a check that is there for one of them says nothing about the others
+        p["jobs"] = jobs.get(p["path"], 1)
+        p["partial"] = p["jobs"] > 1 and bool(p["checks"])
         if p["disabled"] and p["severity"] == "medium":
             p["severity"] = "low"
-    out.sort(key=lambda p: (SEVERITY_ORDER.index(p["severity"]), not p["root"], -p["gain"], p["path"]))
+    out.sort(key=lambda p: (SEVERITY_ORDER.index(p["severity"]), not p["partial"], not p["root"], -p["gain"], p["path"]))
     return {"programs": out, "unknown": unknown, "counts": {w: len(n) for w, n in reach.items()}}
 
 

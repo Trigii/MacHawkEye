@@ -475,6 +475,8 @@ def cmd_reach(a) -> int:
         print("         gains: %s" % p["prize"] + ("; sandbox: " + p["sandbox"] if p["sandbox"] else ""))
         if p["mig"]:
             print("         also: a MIG server, so memory bugs are possible (fuzzing target)")
+        if p["partial"]:
+            print("         note: %d launchd jobs run this program: see which of them the check covers" % p["jobs"])
         for label, items in (("takes", p["inputs"]), ("checks", p["checks"])):
             if items:
                 print("         %s: %s" % (label, "; ".join(items)))
