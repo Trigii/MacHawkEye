@@ -450,6 +450,26 @@ machawkeye scan -o 26.2.db        # after the update / on the beta
 machawkeye diff 26.1.db 26.2.db   # new findings, entitlement changes ranked by value, new mach services & jobs
 ```
 
+The first part of the output sorts what is new by the row of Apple's bounty it could belong to, best leads first:
+
+```bash
+machawkeye diff 26.1.db 26.2.db --category sandbox   # one category, without a limit
+```
+
+| Category | What it compares |
+| --- | --- |
+| `gatekeeper`, `tcc`, `logic` | new findings, entitlements with a known value, new root services, protections gained or lost |
+| `sandbox` | rules of the App Sandbox profile and its imports, services an app may newly reach, own sandboxes of other programs |
+| `browser` | rules of the WebKit profiles |
+| `kernel` | driver and user-client classes, and which of them the App Sandbox profile names |
+| `network` | ports that launchd or a running program opens, link schemes and document types |
+| `third_party` | the same changes in software that Apple does not pay for |
+
+Profiles are read as text, not evaluated: a rule inside a condition is shown with its condition, and the number is an
+order for reading, not a severity. Run `machawkeye reach` on both scans to add what macOS really allows. A rule that got
+stricter is marked as a possible silent fix. Scans made before this version have no profiles, drivers or ports, and the
+output says so.
+
 The hardening section also lists programs that gained or lost a client check (entitlement, audit token, signature of
 the running client, own sandbox). A check that appears in an update is often a silent fix: look at older releases and at
 similar services that did not get it. Both scans must be made with this version or later.

@@ -27,7 +27,7 @@ import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
 from machawkeye import (bounty, cli, codescan, correlate, db, diff, flags, fstrace, gkbench, knowledge,  # noqa: E402
                         macho, patterns, pkgscan, precedents,
-                        queries, reach, report, rules, system, verify, views)
+                        queries, reach, report, rules, surface, system, verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -223,12 +223,9 @@ class EndToEndTest(unittest.TestCase):
         fakesys.build(root2, variant=2)
         db2 = os.path.join(self.tmp, "scan2.db")
         scan(ScanOptions(roots=["/"], sysroot=root2, output=db2, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
-        # paths differ by sysroot prefix: compare root-relative by rewriting old paths
-        tmpdb = os.path.join(self.tmp, "scan1_rebased.db")
+        tmpdb = os.path.join(self.tmp, "scan1_copy.db")
         shutil.copy(self.db, tmpdb)
         c = db.connect(tmpdb)
-        for t in ("binaries", "findings"):
-            c.execute("UPDATE %s SET path=replace(path, ?, ?)" % t, (self.root, root2))
         c.execute("UPDATE binaries SET run_as_root=1, is_running=1 WHERE path LIKE '%/Box'")
         c.commit()
         c.close()
@@ -237,6 +234,99 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(changed and "com.apple.private.tcc.manager" in changed[0]["added"])
         self.assertEqual(changed[0]["weight"], 95)
         self.assertEqual([(os.path.basename(x["path"]), x["root_in"]) for x in d["running_changes"]], [("Box", "old")])
+        self.assertFalse(d["added_binaries"] or d["removed_binaries"], "the two copies sit in different folders")
+        cats = {x["id"]: x["items"] for x in d["categories"]}
+
+        def text(cat, kind):
+            return "\n".join(x["text"] for x in cats[cat] if x["kind"] == kind)
+        self.assertIn("application.sb: now has allow mach-lookup com.apple.tccdeputyd.xpc (root, /usr/libexec/tccdeputyd)",
+                      text("sandbox", "profile"))
+        self.assertRegex(text("sandbox", "profile"), r"common.sb: no longer has allow file-write\* .*possible silent fix")
+        self.assertIn("com.apple.web2", text("browser", "profile"))
+        self.assertNotIn("com.apple.web1", text("browser", "profile"))
+        self.assertIn("NewUserClient", text("kernel", "profile"))
+        self.assertIn("new user client class NewUserClient in /System/Library/Extensions/Fake.kext (sandboxed apps may",
+                      text("kernel", "driver"))
+        self.assertNotIn("OldDriver", text("kernel", "driver"))
+        self.assertIn("/usr/libexec/tccdeputyd waits on tcp port 5900, network", text("network", "listener"))
+        self.assertNotIn("631", text("network", "listener"))
+        self.assertIn("view-remote", text("network", "url scheme"))
+        self.assertTrue(any(x["entitlement"] == "com.apple.private.tcc.manager" for x in cats["third_party"]
+                            if x["kind"] == "entitlement"))
+        self.assertFalse(d["notes"])
+        self.assertFalse([x for c in diff.diff(db2, db2)["categories"] for x in c["items"]])
+        for argv, yes, no in ((["diff", tmpdb, db2], "Everything that changed", "--category sandbox"),
+                              (["diff", tmpdb, db2, "--category", "kernel"], "NewUserClient", "Everything")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(argv), 0)
+            self.assertIn(yes, buf.getvalue())
+            self.assertNotIn(no, buf.getvalue())
+        # a scan of an older version: say so, and do not call everything new
+        c = db.connect(tmpdb)
+        c.execute("DELETE FROM scan_meta WHERE key='surface'")
+        for t in ("sandbox_rules", "drivers", "listeners"):
+            c.execute("DROP TABLE " + t)
+        db.set_meta(c, "roots", ["/usr"])
+        c.commit()
+        c.close()
+        c = db.connect(db2)
+        db.set_meta(c, "os", {"version": "26.2", "build": "25X2a"})
+        c.commit()
+        c.close()
+        d = diff.diff(tmpdb, db2)
+        self.assertFalse([x for c in d["categories"] for x in c["items"] if x["kind"] in ("profile", "driver", "listener")])
+        self.assertEqual([n[:28] for n in d["notes"]], ["the two scans did not cover ", "the older scan was made by a",
+                                                        "the newer scan is a beta: Ap"])
+
+
+class SurfaceTest(unittest.TestCase):
+    def rules(self, text):
+        return surface.profile_rules(surface.parse_sexp(text))
+
+    def test_profile_rules(self):
+        self.assertEqual(self.rules('(allow mach-lookup file-read* (literal "/a" "/b") (with no-log))'),
+                         {("allow", op, '(literal "/%s")' % x, "") for op in ("mach-lookup", "file-read*") for x in "ab"})
+        self.assertEqual(self.rules('(deny default) #| (allow x) |# (allow process-exec* (with no-sandbox))'),
+                         {("deny", "default", "", ""), ("allow", "process-exec*", "", "(with no-sandbox)")})
+        self.assertEqual(self.rules('(if (param "X") (allow a) (begin (allow b)))(unless t (allow c))'),
+                         {("allow", "a", "", '(param "X")'), ("allow", "b", "", '(not (param "X"))'),
+                          ("allow", "c", "", "(not t)")})
+        self.assertEqual(self.rules('(define (r p) (allow file-read* (subpath p)))(r "/usr")(import "x.sb")'),
+                         {("allow", "file-read*", "(subpath p)", "in macro r"), ("call", "r", '"/usr"', ""),
+                          ("import", "", "x.sb", "")})
+        # brackets, quotes and semicolons inside strings are text
+        self.assertEqual(self.rules('(allow file-read* (regex #"^/a;(b|c)\\"$"))'),
+                         {("allow", "file-read*", '(regex #"^/a;(b|c)\\"$")', "")})
+        got = self.rules('(allow mach-lookup (global-name "s") (apply-message-filter (deny mach-message-send)))')
+        self.assertIn(("allow", "mach-lookup", '(global-name "s")', ""), got)
+        self.assertIn(("deny", "mach-message-send", "", 'messages to (global-name "s")'), got)
+        self.assertEqual(self.rules(")))((allow a"), {("allow", "a", "", "")})
+
+    def test_closure(self):
+        imports = {"/p/application.sb": {"common.sb"}, "/p/common.sb": {"/p/system.sb"}, "/p/system.sb": {"common.sb"},
+                   "/p/other.sb": {"system.sb"}}
+        self.assertEqual(surface.closure(imports, "/p/application.sb"), set(imports) - {"/p/other.sb"})
+        self.assertEqual(surface.closure(imports, None), set())
+
+    def test_listeners(self):
+        self.assertEqual(surface.job_listeners({"socket_defs": {
+            "a": {"SockServiceName": "ssh"}, "b": [{"SockServiceName": 53, "SockType": "dgram"}],
+            "c": {"SockPathName": "/x", "SockServiceName": "1"}, "d": {"SockServiceName": "2", "SockNodeName": "127.0.0.1"},
+            "e": {"SockServiceName": "3", "SockPassive": False}}}),
+            [("tcp", "2", "this Mac only"), ("tcp", "ssh", "network"), ("udp", "53", "network")])
+        text = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)      rxbytes      txbytes  rhiwat  shiwat    process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs
+tcp4       0      0  *.7000                 *.*                    LISTEN             0            0  131072  131072 ControlCenter:612  00180 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+tcp46      0      0  *.50123                *.*                    LISTEN             0            0  131072  131072      rapportd:500  00180 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+tcp4       0      0  127.0.0.1.631          *.*                    LISTEN             0            0  131072  131072  My App Helper:77  00180 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+tcp4       0      0  10.0.0.2.52000         1.2.3.4.443            ESTABLISHED      100          100  131072  131072  My App Helper:77  00182 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+udp4       0      0  *.5353                 *.*                                       0            0  786896    9216 mDNSResponder:400  00100 00000000 0000000000000a1f 00000000 00000800      1      0 000000
+udp4       0      0  *.*                    *.*                                       0            0  786896    9216       x:401  00100 00000000 0000000000000a1f 00000000 00000800      1      0 000000
+"""
+        self.assertEqual(surface.parse_netstat(text, {612: "/System/CC", 400: "/usr/sbin/mDNSResponder"}), {
+            ("/System/CC", "tcp", "7000", "network"), ("rapportd", "tcp", "dynamic", "network"),
+            ("My App Helper", "tcp", "631", "this Mac only"), ("/usr/sbin/mDNSResponder", "udp", "5353", "network")})
 
 
 class ServerTest(unittest.TestCase):

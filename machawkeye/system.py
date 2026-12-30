@@ -537,6 +537,7 @@ def parse_launchd_plist(path: str, domain: str, who: Principal, bundle: str = ""
         "bundle": bundle,
         "env": pl.get("EnvironmentVariables") or {},
         "sockets": list((pl.get("Sockets") or {}).keys()) if isinstance(pl.get("Sockets"), dict) else [],
+        "socket_defs": pl["Sockets"] if isinstance(pl.get("Sockets"), dict) else {},
         # launchd opens these itself, as the job's user, before the program starts
         "output_paths": [str(pl[k]) for k in ("StandardOutPath", "StandardErrorPath") if pl.get(k)],
         "watch_paths": [str(x) for x in (pl.get("WatchPaths") or [])],
@@ -631,5 +632,6 @@ class SystemContext:
     tcc_unread: List[str] = field(default_factory=list)  # scopes whose grants are unknown
     auth_rules: List[Dict[str, Any]] = field(default_factory=list)
     launchd: List[Dict[str, Any]] = field(default_factory=list)
+    listeners: Set[Tuple[str, str, str, str]] = field(default_factory=set)  # program, protocol, port, scope
     trust_cache: Dict[str, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)

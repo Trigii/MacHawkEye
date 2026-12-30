@@ -39,7 +39,7 @@ HELP = """
   triggers <path|id> [--auto]   how a binary gets started (launchd, parents, XPC hosts, references)
   draft <finding id> [file]     generate a bug bounty report draft for a finding
   report <md|html|sarif|json> <file>    export a report
-  diff <other.db>               compare this scan against another one
+  diff <older.db>               what is new in this scan, by bounty category
   open <db>                     switch database
   exit
 """

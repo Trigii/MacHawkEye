@@ -128,6 +128,39 @@ def build(root, variant=1):
     w(root, app3 + "/MacOS/Box", mb.build(identifier="com.box.app", team="BOX1234567", cs_flags=RUNTIME,
                                           cms_cns=DEVID("Box", "BOX1234567"), entitlements=ents))
 
+    # 10) Sandbox profiles, a driver, a socket and a link handler; version 2 adds surface to each
+    new = variant > 1
+    prof = "/System/Library/Sandbox/Profiles/"
+    w(root, prof + "application.sb", ("""(version 1)
+        ; (allow mach-lookup (global-name "com.apple.commented-out"))
+        (deny default) (import "common.sb")
+        (allow mach-lookup (global-name "com.apple.one" %s))
+        (if (entitlement "com.apple.security.print") (allow mach-lookup (global-name "com.apple.printer")))
+        %s""" % ('"com.apple.tccdeputyd.xpc"' if new else "",
+                 '(allow iokit-open-user-client (iokit-user-client-class "NewUserClient"))' if new else "")).encode(), 0o644)
+    w(root, prof + "common.sb", b'(define (reader p) (allow file-read* (subpath p)))\n(reader "/usr/share")\n'
+      + (b"" if new else b'(allow file-write* (regex #"^/private/tmp/x\\.[a-z]+$"))'), 0o644)
+    # the same profile, moved into a cryptex by the update
+    w(root, ("/System/Cryptexes/OS" if new else "") + "/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/"
+      "com.apple.WebProcess.sb", b'(deny default)(allow mach-lookup (global-name "com.apple.web1"%s))'
+      % (b' "com.apple.web2"' if new else b""), 0o644)
+    persons = {"a": {"IOClass": "OldDriver", "IOProviderClass": "IOResources", "IOUserClientClass": "OldUserClient"}}
+    if new:
+        persons["b"] = {"IOClass": "OldDriver", "IOUserClientClass": "NewUserClient"}
+    plist(root, "/System/Library/Extensions/Fake.kext/Contents/Info.plist",
+          {"CFBundleIdentifier": "com.apple.driver.Fake", "IOKitPersonalities": persons})
+    socks = {"Old": {"SockServiceName": "631", "SockNodeName": "localhost"}, "Unix": {"SockPathName": "/var/run/x"}}
+    if new:
+        socks["New"] = [{"SockServiceName": "5900", "SockType": "stream"}]
+    plist(root, "/System/Library/LaunchDaemons/com.apple.netd.plist",
+          {"Label": "com.apple.netd", "Program": "/usr/libexec/tccdeputyd", "Sockets": socks})
+    viewer = "/System/Applications/Viewer.app/Contents"
+    plist(root, viewer + "/Info.plist", {
+        "CFBundleIdentifier": "com.apple.viewer", "CFBundleExecutable": "Viewer",
+        "CFBundleURLTypes": [{"CFBundleURLSchemes": ["view"] + (["view-remote"] if new else [])}]})
+    w(root, viewer + "/MacOS/Viewer", mb.build(identifier="com.apple.viewer", platform=0x0e, cs_flags=RUNTIME,
+                                               cms_cns=APPLE_CHAIN))
+
     # 11) Floro-style SIP inheritance: heritable installer daemon -> framework helper that clears flags
     pk = "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A"
     w(root, pk + "/PackageKit", mb.build(filetype=6, identifier="com.apple.PackageKit", platform=0x0e,

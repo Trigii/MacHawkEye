@@ -141,12 +141,30 @@ def print_result(res: Dict[str, Any], fmt: str = "table") -> None:
         print(ui.dim("(%d rows)" % len(res["rows"])))
 
 
-def print_diff(d: Dict[str, Any]) -> None:
+def print_diff(d: Dict[str, Any], category: str = "", limit: int = 25) -> None:
     def osl(x):
         o = x.get("os") or {}
         return "%s %s" % (o.get("version", "?"), o.get("build", ""))
     print(ui.bold("Diff %s -> %s" % (osl(d["old"]), osl(d["new"]))))
     print("binaries: +%d -%d" % (len(d["added_binaries"]), len(d["removed_binaries"])))
+    for note in d["notes"]:
+        print(ui.dim("note: " + note))
+    print(ui.bold("\nWhat to read first, by bounty category") + ui.dim(" (amounts read %s, %s)" % (
+        bounty.AS_OF, bounty.CATEGORIES_URL)))
+    for c in d["categories"]:
+        if category and c["id"] != category:
+            continue
+        print(ui.bold("\n%s (%d)" % (c["title"], len(c["items"]))) + "  " + ui.dim(c["id"]))
+        if c["items"]:
+            print(ui.dim("  " + c["reward"]))
+        shown = c["items"] if category else c["items"][:limit]
+        for x in shown:
+            print("  %3d  %s%s" % (x["weight"], ui.sev(x["severity"]) + " " if x.get("severity") else "", x["text"]))
+        if len(c["items"]) > len(shown):
+            print(ui.dim("  ... %d more: --category %s" % (len(c["items"]) - len(shown), c["id"])))
+    if category:
+        return
+    print(ui.bold("\nEverything that changed"))
     sections = [
         ("New findings", [("%s %s  %s" % (ui.sev(x["severity"]), x["title"], x["path"])) for x in d["new_findings"]]),
         ("Entitlement changes", ["[%3d] %s%s  +%s -%s ~%s" % (x["weight"], x["path"], " (NEW)" if x.get("new_binary") else "",
@@ -388,7 +406,7 @@ def cmd_diff(a) -> int:
     if a.json:
         print(json.dumps(d, indent=2, default=str))
     else:
-        print_diff(d)
+        print_diff(d, a.category or "")
     return 0
 
 
@@ -948,6 +966,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("diff", help="compare two scans (e.g. macOS updates)")
     s.add_argument("old")
     s.add_argument("new")
+    s.add_argument("--category", choices=[c["id"] for c in bounty.CATEGORIES],
+                   help="only what is new in this bounty category, without a limit")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_diff)
 

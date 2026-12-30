@@ -43,6 +43,26 @@ REWARDS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# The rows of the categories page as places where an attack starts. Used to sort what is new between two versions of
+# macOS; "bucket" is the matching kind of finding.
+CATEGORIES: List[Dict[str, str]] = [
+    {"id": "gatekeeper", "bucket": "gatekeeper", "title": "Gatekeeper"},
+    {"id": "tcc", "bucket": "tcc", "title": "Privacy permissions (TCC)"},
+    {"id": "sandbox", "bucket": "sandbox", "title": "App Sandbox"},
+    {"id": "browser", "bucket": "", "title": "Browser (what a web page's process may reach)",
+     "reward": "$300,000 for an escape from WebContent, $1,000,000 with the kernel; needs a bug in the browser first "
+               "or a proof that starts inside WebContent"},
+    {"id": "kernel", "bucket": "kernel", "title": "Kernel and drivers"},
+    {"id": "network", "bucket": "", "title": "Network, without a click or with one",
+     "reward": "from $350,000 without a click and $1,000,000 with the kernel after one click; the row starts from a "
+               "phone number or an address, so an open port alone may not fit"},
+    {"id": "logic", "bucket": "logic", "title": "Root and SIP"},
+    {"id": "third_party", "bucket": "third_party", "title": "Third-party software"},
+]
+BETA_BONUS = ("the newer scan is a beta: Apple may add 50% for a bug that exists only in new features of a beta, "
+              "reported before the beta ends")
+
+
 def bucket(finding: Dict[str, Any]) -> str:
     text = finding.get("bounty") or ""
     return next((k for k, v in BOUNTY.items() if v == text), "")
