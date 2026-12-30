@@ -135,7 +135,7 @@ def build(root, variant=1):
         ; (allow mach-lookup (global-name "com.apple.commented-out"))
         (deny default) (import "common.sb")
         (allow mach-lookup (global-name "com.apple.one" %s))
-        (if (entitlement "com.apple.security.print") (allow mach-lookup (global-name "com.apple.printer")))
+        (if (entitlement "com.apple.security.device.camera") (allow mach-lookup (global-name "com.apple.camera-example")))
         %s""" % ('"com.apple.tccdeputyd.xpc"' if new else "",
                  '(allow iokit-open-user-client (iokit-user-client-class "NewUserClient"))' if new else "")).encode(), 0o644)
     w(root, prof + "common.sb", b'(define (reader p) (allow file-read* (subpath p)))\n(reader "/usr/share")\n'
