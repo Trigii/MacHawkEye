@@ -12,6 +12,7 @@ import re
 from typing import Any, Dict, Iterable, List, Set, Tuple
 
 from . import bounty, db, surface
+from .exposure import APP_PROFILE, WEB_PROFILE_RE
 from .knowledge import lookup_entitlement
 
 
@@ -20,8 +21,6 @@ CLIENT_CHECKS = {"client_entitlement": "a client entitlement check", "msg_audit_
                  "dynamic_code": "a check of the running client's signature", "self_sandbox": "its own sandbox"}
 
 
-WEB_PROFILE_RE = re.compile(r"WebKit|WebProcess|WebContent", re.I)
-APP_PROFILE = "application.sb"
 BETA_BUILD_RE = re.compile(r"[a-z]$")
 
 

@@ -105,6 +105,34 @@ jobs:
           assert got["sandbox"]["profile"] >= 1 and got["kernel"]["driver"] == 1, got
           EOF
           python -m machawkeye diff older.db surf.db --category kernel | tail -3
+      - name: What a web page or a remote sender can reach (counts only)
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye scan /System/Library /System/Applications /System/Cryptexes/OS/System/Library/Frameworks /usr -o front.db -q -j 3
+          python - <<'EOF'
+          import collections
+          from machawkeye import db, exposure
+          con = db.connect("front.db")
+          s = exposure.build(con)
+          b, k, n = s["browser"], s["kernel"], s["network"]
+          print("notes:", s["notes"])
+          print("browser:", {w: (c["own"], c["all"]) for w, c in b["processes"].items()}, "services", len(b["items"]),
+                "with a known program", sum(bool(r["program"]) for r in b["items"]), "root", sum(r["root"] for r in b["items"]),
+                "MIG", sum(r["mig"] for r in b["items"]), "denied", sum(any(h["denied"] for h in r["from"].values()) for r in b["items"]))
+          print("page process:", [(bool(r["from"][exposure.PAGE]["cond"]), r["from"][exposure.PAGE]["imported"])
+                                  for r in b["items"] if exposure.PAGE in r["from"]][:40])
+          print("kernel:", k["classes"], "classes,", k["opened"], "named; rows", len(k["items"]), "with a driver",
+                sum(bool(r["drivers"]) for r in k["items"]), collections.Counter(w for r in k["items"] for w in r["from"]))
+          print("network:", n["ways"], collections.Counter(tuple(r.get("rights", ())) for r in n["items"] if r.get("rights")),
+                "known programs", sum(r["known"] for r in n["items"]), "of", len(n["items"]))
+          print("rights:", [tuple(r) for r in con.execute("SELECT key, COUNT(*) FROM entitlements WHERE key LIKE "
+                "'com.apple.private.ids.%' OR key LIKE 'com.apple.private.aps%' GROUP BY 1 ORDER BY 2 DESC LIMIT 25")])
+          points = collections.Counter(__import__("json").loads(r[0]).get("extension_point") for r in con.execute("SELECT details FROM bundles"))
+          print("extension points:", [p for p in points.most_common(400) if p[0] and ("quicklook" in p[0].lower() or "spotlight" in p[0].lower())])
+          assert exposure.PAGE in b["processes"] and "GPU process" in b["processes"] and "network process" in b["processes"], b["processes"]
+          assert k["opened"] > 5 and {"no click", "open port", "one click"} <= set(n["ways"]), n["ways"]
+          EOF
+          python -m machawkeye surface -d front.db > /dev/null
       - name: Global exec watch (system processes are visible to ES on hosted runners)
         if: runner.os == 'macOS'
         continue-on-error: true

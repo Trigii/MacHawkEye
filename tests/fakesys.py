@@ -144,6 +144,13 @@ def build(root, variant=1):
     w(root, ("/System/Cryptexes/OS" if new else "") + "/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/"
       "com.apple.WebProcess.sb", b'(deny default)(allow mach-lookup (global-name "com.apple.web1"%s))'
       % (b' "com.apple.web2"' if new else b""), 0o644)
+    w(root, "/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/com.apple.WebKit.GPUProcess.sb", b"""
+        (deny default) (import "common.sb") (define (service n) (allow mach-lookup (global-name n)))
+        (service "com.apple.system_installd") (allow mach-lookup (global-name "com.apple.web1"))
+        (deny mach-lookup (global-name "com.apple.web1"))
+        (with-filter (iokit-registry-entry-class "OldDriver") (allow iokit-open-service))
+        (allow iokit-open-user-client (require-all (iokit-user-client-class "OldUserClient")
+            (require-not (iokit-user-client-class "NotThisOne"))))""", 0o644)
     persons = {"a": {"IOClass": "OldDriver", "IOProviderClass": "IOResources", "IOUserClientClass": "OldUserClient"}}
     if new:
         persons["b"] = {"IOClass": "OldDriver", "IOUserClientClass": "NewUserClient"}
@@ -160,6 +167,19 @@ def build(root, variant=1):
         "CFBundleURLTypes": [{"CFBundleURLSchemes": ["view"] + (["view-remote"] if new else [])}]})
     w(root, viewer + "/MacOS/Viewer", mb.build(identifier="com.apple.viewer", platform=0x0e, cs_flags=RUNTIME,
                                                cms_cns=APPLE_CHAIN))
+
+    # programs that receive messages from outside, and one that draws files nobody opened
+    w(root, "/usr/libexec/messagesd", mb.build(identifier="com.apple.messagesd", platform=0x0e, cs_flags=RUNTIME,
+                                               cms_cns=APPLE_CHAIN, entitlements={
+                                                   "com.apple.private.ids.messaging": ["com.apple.x"],
+                                                   "com.apple.private.aps-connection-initiate": True}))
+    prev = viewer + "/PlugIns/Preview.appex/Contents"
+    plist(root, prev + "/Info.plist", {
+        "CFBundleIdentifier": "com.apple.viewer.preview", "CFBundleExecutable": "Preview", "NSExtension": {
+            "NSExtensionPointIdentifier": "com.apple.quicklook.preview",
+            "NSExtensionAttributes": {"QLSupportedContentTypes": ["com.x.doc"]}}})
+    w(root, prev + "/MacOS/Preview", mb.build(identifier="com.apple.viewer.preview", platform=0x0e, cs_flags=RUNTIME,
+                                              cms_cns=APPLE_CHAIN, entitlements={"com.apple.security.app-sandbox": True}))
 
     # 11) Floro-style SIP inheritance: heritable installer daemon -> framework helper that clears flags
     pk = "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A"

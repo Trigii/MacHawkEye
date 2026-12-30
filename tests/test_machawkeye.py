@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import (bounty, cli, codescan, correlate, db, diff, flags, fstrace, gkbench, knowledge,  # noqa: E402
+from machawkeye import (bounty, cli, codescan, correlate, db, diff, exposure, flags, fstrace, gkbench, knowledge,  # noqa: E402
                         macho, patterns, pkgscan, precedents,
                         queries, reach, report, rules, surface, system, verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
@@ -216,6 +216,41 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("Plugin.dylib", out)
         self.assertNotIn("error:", out)
         self.assertEqual(self.con.execute("SELECT status FROM findings WHERE id=1").fetchone()[0], "investigating")
+
+    def test_surface(self):
+        s = exposure.build(self.con)
+        self.assertEqual(s["notes"], ["not a scan of a running Mac: only the ports that launchd opens are known"])
+        web = {r["name"]: r for r in s["browser"]["items"]}
+        self.assertEqual(set(web), {"com.apple.web1", "com.apple.system_installd"})
+        self.assertEqual({w: h["denied"] for w, h in web["com.apple.web1"]["from"].items()},
+                         {"web page process": False, "GPU process": True})
+        inst = web["com.apple.system_installd"]
+        self.assertEqual((inst["program"], inst["root"]), ("/usr/libexec/system_installd", True))
+        self.assertIn("macro service", inst["from"]["GPU process"]["cond"])
+        drv = {r["class"]: r for r in s["kernel"]["items"]}
+        self.assertEqual(set(drv), {"OldDriver", "OldUserClient"})
+        self.assertEqual(drv["OldUserClient"]["drivers"], ["/System/Library/Extensions/Fake.kext"])
+        self.assertTrue(drv["OldUserClient"]["from"]["GPU process"]["cond"].startswith("only together with"))
+        self.assertEqual((s["kernel"]["classes"], s["kernel"]["opened"]), (1, 1))
+        net = {(os.path.basename(r["program"]), r["way"]): r for r in s["network"]["items"]}
+        self.assertEqual(s["network"]["items"][0]["program"], "/usr/libexec/messagesd")
+        self.assertIn("phone number", net["messagesd", "no click"]["text"])
+        self.assertEqual(net["Preview", "no click"]["types"], ["com.x.doc"])
+        self.assertTrue(net["Preview", "no click"]["sandbox"])
+        self.assertEqual(net["Viewer", "one click"]["schemes"], ["view"])
+        self.assertEqual((net["tccdeputyd", "open port"]["root"], net["tccdeputyd", "open port"]["known"]), (True, True))
+        self.assertFalse(net["Chat", "one click"]["apple"])
+        for argv, yes, no in ((["surface"], "Kernel: driver classes", "error"),
+                              (["surface", "network", "--all"], "messagesd", "Kernel: driver")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(argv + ["-d", self.db]), 0)
+            self.assertIn(yes, buf.getvalue())
+            self.assertNotIn(no, buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.main(["surface", "kernel", "--json", "-d", self.db])
+        self.assertEqual(set(json.loads(buf.getvalue())), {"notes", "kernel"})
 
     def test_diff(self):
         root2 = os.path.join(self.tmp, "fs2")

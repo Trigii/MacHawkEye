@@ -369,6 +369,26 @@ Programs are ranked by what they hold (root, private rights, no sandbox), what t
 signs of a client check. Those without a visible check become `SANDBOX-MACH-REACH` findings. XPC services inside
 frameworks do not need the profile's permission: see `XPC-SANDBOX-REACH`.
 
+## What a web page or a remote sender can reach
+
+`machawkeye surface` lists, from a scan, where an attack from outside meets the system. It is a reading and fuzzing list:
+it does not say that anything is wrong, and it stores no findings.
+
+```bash
+machawkeye surface -d mac.db               # the first 25 rows of each part
+machawkeye surface kernel -d mac.db --all  # one part, complete (also: browser, network; --json)
+```
+
+| Part | What it lists |
+| --- | --- |
+| `browser` | mach services that the WebKit profiles name (web page, GPU and network processes), the program behind each one, and whether it runs as root, has a sandbox or is a MIG server |
+| `kernel` | driver classes that the App Sandbox and WebKit profiles let a process open, and the driver that has them |
+| `network` | programs that receive messages or push notifications, preview or index files nobody opened, listen on a port, or open links and files with one click |
+
+Profiles are read as text, so the lists are upper bounds: a condition, an import or a later deny is shown next to the
+name. For a yes or no from macOS use `machawkeye reach`, with `--pid` for a running WebContent process. Classes that a
+driver sets in code are listed without a driver, because kernel code is not read. The number is an order for reading.
+
 ## Gatekeeper test bench
 
 `machawkeye gkbench` packs a harmless app (it only writes a marker file) in zip, tar, Apple Archive, disk image and
@@ -492,7 +512,7 @@ machawkeye report -d mac.db --finding 42             # Apple Security Bounty sty
 
 SQLite, one file per scan. Tables: `binaries` (one row per binary + full JSON dossier in `facts`), `findings`,
 `entitlements`, `dylibs`, `imports`, `launchd_jobs`, `mach_services`, `bundles`, `tcc`, `processes`, `auth_rules`,
-`scripts`, `scan_meta`. A legacy-compatible **`executables` view** keeps old MacHawkEye queries (`privileged`,
+`scripts`, `sandbox_rules`, `drivers`, `listeners`, `scan_meta`. A legacy-compatible **`executables` view** keeps old MacHawkEye queries (`privileged`,
 `injectable`, `noLibVal`, `allowDyldEnv`, `isAppleBin`...) working.
 
 ## Extending

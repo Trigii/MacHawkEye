@@ -503,6 +503,72 @@ def cmd_reach(a) -> int:
     return 0
 
 
+def _how(h: Dict[str, Any]) -> str:
+    parts = (["denied elsewhere in the profile"] if h["denied"] else []) + (["imported profile"] if h["imported"] else []) \
+        + (["when " + h["cond"][:100]] if h["cond"] else [])
+    return " [%s]" % "; ".join(parts) if parts else ""
+
+
+def print_surface(s: Dict[str, Any], areas, limit: int = 25) -> None:
+    for note in s["notes"]:
+        print(ui.dim("note: " + note))
+
+    def who(r):
+        return "; ".join(w + _how(h) for w, h in r["from"].items())
+
+    def about(r):
+        return ", ".join((["root"] if r["root"] else []) + ["its own sandbox" if r["sandbox"] else "no sandbox seen"])
+    for area in areas:
+        d = s[area]
+        rows = []
+        if area == "browser":
+            title = "Browser: system services that the processes of a web page may call"
+            head = ["%s: names %d services, %d with its imports" % (w, c["own"], c["all"]) for w, c in d["processes"].items()]
+            for r in d["items"]:
+                rows.append((r, "%s  %s" % (ui.bold(r["name"]), "%s (%s)" % (r["program"], about(r)) if r["program"]
+                                            else "program not in this scan"),
+                             ["from: " + who(r)] + (["a MIG server: memory bugs are possible (fuzzing target)"]
+                                                    if r["mig"] else [])
+                             + (["takes: " + "; ".join(r["inputs"])] if r["inputs"] else [])))
+        elif area == "kernel":
+            title = "Kernel: driver classes that a sandboxed app or a web page may open"
+            head = ["%d user-client classes in the driver files, %d of them named by these profiles" % (d["classes"], d["opened"])]
+            for r in d["items"]:
+                where = ", ".join(r["drivers"][:3]) or "no driver file names it (it may be set in code)"
+                rows.append((r, "%s  %s%s" % (ui.bold(r["class"]), where, "" if r["apple"] else "  third party"),
+                             ["from: " + who(r)]))
+        else:
+            title = "Network: programs that handle what a remote sender provides"
+            head = ["%s: %d" % kv for kv in sorted(d["ways"].items())]
+            for r in d["items"]:
+                rows.append((r, "%s  %s" % (ui.bold(r["program"]), r["way"]), [
+                    r["text"], (about(r) if r["known"] else "program not in this scan")
+                    + ("; extracts archives" if r["extracts"] else "") + ("" if r["apple"] else "; not Apple's: no reward")]))
+        print(ui.bold("\n" + title))
+        print(ui.dim("  reward: " + d["reward"]))
+        for h in head:
+            print("  " + h)
+        shown = rows[:limit] if limit else rows
+        for r, line, more in shown:
+            print("  %3d  %s" % (r["weight"], line))
+            for m in more:
+                print("       " + m)
+        if len(rows) > len(shown):
+            print(ui.dim("  ... %d more: machawkeye surface %s --all" % (len(rows) - len(shown), area)))
+    print(ui.dim("\nThe number is an order for reading, not a severity. Profiles are read as text, so these are upper bounds."))
+
+
+def cmd_surface(a) -> int:
+    from . import exposure
+    s = exposure.build(_open(a.db))
+    areas = [a.area] if a.area else list(exposure.AREAS)
+    if a.json:
+        print(json.dumps({k: v for k, v in s.items() if k == "notes" or k in areas}, indent=2))
+    else:
+        print_surface(s, areas, 0 if a.all else 25)
+    return 0
+
+
 def print_bench(res) -> None:
     ctl = res["controls"]
     print(ui.bold("%s %s" % (res["os"].get("version", ""), res["os"].get("build", ""))) + "  " + res["handler"])
@@ -1012,6 +1078,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--all", action="store_true", help="also show programs with nothing that looks useful")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_reach)
+
+    s = sub.add_parser("surface", help="what a web page, a sandboxed app or a remote sender can reach (from a scan)")
+    add_db(s)
+    s.add_argument("area", nargs="?", choices=["browser", "kernel", "network"], help="only this part")
+    s.add_argument("--all", action="store_true", help="every row (default: the first 25 of each part)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_surface)
 
     s = sub.add_parser("gkbench", help="Gatekeeper test bench: harmless apps in many containers (use a VM)")
     s.add_argument("action", choices=["build", "run", "serve", "check"])
