@@ -33,6 +33,7 @@ REMOTE_RIGHTS = (
 # Extension points that read a file nobody opened
 FILE_READERS = {"com.apple.quicklook.preview": "draws previews of files",
                 "com.apple.quicklook.thumbnail": "draws thumbnails of files",
+                "com.apple.quicklook.thumbnail.secure": "draws thumbnails of files",
                 "com.apple.spotlight.import": "reads new files to index them"}
 
 
@@ -134,6 +135,8 @@ def browser(con, profiles: Dict[str, Set[surface.Rule]], sysroot: str = "/") -> 
     for p in sorted(x for x in profiles if WEB_PROFILE_RE.search(x)):
         who = web_process(p)
         names = named(profiles, p)["mach"]
+        if not names:
+            continue
         counts[who] = {"profile": p, "own": sum(not h["imported"] for h in names.values()), "all": len(names)}
         for n, how in names.items():
             rows.setdefault(n, {"name": n, "from": {}})["from"][who] = how
