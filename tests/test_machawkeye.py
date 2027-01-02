@@ -256,6 +256,8 @@ class EndToEndTest(unittest.TestCase):
                          {("/usr/libexec/tccdeputyd", ("tcp 22",), True), ("/usr/libexec/tccdeputyd", ("tcp 631",), False)})
         progs = exposure.Programs(c, {}, ["/p/messagesd.sb"])
         self.assertTrue(progs.sandboxed("/usr/libexec/messagesd", {}))
+        progs.live = {"/real/x": False}
+        self.assertIs(progs.sandboxed("/link/x", {"realpath": "/real/x"}), False)
         self.assertIsNone(progs.sandboxed("/usr/libexec/other", {"identifier": "com.x"}))
         c.close()
         for argv, yes, no in ((["surface"], "Kernel: driver classes", "error"),

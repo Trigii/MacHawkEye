@@ -140,7 +140,10 @@ def live(names: List[str], pid: Optional[int] = None, run_as: Optional[Dict[str,
         procs = system.running_processes()
         by_pid = {p["pid"]: path for path, ps in procs.items() for p in ps}
         state = ask(outside, pids=by_pid, run_as=run_as)["p"]
-        sandboxed = {by_pid[int(p)]: r == 1 for p, r in state.items() if int(p) in by_pid and r in (0, 1)}
+        sandboxed: Dict[str, bool] = {}
+        for p, r in state.items():  # one process of the program without a sandbox is enough
+            if int(p) in by_pid and r in (0, 1):
+                sandboxed[by_pid[int(p)]] = sandboxed.get(by_pid[int(p)], True) and r == 1
         return {"reach": reach, "sandboxed": sandboxed}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -213,7 +216,7 @@ def rank(con, reach: Dict[str, List[str]], sandboxed: Optional[Dict[str, bool]] 
         if p is None:
             f = json.loads(s["facts"] or "{}")
             f["bundle_info"] = json.loads(s["details"] or "{}") if s["details"] else {}
-            p = programs[s["path"]] = dict(judge(f, (sandboxed or {}).get(s["path"])), path=s["path"],
+            p = programs[s["path"]] = dict(judge(f, (sandboxed or {}).get(s["path"], (sandboxed or {}).get(f.get("realpath")))), path=s["path"],
                                            binary_id=s["binary_id"], user=s["user"], services={}, facts=f,
                                            disabled=True)
         p["services"][s["name"]] = who_of[s["name"]]

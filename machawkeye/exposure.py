@@ -141,8 +141,9 @@ class Programs:
 
     def sandboxed(self, path: str, f: Dict[str, Any]) -> Optional[bool]:
         """What macOS said about the running process, or True when a profile has the program's name."""
-        if path in self.live:
-            return self.live[path]
+        for p in (path, f.get("realpath")):  # a program in a cryptex runs under another path
+            if p in self.live:
+                return self.live[p]
         names = {f.get("identifier") or "", os.path.basename(path)} - {""}
         return True if names & self.profiles else None
 
