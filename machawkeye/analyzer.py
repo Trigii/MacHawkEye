@@ -149,7 +149,8 @@ def analyze_file(path: str, who: Principal, sysroot: str = "/") -> Dict[str, Any
             entitlements=_jsonable(sig.entitlements), entitlements_source=sig.entitlements_source,
             launch_constraints=_jsonable(sig.launch_constraints),
         )
-        f["is_apple"] = f["platform_binary"] or any(m in c for c in certs for m in APPLE_CA_MARKERS)
+        f["is_apple"] = f["platform_binary"] or any(m in c for c in certs for m in APPLE_CA_MARKERS) \
+            or (cd.identifier.startswith("com.apple.") and any("Apple Mac OS Application Signing" in c for c in certs))
         f["errors"].extend(sig.errors)
     else:
         f.update(identifier="", team_id="", cs_flags=0, cs_flag_names=[], hardened_runtime=False,

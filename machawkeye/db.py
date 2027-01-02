@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS sip_inheritors (
 CREATE TABLE IF NOT EXISTS exec_observations (
     parent_path TEXT, child_path TEXT, args TEXT, euid INTEGER, chain TEXT, count INTEGER, first_seen TEXT,
     PRIMARY KEY (parent_path, child_path, args));
+CREATE TABLE IF NOT EXISTS sandbox_reach (name TEXT, who TEXT);
+CREATE TABLE IF NOT EXISTS sandbox_rules (profile TEXT, action TEXT, op TEXT, filter TEXT, cond TEXT);
+CREATE TABLE IF NOT EXISTS drivers (bundle_id TEXT, path TEXT, kind TEXT, class TEXT, provider TEXT);
+CREATE TABLE IF NOT EXISTS listeners (source TEXT, program TEXT, proto TEXT, port TEXT, scope TEXT);
 CREATE TABLE IF NOT EXISTS triggers (
     path TEXT, cmd TEXT, source TEXT, verified INTEGER, ts TEXT, PRIMARY KEY (path, cmd));
 

@@ -64,7 +64,8 @@ def _checks_client(f) -> bool:
     m = _markers(f)
     return bool(checks_client_entitlement(f) or "dynamic_code" in _imports(f)
                 or m & {"setCodeSigningRequirement:", "setConnectionCodeSigningRequirement:"}
-                or any(re.search("Token.*Entitlement", s) for s in f.get("entitlement_checks") or [])
+                or any(re.search("Token.*Entitlement", s) and not s.startswith("message: ")
+                       for s in f.get("entitlement_checks") or [])
                 or any("_xpc_connection_set_peer_" in s for s in _imports(f).get("xpc_audit_token", [])))
 
 

@@ -9,7 +9,7 @@ import sys
 from dataclasses import asdict
 from typing import Any, Dict, List
 
-from . import __version__, db, queries, report, rules, ui, views
+from . import bounty, __version__, db, queries, report, rules, ui, views
 from .rules import SEVERITY_ORDER
 
 DEFAULT_DB = os.environ.get("MACHAWKEYE_DB", "machawkeye.db")
@@ -54,6 +54,9 @@ def print_findings(rows: List[Dict[str, Any]], verbose: bool = False) -> None:
                 for line in f["hint"].splitlines():
                     print("         " + ui.c("$ " + line, "32"))
             print("         " + ui.dim(f.get("bounty", "")))
+            lab = bounty.label(f)
+            if lab:
+                print("         " + ui.dim("reward: " + lab["reward"]))
             print()
 
 
@@ -138,12 +141,30 @@ def print_result(res: Dict[str, Any], fmt: str = "table") -> None:
         print(ui.dim("(%d rows)" % len(res["rows"])))
 
 
-def print_diff(d: Dict[str, Any]) -> None:
+def print_diff(d: Dict[str, Any], category: str = "", limit: int = 25) -> None:
     def osl(x):
         o = x.get("os") or {}
         return "%s %s" % (o.get("version", "?"), o.get("build", ""))
     print(ui.bold("Diff %s -> %s" % (osl(d["old"]), osl(d["new"]))))
     print("binaries: +%d -%d" % (len(d["added_binaries"]), len(d["removed_binaries"])))
+    for note in d["notes"]:
+        print(ui.dim("note: " + note))
+    print(ui.bold("\nWhat to read first, by bounty category") + ui.dim(" (amounts read %s, %s)" % (
+        bounty.AS_OF, bounty.CATEGORIES_URL)))
+    for c in d["categories"]:
+        if category and c["id"] != category:
+            continue
+        print(ui.bold("\n%s (%d)" % (c["title"], len(c["items"]))) + "  " + ui.dim(c["id"]))
+        if c["items"]:
+            print(ui.dim("  " + c["reward"]))
+        shown = c["items"] if category else c["items"][:limit]
+        for x in shown:
+            print("  %3d  %s%s" % (x["weight"], ui.sev(x["severity"]) + " " if x.get("severity") else "", x["text"]))
+        if len(c["items"]) > len(shown):
+            print(ui.dim("  ... %d more: --category %s" % (len(c["items"]) - len(shown), c["id"])))
+    if category:
+        return
+    print(ui.bold("\nEverything that changed"))
     sections = [
         ("New findings", [("%s %s  %s" % (ui.sev(x["severity"]), x["title"], x["path"])) for x in d["new_findings"]]),
         ("Entitlement changes", ["[%3d] %s%s  +%s -%s ~%s" % (x["weight"], x["path"], " (NEW)" if x.get("new_binary") else "",
@@ -385,7 +406,7 @@ def cmd_diff(a) -> int:
     if a.json:
         print(json.dumps(d, indent=2, default=str))
     else:
-        print_diff(d)
+        print_diff(d, a.category or "")
     return 0
 
 
@@ -397,6 +418,223 @@ def cmd_report(a) -> int:
         print("report written to %s" % a.output)
     else:
         print(out)
+    return 0
+
+
+def cmd_flag(a) -> int:
+    from . import flags
+    if a.crash:
+        targets = flags.commpage_targets()
+        if a.target:
+            targets = {"value": int(a.target[0], 16), "address": int(a.target[1], 16)}
+        if not targets:
+            sys.exit("this system has no commpage flag: pass --target VALUE ADDRESS")
+        try:
+            crash = flags.read_crash(a.crash)
+        except (OSError, ValueError) as exc:
+            sys.exit(str(exc))
+        res = flags.crash_level(crash["registers"], targets)
+        print(json.dumps(dict(res, process=crash["process"], time=crash["time"]), indent=2) if a.json else
+              "%s: %s" % (res["level"], res["detail"]))
+        return 0 if res["level"] != "none" else 1
+    if a.poc:
+        res = flags.run_poc(a.poc)
+        print(json.dumps(res, indent=2) if a.json else "\n".join(flags.describe(res)))
+        return 0 if res["proven"] else 1
+    state = flags.tcc_flag()
+    if a.json:
+        print(json.dumps({"tcc": state, "full_disk_access": flags.has_full_disk_access()}, indent=2))
+    elif state:
+        for name, value in state.items():
+            print("%s TCC flag: %s" % (name, value))
+        if flags.has_full_disk_access():
+            print("this terminal has Full Disk Access: a change of the user flag from here proves nothing")
+    else:
+        print("this system has no `tccutil flag check`")
+    return 0 if state else 1
+
+
+def cmd_reach(a) -> int:
+    from . import reach, verify
+    con = _open(a.db)
+    meta = db.get_meta(con)
+    if (meta.get("sysroot") or "/") != "/":
+        sys.exit("this scan is of another system: only that Mac can say what its sandbox allows")
+    who = verify._meta_principal(meta)
+    gid, gids = verify._principal_ids(who)
+    try:
+        res = reach.live([r[0] for r in con.execute("SELECT DISTINCT name FROM mach_services")], a.pid,
+                         verify._run_as(who.uid, gid, gids))
+    except reach.ReachError as exc:
+        sys.exit(str(exc))
+    ranked = reach.rank(con, res["reach"], res["sandboxed"])
+    saved = reach.store(con, res["reach"], ranked, res["sandboxed"])
+    for p in ranked["programs"]:
+        del p["facts"]
+    if a.json:
+        print(json.dumps(ranked, indent=2))
+        return 0
+    total = con.execute("SELECT COUNT(DISTINCT name) FROM mach_services").fetchone()[0]
+    for w, n in ranked["counts"].items():
+        print("%s: %d of %d services" % (w, n, total))
+    if ranked["unknown"]:
+        print(ui.dim("%d reachable services belong to programs that are not in this scan" % len(ranked["unknown"])))
+    by = {}
+    for p in ranked["programs"]:
+        by[p["severity"]] = by.get(p["severity"], 0) + 1
+    print("%d programs: %s" % (len(ranked["programs"]), ", ".join("%d %s" % (by[s], s) for s in SEVERITY_ORDER if s in by)))
+    print()
+    for p in ranked["programs"]:
+        if p["severity"] == "info" and not a.all:
+            continue
+        print("%s %s  %s" % (ui.sev(p["severity"]), ui.bold(p["path"]), "root" if p["root"] else p["user"] or ""))
+        print("         services: " + ", ".join(n + ("" if w != reach.PUBLIC else " (needs an entitlement)")
+                                                for n, w in sorted(p["services"].items())))
+        print("         gains: %s" % p["prize"] + ("; sandbox: " + p["sandbox"] if p["sandbox"] else ""))
+        if p["mig"]:
+            print("         also: a MIG server, so memory bugs are possible (fuzzing target)")
+        if p["partial"]:
+            print("         note: %d launchd jobs run this program: see which of them the check covers" % p["jobs"])
+        for label, items in (("takes", p["inputs"]), ("checks", p["checks"])):
+            if items:
+                print("         %s: %s" % (label, "; ".join(items)))
+    if not a.pid:
+        print(ui.dim("%d findings saved with rule %s" % (saved, reach.RULE)))
+    return 0
+
+
+def _how(h: Dict[str, Any]) -> str:
+    parts = (["denied elsewhere in the profile"] if h["denied"] else []) + (["imported profile"] if h["imported"] else []) \
+        + (["when " + (h["cond"] if len(h["cond"]) < 240 else h["cond"][:240].rsplit(" ", 1)[0] + " ...")] if h["cond"] else [])
+    return " [%s]" % "; ".join(parts) if parts else ""
+
+
+def print_surface(s: Dict[str, Any], areas, limit: int = 25) -> None:
+    for note in s["notes"]:
+        print(ui.dim("note: " + note))
+
+    def who(r):
+        return "; ".join(w + _how(h) for w, h in r["from"].items())
+
+    def about(r):
+        return ", ".join((["root" + (" and also as the user" if r.get("also_user") else "")] if r["root"] else []) + ["its own sandbox" if r["sandbox"] else "no sandbox seen"])
+    for area in areas:
+        d = s[area]
+        rows = []
+        if area == "browser":
+            title = "Browser: system services that the processes of a web page may call"
+            head = ["%s: names %d services, %d with its imports" % (w, c["own"], c["all"]) for w, c in d["processes"].items()]
+            for r in d["items"]:
+                rows.append((r, "%s  %s" % (ui.bold(r["name"]), "%s (%s)" % (r["program"], about(r)) if r["program"]
+                                            else "program not in this scan"),
+                             ["from: " + who(r)] + (["a MIG server: memory bugs are possible (fuzzing target)"]
+                                                    if r["mig"] else [])
+                             + (["takes: " + "; ".join(r["inputs"])] if r["inputs"] else [])))
+        elif area == "kernel":
+            title = "Kernel: driver classes that a sandboxed app or a web page may open"
+            head = ["%d user-client classes in the driver files, %d of them named by these profiles" % (d["classes"], d["opened"])]
+            for r in d["items"]:
+                where = ", ".join(r["drivers"][:3]) or "no driver file names it (it may be set in code)"
+                rows.append((r, "%s (%s)  %s%s" % (ui.bold(r["class"]), "user client" if r["kind"] == "user-client-class"
+                                                 else "driver", where, "" if r["apple"] else "  third party"),
+                             ["from: " + who(r)]))
+        else:
+            title = "Network: programs that handle what a remote sender provides"
+            head = ["%s: %d" % kv for kv in sorted(d["ways"].items())]
+            for r in d["items"]:
+                rows.append((r, "%s  %s" % (ui.bold(r["program"]), r["way"]), [
+                    r["text"], (about(r) if r["known"] else "program not in this scan")
+                    + ("; extracts archives" if r["extracts"] else "") + ("" if r["apple"] else "; not Apple's: no reward")]))
+        print(ui.bold("\n" + title))
+        print(ui.dim("  reward: " + d["reward"]))
+        for h in head:
+            print("  " + h)
+        shown = rows[:limit] if limit else rows
+        for r, line, more in shown:
+            print("  %3d  %s" % (r["weight"], line))
+            for m in more:
+                print("       " + m)
+        if len(rows) > len(shown):
+            print(ui.dim("  ... %d more: machawkeye surface %s --all" % (len(rows) - len(shown), area)))
+    print(ui.dim("\nThe number is an order for reading, not a severity. Profiles are read as text, so these are upper bounds."))
+
+
+def cmd_surface(a) -> int:
+    from . import exposure
+    s = exposure.build(_open(a.db))
+    areas = [a.area] if a.area else list(exposure.AREAS)
+    if a.json:
+        print(json.dumps({k: v for k, v in s.items() if k == "notes" or k in areas}, indent=2))
+    else:
+        print_surface(s, areas, 0 if a.all else 25)
+    return 0
+
+
+def print_bench(res) -> None:
+    ctl = res["controls"]
+    print(ui.bold("%s %s" % (res["os"].get("version", ""), res["os"].get("build", ""))) + "  " + res["handler"])
+    if not ctl["marks_ok"]:
+        print("  INVALID: the control apps did not show the expected marks")
+    if ctl["marks_ok"] and ctl["launch_ok"] is not False:
+        print("  controls passed: the unmarked app has no mark%s, the marked one has it%s"
+              % (("", "") if ctl["launch_ok"] is None else (" and ran", " and was blocked")))
+    if ctl["launch_ok"] is False:
+        print("  INVALID launches: unmarked control %s, marked control %s"
+              % tuple("ran" if ctl[k]["ran"] else "did not run" for k in ("unmarked", "marked"))
+              + ("" if ctl.get("end_ran", True) else "; the unmarked control no longer ran at the end"))
+    for r in res["results"]:
+        extra = "" if r.get("ran") is None else ", ran" if r["ran"] else ", did not run"
+        print("  %-11s %-16s marks %s%s  %s" % (r["verdict"].upper(), r["case"], r.get("marks", "-"), extra, ui.dim(r["what"])))
+        if r.get("missing"):
+            print("      without the mark: " + ", ".join(r["missing"][:6]))
+        for s in r.get("steps") or []:
+            if not s["marked"]:
+                print("      inner archive without the mark: " + s["file"])
+    for case, why in res["skipped"].items():
+        print("  %-11s %-16s %s" % ("SKIPPED", case, why))
+
+
+def cmd_gkbench(a) -> int:
+    from . import gkbench, system
+    try:
+        if a.action == "build":
+            m = gkbench.build(a.dir, a.case)
+            print("%d test files in %s" % (len(m["cases"]), os.path.join(m["folder"], "corpus")))
+            for case, why in m["skipped"].items():
+                print("  skipped %s: %s" % (case, why))
+            return 0
+        if not system.IS_MACOS:
+            sys.exit("gkbench %s needs macOS" % a.action)
+        if a.action == "serve":
+            srv = gkbench.server(a.dir, a.port)
+            print("Open http://127.0.0.1:%d/ in Safari and download the files. Then: machawkeye gkbench check "
+                  "~/Downloads --launch" % srv.server_address[1])
+            try:
+                srv.serve_forever()
+            except KeyboardInterrupt:
+                srv.server_close()
+            return 0
+        if a.action == "check":
+            res = gkbench.check(a.where or "~/Downloads", a.dir, a.launch)
+        else:
+            res = gkbench.run(a.dir, a.launch, a.handler or "", a.timeout, a.case,
+                              log=lambda s: print(ui.dim("[*] " + s), file=sys.stderr))
+        old = None
+        if a.compare:
+            with open(a.compare) as fh:
+                old = json.load(fh)
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))
+    if a.output:
+        with open(a.output, "w") as fh:
+            json.dump(res, fh, indent=2)
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print_bench(res)
+    if old:
+        for line in gkbench.compare(old, res) or ["no case changed"]:
+            print("changed: " + line if ":" in line else line)
     return 0
 
 
@@ -418,7 +656,8 @@ def cmd_verify(a) -> int:
         return 1
     if a.probe_tmp and not a.trace:
         a.trace = 30
-    opts = {"probe": a.probe, "trace": a.trace, "trigger_cmd": a.trigger_cmd, "probe_tmp": a.probe_tmp}
+    opts = {"probe": a.probe, "trace": a.trace, "trigger_cmd": a.trigger_cmd, "probe_tmp": a.probe_tmp,
+            "poc": a.poc}
     out = []
     for f in targets:
         v = verify.verify_finding(con, f, opts)
@@ -794,6 +1033,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("diff", help="compare two scans (e.g. macOS updates)")
     s.add_argument("old")
     s.add_argument("new")
+    s.add_argument("--category", choices=[c["id"] for c in bounty.CATEGORIES],
+                   help="only what is new in this bounty category, without a limit")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_diff)
 
@@ -819,9 +1060,48 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--probe-tmp", action="store_true",
                    help="during --trace, plant canary symlinks / decoy dirs on predictable non-existing temp paths "
                         "and check whether the target follows them (cleaned up after; use a VM snapshot)")
+    s.add_argument("--poc", metavar="COMMAND",
+                   help="run your proof of concept as the attacker user and check whether it changed Apple's TCC flag")
     s.add_argument("--no-save", action="store_true", help="do not store results / adjust severities")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_verify)
+
+    s = sub.add_parser("flag", help="Apple's Target Flags: check that a proof of concept proves what it claims")
+    s.add_argument("--poc", metavar="COMMAND", help="run this command between two checks of the TCC flag")
+    s.add_argument("--crash", metavar="FILE.ips", help="look for the commpage target of this boot in a crash report")
+    s.add_argument("--target", nargs=2, metavar=("VALUE", "ADDRESS"), help="target in hex, for a crash of another boot")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_flag)
+
+    s = sub.add_parser("reach", help="ask macOS which system services a sandboxed app may call, and rank them")
+    add_db(s)
+    s.add_argument("--pid", type=int, help="ask about this running process instead (for example WebContent)")
+    s.add_argument("--all", action="store_true", help="also show programs with nothing that looks useful")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_reach)
+
+    s = sub.add_parser("surface", help="what a web page, a sandboxed app or a remote sender can reach (from a scan)")
+    add_db(s)
+    s.add_argument("area", nargs="?", choices=["browser", "kernel", "network"], help="only this part")
+    s.add_argument("--all", action="store_true", help="every row (default: the first 25 of each part)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_surface)
+
+    s = sub.add_parser("gkbench", help="Gatekeeper test bench: harmless apps in many containers (use a VM)")
+    s.add_argument("action", choices=["build", "run", "serve", "check"])
+    s.add_argument("where", nargs="?", help="check: folder with the opened downloads (default ~/Downloads)")
+    s.add_argument("--dir", default="~/mhe-gkbench", help="folder for the test files (default %(default)s)")
+    s.add_argument("--case", action="append", help="only this case (repeatable)")
+    s.add_argument("--launch", action="store_true",
+                   help="also open the apps to see whether they run. Shows Gatekeeper dialogs: never press Open")
+    s.add_argument("--handler", metavar="COMMAND",
+                   help="open the archives with this command instead; {in} is the archive and {out} its folder")
+    s.add_argument("--timeout", type=float, default=30, help="seconds to wait for each archive")
+    s.add_argument("--port", type=int, default=8765, help="serve: local port")
+    s.add_argument("--compare", metavar="OLD.json", help="list the cases that differ from an earlier run")
+    s.add_argument("-o", "--output", help="save the result as JSON")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_gkbench)
 
     s = sub.add_parser("auto", help="autonomous hunt: scan + correlate attack paths + (optionally) verify them live")
     s.add_argument("roots", nargs="*", help="paths to scan (default: system locations)")

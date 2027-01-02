@@ -47,6 +47,92 @@ jobs:
           pkgbuild --nopayload --identifier com.example.t --scripts tests/pkgscripts t.pkg
           python -m machawkeye pkg t.pkg | tee pkg.txt
           grep -q "writes to the fixed path /tmp/mhe-example.log" pkg.txt
+      - name: Target Flags and the Gatekeeper bench on real macOS
+        if: runner.os == 'macOS'
+        run: |
+          sw_vers; spctl --status || true
+          python -m machawkeye flag || true
+          python -m machawkeye gkbench build
+          python -m machawkeye gkbench run --launch --timeout 20 -o gk.json
+          python -c "import json; d = json.load(open('gk.json')); print(d['controls']); assert d['controls']['marks_ok']"
+      - name: Services a sandboxed app can reach (counts only)
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye reach -d hist.db --json > reach.json
+          python - <<'EOF'
+          import collections, json
+          d = json.load(open("reach.json"))
+          print(d["counts"], "not scanned:", len(d["unknown"]))
+          print(collections.Counter(p["severity"] for p in d["programs"]))
+          print("sandboxed servers:", sum(bool(p["sandbox"]) for p in d["programs"]))
+          a, b = d["counts"]["app"], d["counts"]["app+public entitlements"]
+          assert 20 < a <= b < 700, (a, b)
+          EOF
+      - name: Profiles, drivers and ports, and the comparison by category (counts only)
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye scan /System/Library/Sandbox /System/Library/Extensions /System/Library/DriverExtensions /System/Library/Frameworks /System/Cryptexes/OS/System/Library/Frameworks /usr -o surf.db -q -j 3
+          python - <<'EOF'
+          import collections, json, os, shutil, sqlite3
+          from machawkeye import diff, surface
+          con = sqlite3.connect("surf.db")
+          counts = json.loads(con.execute("SELECT value FROM scan_meta WHERE key='surface'").fetchone()[0])
+          print(counts)
+          print("rows by action:", con.execute("SELECT action, COUNT(*) FROM sandbox_rules GROUP BY 1").fetchall())
+          print("listeners:", con.execute("SELECT source, proto, scope, COUNT(*) FROM listeners GROUP BY 1, 2, 3").fetchall())
+          print("drivers:", con.execute("SELECT kind, COUNT(DISTINCT class) FROM drivers GROUP BY 1").fetchall())
+          _b, _m, _j, _f, _meta, s = diff._load("surf.db")
+          imports = {p: {r[2] for r in rules if r[0] == "import"} for p, rules in s["profiles"].items()}
+          app = surface.closure(imports, next(p for p in imports if os.path.basename(p) == "application.sb"))
+          named = set().union(*(diff._names(s["profiles"][p]) for p in app))
+          web = [p for p in imports if diff.WEB_PROFILE_RE.search(p)]
+          real = {r[0] for r in sqlite3.connect("hist.db").execute("SELECT name FROM sandbox_reach WHERE who='app'")}
+          print("app profile:", len(app), "files,", len(named), "services named; web profiles:", len(web))
+          print("really reachable and named:", len(real & named), "of", len(real))
+          assert counts["profiles"] > 50 and counts["drivers"] > 100 and len(named) > 100 and web and len(app) > 1
+          # play an update: the older scan lacks one service of the app profile and one driver class
+          shutil.copy("surf.db", "older.db")
+          old = sqlite3.connect("older.db")
+          p, f = old.execute("SELECT profile, filter FROM sandbox_rules WHERE profile LIKE '%/application.sb' AND action='allow' "
+                             "AND op='mach-lookup' AND filter LIKE '(global-name %' AND cond='' LIMIT 1").fetchone()
+          old.execute("DELETE FROM sandbox_rules WHERE profile=? AND filter=?", (p, f))
+          c = old.execute("SELECT class FROM drivers WHERE kind='user client' LIMIT 1").fetchone()[0]
+          old.execute("DELETE FROM drivers WHERE class=?", (c,))
+          old.commit()
+          d = diff.diff("older.db", "surf.db")
+          got = {x["id"]: collections.Counter(i["kind"] for i in x["items"]) for x in d["categories"] if x["items"]}
+          print(got)
+          assert got["sandbox"]["profile"] >= 1 and got["kernel"]["driver"] == 1, got
+          EOF
+          python -m machawkeye diff older.db surf.db --category kernel | tail -3
+      - name: What a web page or a remote sender can reach (counts only)
+        if: runner.os == 'macOS'
+        run: |
+          python -m machawkeye scan /System/Library /System/Applications /System/Cryptexes/OS/System/Library/Frameworks /usr -o front.db -q -j 3
+          python - <<'EOF'
+          import collections
+          from machawkeye import db, exposure
+          con = db.connect("front.db")
+          s = exposure.build(con)
+          b, k, n = s["browser"], s["kernel"], s["network"]
+          print("notes:", s["notes"])
+          print("browser:", {w: (c["own"], c["all"]) for w, c in b["processes"].items()}, "services", len(b["items"]),
+                "with a known program", sum(bool(r["program"]) for r in b["items"]), "root", sum(r["root"] for r in b["items"]),
+                "MIG", sum(r["mig"] for r in b["items"]), "denied", sum(any(h["denied"] for h in r["from"].values()) for r in b["items"]))
+          print("page process:", [(bool(r["from"][exposure.PAGE]["cond"]), r["from"][exposure.PAGE]["imported"])
+                                  for r in b["items"] if exposure.PAGE in r["from"]][:40])
+          print("kernel:", k["classes"], "classes,", k["opened"], "named; rows", len(k["items"]), "with a driver",
+                sum(bool(r["drivers"]) for r in k["items"]), collections.Counter(w for r in k["items"] for w in r["from"]))
+          print("network:", n["ways"], collections.Counter(tuple(r.get("rights", ())) for r in n["items"] if r.get("rights")),
+                "known programs", sum(r["known"] for r in n["items"]), "of", len(n["items"]))
+          print("rights:", [tuple(r) for r in con.execute("SELECT key, COUNT(*) FROM entitlements WHERE key LIKE "
+                "'com.apple.private.ids.%' OR key LIKE 'com.apple.private.aps%' GROUP BY 1 ORDER BY 2 DESC LIMIT 25")])
+          points = collections.Counter(__import__("json").loads(r[0]).get("extension_point") for r in con.execute("SELECT details FROM bundles"))
+          print("extension points:", [p for p in points.most_common(400) if p[0] and ("quicklook" in p[0].lower() or "spotlight" in p[0].lower())])
+          assert exposure.PAGE in b["processes"] and "GPU process" in b["processes"] and "network process" in b["processes"], b["processes"]
+          assert k["opened"] > 5 and {"no click", "open port", "one click"} <= set(n["ways"]), n["ways"]
+          EOF
+          python -m machawkeye surface -d front.db > /dev/null
       - name: Global exec watch (system processes are visible to ES on hosted runners)
         if: runner.os == 'macOS'
         continue-on-error: true

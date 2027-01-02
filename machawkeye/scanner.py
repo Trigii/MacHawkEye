@@ -12,7 +12,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from . import __version__, db, macho, patterns, pkgscan, rules, system
+from . import __version__, db, macho, patterns, pkgscan, rules, surface, system
 from .analyzer import analyze_file
 from .bundles import bundle_info, enclosing_bundle
 
@@ -60,6 +60,7 @@ HOME_EXCLUDES = ["Library/CloudStorage", "Library/Mobile Documents", "Library/Ca
 SYSTEM_ROOTS = ["/Applications", "/System/Applications", "/System/Library", "/System/Cryptexes", "/Library", "/usr",
                 "/bin", "/sbin", "/opt", "/private/etc", "/private/var/db/com.apple.xpc.roleaccountd.staging"]
 CRYPTEXES = ("/System/Cryptexes/App", "/System/Cryptexes/OS")
+DRIVER_DIR_RE = re.compile(r"\.(kext|dext)(/Contents)?$")
 SF_DATALESS = 0x40000000   # macOS: file content lives in the cloud (reading it triggers a download)
 
 
@@ -125,7 +126,8 @@ class Progress:
 def discover(roots: Iterable[str], excludes: Iterable[str], types: Set[int],
              progress: Optional[Progress] = None, limit: Optional[int] = None,
              exclude_names: Iterable[str] = DEFAULT_EXCLUDE_NAMES, stats: Optional[Dict[str, int]] = None):
-    """Yield ("macho", path, filetype) and ("script", path, interpreter).
+    """Yield ("macho", path, filetype), ("script", path, interpreter), ("profile", path, "") for sandbox profiles
+    and ("driver", path, "") for the Info.plist of kernel extensions and drivers.
 
     Iterative os.scandir walk (one stat per entry), no symlink following, prunes
     excluded paths/names and never opens cloud-only (dataless) files.
@@ -169,6 +171,10 @@ def discover(roots: Iterable[str], excludes: Iterable[str], types: Set[int],
                                           % (st_["files"], st_["dirs"], st_["candidates"], d))
                         fst = e.stat(follow_symlinks=False)
                     except OSError:
+                        continue
+                    if e.name.endswith(".sb") or (e.name == "Info.plist" and DRIVER_DIR_RE.search(d)):
+                        if not getattr(fst, "st_flags", 0) & SF_DATALESS:
+                            yield ("profile" if e.name.endswith(".sb") else "driver", e.path, "")
                         continue
                     if fst.st_size < 64:
                         continue
@@ -216,6 +222,8 @@ def collect_context(opts: ScanOptions, progress: Progress) -> system.SystemConte
     if opts.processes and live:
         ctx.processes = system.running_processes()
         progress.log("running processes: %d unique executables" % len(ctx.processes))
+        by_pid = {p["pid"]: path for path, ps in ctx.processes.items() for p in ps}
+        ctx.listeners = surface.parse_netstat(system.run(["netstat", "-anv"]), by_pid) if system.IS_MACOS else set()
     dbs = [(p, "custom") for p in opts.tcc_dbs] or system.default_tcc_dbs(opts.sysroot)
     ctx.tcc_rows = system.read_tcc(dbs, ctx.warnings, ctx.tcc_unread)
     ctx.tcc = system.tcc_granted(ctx.tcc_rows)
@@ -316,14 +324,17 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
         excludes += home_excludes(opts.sysroot)
     targets: Dict[str, int] = {}
     scripts: Dict[str, str] = {}
+    surface_files: Dict[str, List[str]] = {"profile": [], "driver": []}
     dstats: Dict[str, int] = {}
     progress.start("2/4 discovery", "walking %s (skipping caches, cloud storage, venvs, node_modules...)"
                    % ", ".join(opts.roots[:6]) + (" +%d more" % (len(opts.roots) - 6) if len(opts.roots) > 6 else ""))
     for kind, p, extra in discover(opts.roots, excludes, types, progress, opts.limit, stats=dstats):
         if kind == "macho":
             targets[p] = extra
-        else:
+        elif kind == "script":
             scripts[p] = extra
+        else:
+            surface_files[kind].append(p)
     # always include privileged entry points, even outside the requested roots
     extra_paths = [j["program"] for j in ctx.launchd if j.get("program", "").startswith("/")]
     extra_paths += list(ctx.processes.keys())
@@ -420,6 +431,14 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
             con.execute("INSERT INTO processes VALUES (?,?,?,?)", (pr["pid"], pr["user"], p, id_by_real.get(p)))
     con.executemany("INSERT INTO auth_rules VALUES (?,?,?,?)",
                     [(r["name"], r["class"], r["group"], r["comment"]) for r in ctx.auth_rules])
+    listeners = {("launchd", surface._short(os.path.realpath(j["program"]) if j["program"] and opts.sysroot == "/" else j["program"],
+                                            opts.sysroot) or j["label"]) + x
+                 for j in ctx.launchd for x in surface.job_listeners(j)}
+    listeners |= {("seen open",) + x for x in ctx.listeners}
+    surface_counts = surface.store(con, surface.read_profiles(surface_files["profile"], opts.sysroot),
+                                   surface.read_drivers(surface_files["driver"], opts.sysroot), listeners)
+    progress.log("surface: %(profiles)d sandbox profiles (%(rules)d rules), %(drivers)d driver classes, "
+                 "%(listeners)d network listeners" % surface_counts)
     referenced = {a for j in ctx.launchd for a in j["program_args"] if a.startswith("/")}
     for p in set(scripts) | {r for r in referenced if r in scripts or r.endswith((".sh", ".py", ".pl", ".rb"))}:
         if not os.path.isfile(p):
@@ -454,7 +473,8 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
             "principal_uid": ctx.principal.uid, "ran_as_uid": os.getuid(), "os": ctx.os,
             "warnings": ctx.warnings, "binaries": len([r for r in results if "filetype" in r]),
             "findings": counts, "launchd_jobs": len(ctx.launchd), "tcc_rows": len(ctx.tcc_rows),
-            "include_libraries": opts.include_libraries, "sysroot": opts.sysroot}
+            "include_libraries": opts.include_libraries, "sysroot": opts.sysroot,
+            "surface": surface_counts, "live": offline is False and opts.processes}
     for k, v in meta.items():
         db.set_meta(con, k, v)
     con.commit()

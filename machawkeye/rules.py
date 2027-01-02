@@ -822,6 +822,7 @@ GRAPH_RULES = [
 
 SCRIPT_RULES = [
     ("SCRIPT-ROOT-UNSAFE", "Script run by a root launchd job uses paths the attacker controls"),
+    ("SANDBOX-MACH-REACH", "Service a sandboxed app can call, without a visible client check (`machawkeye reach`)"),
 ]
 
 

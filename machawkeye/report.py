@@ -5,7 +5,7 @@ import html
 import json
 from typing import Any, Dict, List, Optional
 
-from . import views
+from . import bounty, views
 from .rules import SEVERITY_ORDER
 
 
@@ -69,7 +69,9 @@ def markdown(con, min_severity: str = "low", db_path: Optional[str] = None) -> s
 def finding_md(f: Dict[str, Any], heading: str = "###") -> List[str]:
     out = ["%s [%s] %s" % (heading, f["severity"].upper(), f["title"]), "",
            "- **Binary:** `%s`" % f["path"], "- **Rule:** `%s` (%s)" % (f["rule"], f["category"]),
-           "- **Bounty bucket:** %s" % f.get("bounty", ""), "", f["detail"], ""]
+           "- **Bounty bucket:** %s" % f.get("bounty", "")]
+    lab = bounty.label(f)
+    out += (["- **Reward:** %s" % lab["reward"]] if lab else []) + ["", f["detail"], ""]
     if f.get("hint"):
         out += ["**How to verify**", "", "```", f["hint"], "```", ""]
     if f.get("evidence"):
@@ -107,7 +109,8 @@ def bounty_draft(con, finding_id: int) -> str:
         "- Tested on: %s" % _os_line(meta), "",
         "## Impact", "",
         "An attacker running as an unprivileged user gains: %s." % (b.get("privileged_reasons") or "TBD"), "",
-        "Suggested program bucket: %s (https://security.apple.com/bounty/categories)" % f.get("bounty"), "",
+        "Suggested program bucket: %s (https://security.apple.com/bounty/categories)" % f.get("bounty"), ""]
+        + bounty.evidence_md(f) + ["",
         "## Verification", ""] + ver_lines + ["",
         "## Steps to reproduce", "", "```", f.get("hint") or "TBD", "```", "",
         "## Relevant entitlements", "", "```json", ents, "```", "",

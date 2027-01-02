@@ -25,8 +25,9 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 import fakesys  # noqa: E402
 import machobuilder as mb  # noqa: E402
-from machawkeye import (cli, codescan, correlate, db, diff, fstrace, macho, patterns, pkgscan, precedents,  # noqa: E402
-                        queries, report, rules, system, verify, views)
+from machawkeye import (bounty, cli, codescan, correlate, db, diff, exposure, flags, fstrace, gkbench, knowledge,  # noqa: E402
+                        macho, patterns, pkgscan, precedents,
+                        queries, reach, report, rules, surface, system, verify, views)
 from machawkeye.scanner import ScanOptions, scan  # noqa: E402
 from machawkeye.server import make_server  # noqa: E402
 
@@ -216,18 +217,70 @@ class EndToEndTest(unittest.TestCase):
         self.assertNotIn("error:", out)
         self.assertEqual(self.con.execute("SELECT status FROM findings WHERE id=1").fetchone()[0], "investigating")
 
+    def test_surface(self):
+        s = exposure.build(self.con)
+        self.assertEqual(s["notes"], ["not a scan of a running Mac: only the ports that launchd opens are known"])
+        web = {r["name"]: r for r in s["browser"]["items"]}
+        self.assertEqual(set(web), {"com.apple.web1", "com.apple.system_installd"})
+        self.assertEqual({w: h["denied"] for w, h in web["com.apple.web1"]["from"].items()},
+                         {"web page process": False, "GPU process": True})
+        inst = web["com.apple.system_installd"]
+        self.assertEqual((inst["program"], inst["root"]), ("/usr/libexec/system_installd", True))
+        self.assertIn("macro service", inst["from"]["GPU process"]["cond"])
+        drv = {r["class"]: r for r in s["kernel"]["items"]}
+        self.assertEqual(set(drv), {"OldDriver", "OldUserClient"})
+        self.assertEqual(drv["OldUserClient"]["drivers"], ["/System/Library/Extensions/Fake.kext"])
+        self.assertTrue(drv["OldUserClient"]["from"]["GPU process"]["cond"].startswith("only together with"))
+        self.assertEqual((s["kernel"]["classes"], s["kernel"]["opened"]), (1, 1))
+        net = {(os.path.basename(r["program"]), r["way"]): r for r in s["network"]["items"]}
+        self.assertEqual(s["network"]["items"][0]["program"], "/usr/libexec/messagesd")
+        self.assertIn("phone number", net["messagesd", "no click"]["text"])
+        self.assertEqual(net["Preview", "no click"]["types"], ["com.x.doc"])
+        self.assertTrue(net["Preview", "no click"]["sandbox"])
+        self.assertEqual(net["Viewer", "one click"]["schemes"], ["view"])
+        self.assertEqual((net["tccdeputyd", "open port"]["root"], net["tccdeputyd", "open port"]["known"]), (True, True))
+        self.assertFalse(net["Chat", "one click"]["apple"])
+        # what macOS said about the running programs, and ports seen open, win over the files
+        copy = os.path.join(self.tmp, "surface_copy.db")
+        shutil.copy(self.db, copy)
+        c = db.connect(copy)
+        path = c.execute("SELECT path FROM binaries WHERE path LIKE '%/messagesd'").fetchone()[0]
+        db.set_meta(c, "live", True)
+        db.set_meta(c, "sandboxed", {path: True})
+        c.execute("INSERT INTO listeners VALUES ('launchd', '/usr/libexec/tccdeputyd', 'tcp', 'ssh', 'network')")
+        c.execute("INSERT INTO listeners VALUES ('seen open', '/sbin/launchd', 'tcp', '22', 'network')")
+        c.commit()
+        net = exposure.build(c)["network"]["items"]
+        self.assertEqual([r["sandbox"] for r in net if r["program"].endswith("messagesd")], ["runs in a sandbox"])
+        self.assertEqual({(r["program"], tuple(r["ports"]), r["seen"]) for r in net if r["way"] == "open port"},
+                         {("/usr/libexec/tccdeputyd", ("tcp 22",), True), ("/usr/libexec/tccdeputyd", ("tcp 631",), False)})
+        progs = exposure.Programs(c, {}, ["/p/messagesd.sb"])
+        self.assertTrue(progs.sandboxed("/usr/libexec/messagesd", {}))
+        progs.live = {"/real/x": False}
+        self.assertIs(progs.sandboxed("/link/x", {"realpath": "/real/x"}), False)
+        self.assertIsNone(progs.sandboxed("/usr/libexec/other", {"identifier": "com.x"}))
+        c.close()
+        for argv, yes, no in ((["surface"], "Kernel: driver classes", "error"),
+                              (["surface", "network", "--all"], "messagesd", "Kernel: driver")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(argv + ["-d", self.db]), 0)
+            self.assertIn(yes, buf.getvalue())
+            self.assertNotIn(no, buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.main(["surface", "kernel", "--json", "-d", self.db])
+        self.assertEqual(set(json.loads(buf.getvalue())), {"notes", "kernel"})
+
     def test_diff(self):
         root2 = os.path.join(self.tmp, "fs2")
         os.makedirs(root2)
         fakesys.build(root2, variant=2)
         db2 = os.path.join(self.tmp, "scan2.db")
         scan(ScanOptions(roots=["/"], sysroot=root2, output=db2, as_uid=fakesys.ATTACKER_UID, jobs=1, quiet=True))
-        # paths differ by sysroot prefix: compare root-relative by rewriting old paths
-        tmpdb = os.path.join(self.tmp, "scan1_rebased.db")
+        tmpdb = os.path.join(self.tmp, "scan1_copy.db")
         shutil.copy(self.db, tmpdb)
         c = db.connect(tmpdb)
-        for t in ("binaries", "findings"):
-            c.execute("UPDATE %s SET path=replace(path, ?, ?)" % t, (self.root, root2))
         c.execute("UPDATE binaries SET run_as_root=1, is_running=1 WHERE path LIKE '%/Box'")
         c.commit()
         c.close()
@@ -236,6 +289,99 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(changed and "com.apple.private.tcc.manager" in changed[0]["added"])
         self.assertEqual(changed[0]["weight"], 95)
         self.assertEqual([(os.path.basename(x["path"]), x["root_in"]) for x in d["running_changes"]], [("Box", "old")])
+        self.assertFalse(d["added_binaries"] or d["removed_binaries"], "the two copies sit in different folders")
+        cats = {x["id"]: x["items"] for x in d["categories"]}
+
+        def text(cat, kind):
+            return "\n".join(x["text"] for x in cats[cat] if x["kind"] == kind)
+        self.assertIn("application.sb: now has allow mach-lookup com.apple.tccdeputyd.xpc (root, /usr/libexec/tccdeputyd)",
+                      text("sandbox", "profile"))
+        self.assertRegex(text("sandbox", "profile"), r"common.sb: no longer has allow file-write\* .*possible silent fix")
+        self.assertIn("com.apple.web2", text("browser", "profile"))
+        self.assertNotIn("com.apple.web1", text("browser", "profile"))
+        self.assertIn("NewUserClient", text("kernel", "profile"))
+        self.assertIn("new user client class NewUserClient in /System/Library/Extensions/Fake.kext (sandboxed apps may",
+                      text("kernel", "driver"))
+        self.assertNotIn("OldDriver", text("kernel", "driver"))
+        self.assertIn("/usr/libexec/tccdeputyd waits on tcp port 5900, network", text("network", "listener"))
+        self.assertNotIn("631", text("network", "listener"))
+        self.assertIn("view-remote", text("network", "url scheme"))
+        self.assertTrue(any(x["entitlement"] == "com.apple.private.tcc.manager" for x in cats["third_party"]
+                            if x["kind"] == "entitlement"))
+        self.assertFalse(d["notes"])
+        self.assertFalse([x for c in diff.diff(db2, db2)["categories"] for x in c["items"]])
+        for argv, yes, no in ((["diff", tmpdb, db2], "Everything that changed", "--category sandbox"),
+                              (["diff", tmpdb, db2, "--category", "kernel"], "NewUserClient", "Everything")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli.main(argv), 0)
+            self.assertIn(yes, buf.getvalue())
+            self.assertNotIn(no, buf.getvalue())
+        # a scan of an older version: say so, and do not call everything new
+        c = db.connect(tmpdb)
+        c.execute("DELETE FROM scan_meta WHERE key='surface'")
+        for t in ("sandbox_rules", "drivers", "listeners"):
+            c.execute("DROP TABLE " + t)
+        db.set_meta(c, "roots", ["/usr"])
+        c.commit()
+        c.close()
+        c = db.connect(db2)
+        db.set_meta(c, "os", {"version": "26.2", "build": "25X2a"})
+        c.commit()
+        c.close()
+        d = diff.diff(tmpdb, db2)
+        self.assertFalse([x for c in d["categories"] for x in c["items"] if x["kind"] in ("profile", "driver", "listener")])
+        self.assertEqual([n[:28] for n in d["notes"]], ["the two scans did not cover ", "the older scan was made by a",
+                                                        "the newer scan is a beta: Ap"])
+
+
+class SurfaceTest(unittest.TestCase):
+    def rules(self, text):
+        return surface.profile_rules(surface.parse_sexp(text))
+
+    def test_profile_rules(self):
+        self.assertEqual(self.rules('(allow mach-lookup file-read* (literal "/a" "/b") (with no-log))'),
+                         {("allow", op, '(literal "/%s")' % x, "") for op in ("mach-lookup", "file-read*") for x in "ab"})
+        self.assertEqual(self.rules('(deny default) #| (allow x) |# (allow process-exec* (with no-sandbox))'),
+                         {("deny", "default", "", ""), ("allow", "process-exec*", "", "(with no-sandbox)")})
+        self.assertEqual(self.rules('(if (param "X") (allow a) (begin (allow b)))(unless t (allow c))'),
+                         {("allow", "a", "", '(param "X")'), ("allow", "b", "", '(not (param "X"))'),
+                          ("allow", "c", "", "(not t)")})
+        self.assertEqual(self.rules('(define (r p) (allow file-read* (subpath p)))(r "/usr")(import "x.sb")'),
+                         {("allow", "file-read*", "(subpath p)", "in macro r"), ("call", "r", '"/usr"', ""),
+                          ("import", "", "x.sb", "")})
+        # brackets, quotes and semicolons inside strings are text
+        self.assertEqual(self.rules('(allow file-read* (regex #"^/a;(b|c)\\"$"))'),
+                         {("allow", "file-read*", '(regex #"^/a;(b|c)\\"$")', "")})
+        got = self.rules('(allow mach-lookup (global-name "s") (apply-message-filter (deny mach-message-send)))')
+        self.assertIn(("allow", "mach-lookup", '(global-name "s")', ""), got)
+        self.assertIn(("deny", "mach-message-send", "", 'messages to (global-name "s")'), got)
+        self.assertEqual(self.rules(")))((allow a"), {("allow", "a", "", "")})
+
+    def test_closure(self):
+        imports = {"/p/application.sb": {"common.sb"}, "/p/common.sb": {"/p/system.sb"}, "/p/system.sb": {"common.sb"},
+                   "/p/other.sb": {"system.sb"}}
+        self.assertEqual(surface.closure(imports, "/p/application.sb"), set(imports) - {"/p/other.sb"})
+        self.assertEqual(surface.closure(imports, None), set())
+
+    def test_listeners(self):
+        self.assertEqual(surface.job_listeners({"socket_defs": {
+            "a": {"SockServiceName": "ssh"}, "b": [{"SockServiceName": 53, "SockType": "dgram"}],
+            "c": {"SockPathName": "/x", "SockServiceName": "1"}, "d": {"SockServiceName": "2", "SockNodeName": "127.0.0.1"},
+            "e": {"SockServiceName": "3", "SockPassive": False}}}),
+            [("tcp", "2", "this Mac only"), ("tcp", "ssh", "network"), ("udp", "53", "network")])
+        text = """Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)      rxbytes      txbytes  rhiwat  shiwat    process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs
+tcp4       0      0  *.7000                 *.*                    LISTEN             0            0  131072  131072 ControlCenter:612  00180 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+tcp46      0      0  *.50123                *.*                    LISTEN             0            0  131072  131072      rapportd:500  00180 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+tcp4       0      0  127.0.0.1.631          *.*                    LISTEN             0            0  131072  131072  My App Helper:77  00180 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+tcp4       0      0  10.0.0.2.52000         1.2.3.4.443            ESTABLISHED      100          100  131072  131072  My App Helper:77  00182 00000006 0000000000000a1f 00000000 00000900      1      0 000000
+udp4       0      0  *.5353                 *.*                                       0            0  786896    9216 mDNSResponder:400  00100 00000000 0000000000000a1f 00000000 00000800      1      0 000000
+udp4       0      0  *.*                    *.*                                       0            0  786896    9216       x:401  00100 00000000 0000000000000a1f 00000000 00000800      1      0 000000
+"""
+        self.assertEqual(surface.parse_netstat(text, {612: "/System/CC", 400: "/usr/sbin/mDNSResponder"}), {
+            ("/System/CC", "tcp", "7000", "network"), ("rapportd", "tcp", "dynamic", "network"),
+            ("My App Helper", "tcp", "631", "this Mac only"), ("/usr/sbin/mDNSResponder", "udp", "5353", "network")})
 
 
 class ServerTest(unittest.TestCase):
@@ -1995,6 +2141,236 @@ class PkgScanTest(unittest.TestCase):
             self.assertEqual(cli.main(["pkg", self.tmp]), 0)
         self.assertIn("2 package(s), 2 script(s), 2 issue(s)", out.getvalue())
         self.assertEqual(out.getvalue().count("cp a /tmp/fixed"), 1)  # repeated script shown once
+
+
+class TargetFlagTest(unittest.TestCase):
+    CLEAN = {"user": "default", "system": "default"}
+
+    def test_parse(self):
+        self.assertEqual(flags.parse_tcc_flag("User: default\nSystem: modified\n"),
+                         {"user": "default", "system": "modified"})
+        self.assertEqual(flags.parse_tcc_flag("tccutil: Usage: tccutil reset SERVICE"), {})
+
+    def test_only_an_unexplained_change_is_proof(self):
+        user, system_db = dict(self.CLEAN, user="modified"), dict(self.CLEAN, system="modified")
+        self.assertEqual(flags.judge(self.CLEAN, user, False, True)["proven"], ["user"])
+        self.assertEqual(flags.judge(self.CLEAN, user, True, True)["proven"], [])    # the terminal could already do it
+        self.assertEqual(flags.judge(self.CLEAN, system_db, True, True)["proven"], ["system"])  # SIP protects this one
+        self.assertEqual(flags.judge(self.CLEAN, system_db, False, False)["proven"], [])
+        self.assertEqual(flags.judge(user, user, False, True)["proven"], [])         # it was modified before the test
+        self.assertEqual(flags.judge(self.CLEAN, self.CLEAN, False, True)["proven"], [])
+
+    def test_poc_runs_between_two_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            mark = os.path.join(d, "done")
+            check = lambda: dict(self.CLEAN, system="modified") if os.path.exists(mark) else dict(self.CLEAN)  # noqa: E731
+            with mock.patch.object(flags, "has_full_disk_access", return_value=False), \
+                    mock.patch.object(flags, "sip_enabled", return_value=True):
+                res = flags.run_poc("touch '%s'; echo hello" % mark, check=check)
+                self.assertEqual((res["proven"], res["exit"], res["output"]), (["system"], 0, "hello\n"))
+                res = flags.run_poc("true", settle=0, check=lambda: dict(self.CLEAN))
+                self.assertEqual(res["proven"], [])
+                # without the flag nothing is run
+                self.assertFalse(flags.run_poc("touch '%s2'" % mark, check=dict)["ran"])
+                self.assertFalse(os.path.exists(mark + "2"))
+
+    def test_crash_report(self):
+        value, address = 0x1122334455667788, 0x0000AABBCCDDEEF0
+        t = {"value": value, "address": address}
+
+        def crash(x3=0, far=0, pc=0x1000):
+            state = {"x": [{"value": 0}] * 3 + [{"value": x3}], "pc": {"value": pc}, "far": {"value": far},
+                     "flavor": "ARM_THREAD_STATE64"}
+            body = {"procPath": "/usr/libexec/x", "faultingThread": 1, "threads": [{}, {"threadState": state}]}
+            with tempfile.NamedTemporaryFile("w", suffix=".ips", delete=False) as fh:
+                fh.write('{"app_name":"x"}\n' + json.dumps(body, indent=1))
+            self.addCleanup(os.unlink, fh.name)
+            return flags.crash_level(flags.read_crash(fh.name)["registers"], t)["level"]
+        self.assertEqual(crash(), "none")
+        self.assertEqual(crash(x3=value), "register")
+        self.assertEqual(crash(x3=value & 0xFFFFFFFFFFFF), "partial")
+        self.assertEqual(crash(x3=value & 0xFFFFFFFF), "none")
+        self.assertEqual(crash(far=address), "access")
+        self.assertEqual(crash(far=value), "none")
+        self.assertEqual(crash(pc=address), "code")
+
+    def test_every_bucket_has_a_reward(self):
+        self.assertEqual(set(bounty.REWARDS), set(knowledge.BOUNTY))
+        self.assertIn("$5,000", bounty.label({"bounty": knowledge.BOUNTY["tcc"]})["reward"])
+        self.assertIsNone(bounty.label({"bounty": ""}))
+
+
+class GatekeeperBenchTest(unittest.TestCase):
+    """The logic with a fake unarchiver and fake marks; CI on macOS runs the real thing."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dir = os.path.join(self.tmp, "bench")
+        self.cases = ["zip", "zip-in-zip", "zip-no-folders", "zip-link", "zip-no-plist", "tar-gz-in-zip"]
+        self.manifest = gkbench.build(self.dir, self.cases)
+        self.marked = set()
+
+    def marks(self, path):
+        return [gkbench.QUARANTINE] if path in self.marked else []
+
+    def opener(self, keep):
+        def fn(path, timeout=0):
+            folder = os.path.dirname(path)
+            before = set(gkbench._tree(folder))
+            shutil.unpack_archive(path, folder)
+            if keep and path in self.marked:
+                self.marked |= {os.path.join(folder, r) for r in set(gkbench._tree(folder)) - before if keep(r)}
+            return {"folder": folder, "volume": False}
+        return fn
+
+    def run_bench(self, keep, launcher=None):
+        self.marked.clear()
+        with mock.patch.object(gkbench, "open_like_user", self.opener(keep)):
+            res = gkbench.run(self.dir, bool(launcher), marker_fn=self.marked.add, marks=self.marks, launcher=launcher)
+        return res, {r["case"]: r["verdict"] for r in res["results"]}
+
+    def test_marks(self):
+        res, got = self.run_bench(lambda rel: True)
+        self.assertTrue(res["controls"]["marks_ok"])
+        self.assertEqual(got, {c: "ok" for c in self.cases})
+        res2, got = self.run_bench(lambda rel: not rel.endswith("MHE-zip.app"))
+        self.assertEqual(got, dict({c: "ok" for c in self.cases}, zip="lead"))
+        self.assertEqual(gkbench.compare(res, res2), ["zip: kept/ok -> partial/lead"])
+        # the inner archive loses the mark, and so does what comes out of it
+        _, got = self.run_bench(lambda rel: not rel.endswith((".zip", ".gz")))
+        self.assertEqual(sorted(c for c, v in got.items() if v == "lead"), ["tar-gz-in-zip", "zip-in-zip"])
+
+    def test_launch_needs_working_controls(self):
+        good = lambda app, marker: app not in self.marked  # noqa: E731
+        res, got = self.run_bench(lambda rel: True, good)
+        self.assertEqual(set(got.values()), {"ok"})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.print_bench(res)
+        self.assertIn("controls passed", out.getvalue())
+        _, got = self.run_bench(None, good)
+        self.assertEqual(set(got.values()), {"bypass"})
+        for broken in (lambda app, marker: True, lambda app, marker: False):  # Gatekeeper off, or no app can start
+            res, got = self.run_bench(lambda rel: True, broken)
+            self.assertEqual(set(got.values()), {"invalid"})
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cli.print_bench(res)
+            self.assertNotIn("controls passed", out.getvalue())
+
+    def test_launches_stop_working_halfway(self):
+        opened = []
+
+        def launcher(app, marker):
+            opened.append(app)
+            return app not in self.marked and len(opened) < 3
+        _, got = self.run_bench(lambda rel: True, launcher)
+        self.assertEqual(set(got.values()), {"invalid"})
+
+    def test_app_only_writes_its_marker(self):
+        marker = os.path.join(self.tmp, "it's a marker")
+        app = gkbench.make_app(self.tmp, "x", marker)
+        subprocess.run([os.path.join(app, "Contents", "MacOS", "run")], check=True)
+        self.assertTrue(os.path.exists(marker))
+
+    def test_build_never_empties_a_foreign_folder(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        open(os.path.join(other, "keep"), "w").close()
+        with self.assertRaises(ValueError):
+            gkbench.build(other)
+        self.assertEqual(os.listdir(other), ["keep"])
+        gkbench.build(self.dir, ["zip"])  # its own folder is rebuilt
+        self.assertEqual(list(gkbench.load(self.dir)["cases"]), ["zip"])
+
+    def test_handler_command(self):
+        res = gkbench.run(self.dir, handler="unzip -q {in} -d {out}" if shutil.which("unzip") else
+                          "python3 -m zipfile -e {in} {out}", cases=["zip"], marker_fn=self.marked.add, marks=self.marks)
+        self.assertEqual([r["verdict"] for r in res["results"]], ["lead"])
+
+
+class SandboxReachTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.con = db.init(os.path.join(self.tmp, "x.db"))
+        self.addCleanup(self.con.close)
+
+    def serve(self, name, disabled=0, **facts):
+        f = dict({"path": "/usr/libexec/" + name, "is_apple": True, "run_as_root": True, "entitlements": {},
+                  "imports": {"xpc_server": ["_xpc_main"]}, "xpc_selectors": ["copyItemAtPath:withReply:"]}, **facts)
+        bid = db.insert_binary(self.con, f, [])
+        job = self.con.execute("INSERT INTO launchd_jobs(label, program, disabled) VALUES (?,?,?)",
+                               (name, f["path"], disabled)).lastrowid
+        self.con.execute("INSERT INTO mach_services VALUES (?,?,?,?,?)", ("com.x." + name, job, bid, "daemon", "root"))
+
+    def test_answers_are_checked(self):
+        text = "p\t10\t%d\nn\tcom.a\t0\nn\tcom.b\t1\nn\tcom.c\t-1\nn\t" + reach.NOBODY + "\t%d\n"
+        self.assertEqual(reach.allowed(reach.parse(text % (1, 1)), "x"), ["com.a"])
+        for bad in ((0, 1), (1, 0), (-1, 1)):  # no sandbox, a sandbox that allows everything, an error
+            with self.assertRaises(reach.ReachError):
+                reach.allowed(reach.parse(text % bad), "x")
+
+    def test_rank_and_store(self):
+        self.serve("open")
+        self.serve("checked", imports={"xpc_server": ["_xpc_main"],
+                                       "client_entitlement": ["_xpc_connection_copy_entitlement_value"]})
+        self.serve("asks", imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]})
+        self.serve("nopath", xpc_selectors=["statusWithReply:"])
+        self.serve("boxed", run_as_root=False)
+        self.serve("off", disabled=1)
+        self.serve("unreachable")
+        names = ["com.x." + n for n in ("open", "checked", "asks", "nopath", "boxed", "off")]
+        got = {reach.BASE: names[1:], reach.PUBLIC: names}
+        ranked = reach.rank(self.con, got, {"/usr/libexec/boxed": True})
+        sev = {os.path.basename(p["path"]): p["severity"] for p in ranked["programs"]}
+        self.assertEqual(sev, {"open": "medium", "checked": "low", "asks": "low", "nopath": "info", "boxed": "info",
+                               "off": "low"})
+        self.assertEqual(ranked["programs"][0]["services"], {"com.x.open": reach.PUBLIC})
+        self.assertEqual(reach.store(self.con, got, ranked), 1)
+        self.con.execute("UPDATE findings SET status='false-positive', notes='read'")
+        self.assertEqual(reach.store(self.con, got, ranked), 1)  # replaced, and the triage survives
+        rows = [tuple(r) for r in self.con.execute("SELECT rule, path, status, notes FROM findings")]
+        self.assertEqual(rows, [(reach.RULE, "/usr/libexec/open", "false-positive", "read")])
+        # the answers for one process do not touch the findings
+        reach.store(self.con, {"pid 5": ["com.x.open"]}, reach.rank(self.con, {"pid 5": ["com.x.open"]}))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM findings").fetchone()[0], 1)
+
+    def test_inputs(self):
+        def inputs(**imports):
+            return reach.judge({"imports": imports, "run_as_root": True, "location_keys": ["url"]})["inputs"]
+        self.assertEqual(inputs(message_string=["x"]), [])  # only launchd events
+        self.assertEqual(len(inputs(message_string=["x"], own_listener=["_xpc_main"])), 1)
+        self.assertEqual(len(inputs(message_port=["_CFMessagePortCreateLocal"])), 1)
+
+    def test_names_that_only_look_right(self):
+        for name in ("_invalidateConnection", "_validateConnectionInterval:", "_predicateForEntitlementIdentifier:",
+                     "_validateConnectionLatency:", "_propertySettersForPassEntitlement"):
+            self.assertIsNone(macho.ENTITLEMENT_CHECK_RE.search(name), name)
+        for name in ("_validateConnection:", "valueForEntitlement:", "hasEntitlement:"):
+            self.assertIsNotNone(macho.ENTITLEMENT_CHECK_RE.search(name), name)
+        for name in (b"__Apple_FindProxyForURL", b"IsDirectory", b"_SECURITY_MESSAGES_PATH"):
+            self.assertIsNotNone(macho.NO_LOCATION_RE.fullmatch(name), name)
+        for name in (b"bundlePath", b"itemURL", b"PATH", b"BUNDLE_PATH"):
+            self.assertIsNone(macho.NO_LOCATION_RE.fullmatch(name), name)
+        for text in (b"Client is not properly entitled or asking for an icon", b"Missing entitlement!",
+                     b"requires the com.x.y entitlement"):
+            self.assertIsNotNone(macho.REFUSAL_RE.search(text), text)
+        self.assertIsNone(macho.REFUSAL_RE.search(b"missing file\0 entitlement"))
+
+    def test_a_check_may_cover_one_job_only(self):
+        self.serve("two", imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]})
+        self.serve("one", imports={"xpc_server": ["_xpc_main"], "sandbox_check": ["_sandbox_check"]})
+        self.con.execute("INSERT INTO launchd_jobs(label, program) VALUES ('two.agent', '/usr/libexec/two')")
+        got = reach.rank(self.con, {reach.BASE: ["com.x.one", "com.x.two"]})["programs"]
+        self.assertEqual([(p["path"], p["partial"]) for p in got],
+                         [("/usr/libexec/two", True), ("/usr/libexec/one", False)])
+
+    def test_a_running_server_without_a_sandbox_wins_over_the_file(self):
+        f = {"imports": {"self_sandbox": ["_sandbox_init"]}, "xpc_selectors": ["openURL:"], "run_as_root": True}
+        self.assertTrue(reach.judge(f)["sandbox"])
+        self.assertEqual(reach.judge(f, False)["sandbox"], "")
 
 
 class RulesUnitTest(unittest.TestCase):

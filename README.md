@@ -140,6 +140,7 @@ percentage, rate and ETA once the total is known.
 | `SANDBOX-EXCEPTIONS` | sandbox temporary exceptions (mach-lookup, files, raw SBPL) |
 | `PLATFORM-NO-LAUNCH-CONSTRAINTS` | very powerful Apple binary without launch constraints |
 | `XPC-SANDBOX-REACH` | XPC service inside a system framework that any sandboxed app can start (`ServiceType` Application), with no visible client check |
+| `SANDBOX-MACH-REACH` | service that macOS lets a sandboxed app call, takes locations or archives and shows no client check (from `machawkeye reach`) |
 | `XPC-PATH-CHECK` | privileged XPC server that identifies its client by the file at its path instead of the running process |
 | `XPC-WEAK-REQUIREMENT` | client requirement such as `anchor apple`, which any Apple-signed program meets |
 | `XPC-TOKEN-RACE` | the audit token of the connection may be read outside the message it belongs to |
@@ -333,6 +334,81 @@ machawkeye pkg ./packages -s high          # a whole folder; scripts shipped in 
 
 The certificate in the package is read but not verified, and compiled programs inside `Scripts` are only listed.
 
+## Target Flags: proof for a report
+
+Apple pays the TCC row for a changed `integrity_flag` in a TCC database, and `tccutil flag check` shows it. MacHawkEye
+runs your proof of concept between two checks:
+
+```bash
+machawkeye flag                                   # state of both flags, and whether this terminal could change them
+machawkeye flag --poc './my_poc'                  # proven / not proven
+machawkeye verify -d mac.db 42 --poc './my_poc'   # the same, stored with the finding and its report draft
+machawkeye flag --crash ~/Library/Logs/DiagnosticReports/some.ips   # is the commpage target of this boot in a register?
+```
+
+A change does not count when something else explains it: the terminal has Full Disk Access (user database), SIP is off, or
+the flag was already modified. The flags are never reset for you: `tccutil flag reset` does it.
+
+Findings with `-v`, reports and drafts also show the reward row of each finding and the evidence Apple asks for.
+
+## What a sandboxed app can reach
+
+`machawkeye reach` answers which system services an app in the App Sandbox may call, and which are worth reading:
+
+```bash
+machawkeye reach -d mac.db                 # after a scan, on the same Mac (needs the Command Line Tools)
+machawkeye reach -d mac.db --pid 1234      # the same for a running process, such as WebContent
+```
+
+It compiles a small app, signs it with the App Sandbox entitlement and asks macOS about each mach service of the scan, so
+conditions and deny rules of the profile are applied. A second copy has the entitlements any developer may add. Only the
+sandbox is asked: no service is looked up or started. The test app leaves an empty container named
+`com.example.mhe.sandbox-probe` in `~/Library/Containers`.
+
+Programs are ranked by what they hold (root, private rights, no sandbox), what they accept (locations, archives) and the
+signs of a client check. Those without a visible check become `SANDBOX-MACH-REACH` findings. XPC services inside
+frameworks do not need the profile's permission: see `XPC-SANDBOX-REACH`.
+
+## What a web page or a remote sender can reach
+
+`machawkeye surface` lists, from a scan, where an attack from outside meets the system. It is a reading and fuzzing list:
+it does not say that anything is wrong, and it stores no findings.
+
+```bash
+machawkeye surface -d mac.db               # the first 25 rows of each part
+machawkeye surface kernel -d mac.db --all  # one part, complete (also: browser, network; --json)
+```
+
+| Part | What it lists |
+| --- | --- |
+| `browser` | mach services that the WebKit profiles name (web page, GPU and network processes), the program behind each one, and whether it runs as root, has a sandbox or is a MIG server |
+| `kernel` | driver classes that the App Sandbox and WebKit profiles let a process open, and the driver that has them |
+| `network` | programs that receive messages or push notifications, preview or index files nobody opened, listen on a port, or open links and files with one click |
+
+Profiles are read as text, so the lists are upper bounds: a condition, an import or a later deny is shown next to the
+name. For a yes or no from macOS use `machawkeye reach`, with `--pid` for a running WebContent process. Classes that a
+driver sets in code are listed without a driver, because kernel code is not read. The number is an order for reading.
+
+## Gatekeeper test bench
+
+`machawkeye gkbench` packs a harmless app (it only writes a marker file) in zip, tar, Apple Archive, disk image and
+package files, including the shapes of past bugs: links, access lists, long paths, missing folder entries.
+
+```bash
+machawkeye gkbench build                  # test files in ~/mhe-gkbench
+machawkeye gkbench run -o 27.3.json       # mark them as Safari does, open them, read the marks of what comes out
+machawkeye gkbench run --launch           # also open the apps. VM only: dialogs appear, and press Done, never Open
+machawkeye gkbench run --compare 27.3.json                      # what changed after an update
+machawkeye gkbench run --handler './client {in} {out}'          # another program or service that extracts archives
+machawkeye gkbench serve                  # the real thing: download the files with Safari...
+machawkeye gkbench check ~/Downloads --launch                   # ...open them, then check them
+```
+
+`lead` means that a mark is missing, `bypass` that an app ran without approval. After each blocked app the bench closes the dialog
+by ending `CoreServicesUIAgent`, which macOS starts again. Two control apps, one without the mark and
+one with it, tell whether the answers can be trusted: when they fail, the results say `invalid`. The full reward needs a
+file that Safari downloaded, so repeat any lead with `serve` and `check`.
+
 ## Trigger discovery
 
 `machawkeye triggers <binary>` answers "how do I make it run?" without knowing the binary. It looks at:
@@ -394,6 +470,26 @@ machawkeye scan -o 26.2.db        # after the update / on the beta
 machawkeye diff 26.1.db 26.2.db   # new findings, entitlement changes ranked by value, new mach services & jobs
 ```
 
+The first part of the output sorts what is new by the row of Apple's bounty it could belong to, best leads first:
+
+```bash
+machawkeye diff 26.1.db 26.2.db --category sandbox   # one category, without a limit
+```
+
+| Category | What it compares |
+| --- | --- |
+| `gatekeeper`, `tcc`, `logic` | new findings, entitlements with a known value, new root services, protections gained or lost |
+| `sandbox` | rules of the App Sandbox profile and its imports, services an app may newly reach, own sandboxes of other programs |
+| `browser` | rules of the WebKit profiles |
+| `kernel` | driver and user-client classes, and which of them the App Sandbox profile names |
+| `network` | ports that launchd or a running program opens, link schemes and document types |
+| `third_party` | the same changes in software that Apple does not pay for |
+
+Profiles are read as text, not evaluated: a rule inside a condition is shown with its condition, and the number is an
+order for reading, not a severity. Run `machawkeye reach` on both scans to add what macOS really allows. A rule that got
+stricter is marked as a possible silent fix. Scans made before this version have no profiles, drivers or ports, and the
+output says so.
+
 The hardening section also lists programs that gained or lost a client check (entitlement, audit token, signature of
 the running client, own sandbox). A check that appears in an update is often a silent fix: look at older releases and at
 similar services that did not get it. Both scans must be made with this version or later.
@@ -416,7 +512,7 @@ machawkeye report -d mac.db --finding 42             # Apple Security Bounty sty
 
 SQLite, one file per scan. Tables: `binaries` (one row per binary + full JSON dossier in `facts`), `findings`,
 `entitlements`, `dylibs`, `imports`, `launchd_jobs`, `mach_services`, `bundles`, `tcc`, `processes`, `auth_rules`,
-`scripts`, `scan_meta`. A legacy-compatible **`executables` view** keeps old MacHawkEye queries (`privileged`,
+`scripts`, `sandbox_rules`, `drivers`, `listeners`, `scan_meta`. A legacy-compatible **`executables` view** keeps old MacHawkEye queries (`privileged`,
 `injectable`, `noLibVal`, `allowDyldEnv`, `isAppleBin`...) working.
 
 ## Extending

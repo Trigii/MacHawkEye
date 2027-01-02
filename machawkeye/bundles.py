@@ -117,6 +117,13 @@ def bundle_info(bundle: str) -> Dict[str, Any]:
     info["is_background_only"] = bool(pl.get("LSUIElement") or pl.get("LSBackgroundOnly"))
     info["services"] = [str(s.get("NSMessage", "")) for s in (pl.get("NSServices") or []) if isinstance(s, dict)]
     info["apple_script_enabled"] = bool(pl.get("NSAppleScriptEnabled")) or bool(pl.get("OSAScriptingDefinition"))
+    ext = pl.get("NSExtension") or pl.get("EXAppExtensionAttributes")
+    if isinstance(ext, dict):
+        info["extension_point"] = str(ext.get("NSExtensionPointIdentifier") or ext.get("EXExtensionPointIdentifier") or "")
+        attrs = ext.get("NSExtensionAttributes")
+        types = [v for k, v in attrs.items() if k in ("QLSupportedContentTypes", "CSSupportedContentTypes")
+                 and isinstance(v, list)] if isinstance(attrs, dict) else []
+        info["extension_types"] = sorted({str(x) for v in types for x in v})
     xs = pl.get("XPCService")
     if bundle.endswith(".xpc"):
         xs = xs if isinstance(xs, dict) else {}
