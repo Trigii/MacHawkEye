@@ -468,7 +468,7 @@ def cmd_reach(a) -> int:
     except reach.ReachError as exc:
         sys.exit(str(exc))
     ranked = reach.rank(con, res["reach"], res["sandboxed"])
-    saved = reach.store(con, res["reach"], ranked)
+    saved = reach.store(con, res["reach"], ranked, res["sandboxed"])
     for p in ranked["programs"]:
         del p["facts"]
     if a.json:
@@ -505,7 +505,7 @@ def cmd_reach(a) -> int:
 
 def _how(h: Dict[str, Any]) -> str:
     parts = (["denied elsewhere in the profile"] if h["denied"] else []) + (["imported profile"] if h["imported"] else []) \
-        + (["when " + h["cond"][:100]] if h["cond"] else [])
+        + (["when " + (h["cond"] if len(h["cond"]) < 240 else h["cond"][:240].rsplit(" ", 1)[0] + " ...")] if h["cond"] else [])
     return " [%s]" % "; ".join(parts) if parts else ""
 
 
@@ -517,7 +517,7 @@ def print_surface(s: Dict[str, Any], areas, limit: int = 25) -> None:
         return "; ".join(w + _how(h) for w, h in r["from"].items())
 
     def about(r):
-        return ", ".join((["root"] if r["root"] else []) + ["its own sandbox" if r["sandbox"] else "no sandbox seen"])
+        return ", ".join((["root" + (" and also as the user" if r.get("also_user") else "")] if r["root"] else []) + ["its own sandbox" if r["sandbox"] else "no sandbox seen"])
     for area in areas:
         d = s[area]
         rows = []
@@ -535,7 +535,8 @@ def print_surface(s: Dict[str, Any], areas, limit: int = 25) -> None:
             head = ["%d user-client classes in the driver files, %d of them named by these profiles" % (d["classes"], d["opened"])]
             for r in d["items"]:
                 where = ", ".join(r["drivers"][:3]) or "no driver file names it (it may be set in code)"
-                rows.append((r, "%s  %s%s" % (ui.bold(r["class"]), where, "" if r["apple"] else "  third party"),
+                rows.append((r, "%s (%s)  %s%s" % (ui.bold(r["class"]), "user client" if r["kind"] == "user-client-class"
+                                                 else "driver", where, "" if r["apple"] else "  third party"),
                              ["from: " + who(r)]))
         else:
             title = "Network: programs that handle what a remote sender provides"

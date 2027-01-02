@@ -431,7 +431,8 @@ def scan(opts: ScanOptions, on_progress: Optional[Callable[[str], None]] = None)
             con.execute("INSERT INTO processes VALUES (?,?,?,?)", (pr["pid"], pr["user"], p, id_by_real.get(p)))
     con.executemany("INSERT INTO auth_rules VALUES (?,?,?,?)",
                     [(r["name"], r["class"], r["group"], r["comment"]) for r in ctx.auth_rules])
-    listeners = {("launchd", surface._short(j["program"], opts.sysroot) or j["label"]) + x
+    listeners = {("launchd", surface._short(os.path.realpath(j["program"]) if j["program"] and opts.sysroot == "/" else j["program"],
+                                            opts.sysroot) or j["label"]) + x
                  for j in ctx.launchd for x in surface.job_listeners(j)}
     listeners |= {("seen open",) + x for x in ctx.listeners}
     surface_counts = surface.store(con, surface.read_profiles(surface_files["profile"], opts.sysroot),

@@ -245,10 +245,12 @@ def finding(p: Dict[str, Any]) -> Finding:
         rules._bounty(f, "sandbox"), [rules.REFERENCES["sandbox"], rules.REFERENCES["xpc"]])
 
 
-def store(con, reach: Dict[str, List[str]], ranked: Dict[str, Any]) -> int:
+def store(con, reach: Dict[str, List[str]], ranked: Dict[str, Any], sandboxed: Optional[Dict[str, bool]] = None) -> int:
     """Keep the answers and replace the findings of an earlier run. Returns how many findings there are."""
     con.executemany("DELETE FROM sandbox_reach WHERE who=?", [(w,) for w in reach])
     con.executemany("INSERT INTO sandbox_reach VALUES (?,?)", [(n, w) for w, names in reach.items() for n in names])
+    if sandboxed:
+        dbm.set_meta(con, "sandboxed", sandboxed)  # asked on the running processes: `surface` uses it
     n = 0
     if BASE in reach:
         old = {r[0]: (r[1], r[2]) for r in con.execute("SELECT path, status, notes FROM findings WHERE rule=?", (RULE,))}

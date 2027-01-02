@@ -240,6 +240,24 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(net["Viewer", "one click"]["schemes"], ["view"])
         self.assertEqual((net["tccdeputyd", "open port"]["root"], net["tccdeputyd", "open port"]["known"]), (True, True))
         self.assertFalse(net["Chat", "one click"]["apple"])
+        # what macOS said about the running programs, and ports seen open, win over the files
+        copy = os.path.join(self.tmp, "surface_copy.db")
+        shutil.copy(self.db, copy)
+        c = db.connect(copy)
+        path = c.execute("SELECT path FROM binaries WHERE path LIKE '%/messagesd'").fetchone()[0]
+        db.set_meta(c, "live", True)
+        db.set_meta(c, "sandboxed", {path: True})
+        c.execute("INSERT INTO listeners VALUES ('launchd', '/usr/libexec/tccdeputyd', 'tcp', 'ssh', 'network')")
+        c.execute("INSERT INTO listeners VALUES ('seen open', '/sbin/launchd', 'tcp', '22', 'network')")
+        c.commit()
+        net = exposure.build(c)["network"]["items"]
+        self.assertEqual([r["sandbox"] for r in net if r["program"].endswith("messagesd")], ["runs in a sandbox"])
+        self.assertEqual({(r["program"], tuple(r["ports"]), r["seen"]) for r in net if r["way"] == "open port"},
+                         {("/usr/libexec/tccdeputyd", ("tcp 22",), True), ("/usr/libexec/tccdeputyd", ("tcp 631",), False)})
+        progs = exposure.Programs(c, {}, ["/p/messagesd.sb"])
+        self.assertTrue(progs.sandboxed("/usr/libexec/messagesd", {}))
+        self.assertIsNone(progs.sandboxed("/usr/libexec/other", {"identifier": "com.x"}))
+        c.close()
         for argv, yes, no in ((["surface"], "Kernel: driver classes", "error"),
                               (["surface", "network", "--all"], "messagesd", "Kernel: driver")):
             buf = io.StringIO()

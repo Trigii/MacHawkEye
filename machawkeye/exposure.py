@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict, Iterable, List, Set, Tuple
+import socket
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import bounty, db, patterns, reach, surface
 
@@ -123,13 +124,79 @@ def _penalty(how: Dict[str, Any]) -> int:
 
 
 # --------------------------------------------------------------------------
+# Programs
+# --------------------------------------------------------------------------
+class Programs:
+    """Programs of the scan, found by the path that a job, a profile or a bundle gives."""
+
+    def __init__(self, con, meta: Dict[str, Any], profiles: Iterable[str]):
+        self.con, self.root = con, str(meta.get("sysroot") or "/").rstrip("/")
+        live = meta.get("sandboxed")
+        self.live: Dict[str, bool] = live if isinstance(live, dict) else {}
+        self.profiles = {os.path.basename(p)[:-3] for p in profiles if p.endswith(".sb")}
+        self.cache: Dict[str, Dict[str, Any]] = {}
+
+    def show(self, path: str) -> str:
+        return path[len(self.root):] if self.root and path.startswith(self.root + "/") else path
+
+    def sandboxed(self, path: str, f: Dict[str, Any]) -> Optional[bool]:
+        """What macOS said about the running process, or True when a profile has the program's name."""
+        if path in self.live:
+            return self.live[path]
+        names = {f.get("identifier") or "", os.path.basename(path)} - {""}
+        return True if names & self.profiles else None
+
+    def get(self, path: str) -> Dict[str, Any]:
+        """Path, rights, own sandbox and vendor of a program; empty when it is not in the scan."""
+        if path not in self.cache:
+            tries = [path] + [self.root + c + path for c in ("", "/System/Cryptexes/App", "/System/Cryptexes/OS")]
+            r = None
+            for column in ("path", "realpath"):
+                r = r or self.con.execute(
+                    "SELECT b.id, b.path, b.facts, b.is_apple, b.run_as_root, bu.details FROM binaries b LEFT JOIN "
+                    "bundles bu ON bu.path=b.bundle WHERE b.%s IN (?,?,?,?)" % column, tries).fetchone()
+            out: Dict[str, Any] = {}
+            if r:
+                f = json.loads(r["facts"] or "{}")
+                f["bundle_info"] = json.loads(r["details"] or "{}") if r["details"] else {}
+                seen = self.sandboxed(r["path"], f)
+                own = patterns.is_sandboxed(f) if seen is None else "runs in a sandbox" if seen else ""
+                shown = self.show(r["path"])
+                agents = self.con.execute("SELECT COUNT(*) FROM launchd_jobs WHERE binary_id=? AND domain LIKE '%agent%'",
+                                          (r["id"],)).fetchone()[0]
+                out = {"path": shown, "root": bool(r["run_as_root"]), "also_user": bool(r["run_as_root"] and agents),
+                       "sandbox": own, "apple": bool(r["is_apple"]) or shown.startswith("/System/"),
+                       "extracts": "unarchive" in (f.get("imports") or {})}
+            self.cache[path] = out
+        return self.cache[path]
+
+    def main(self, bundle: str, details: Dict[str, Any]) -> str:
+        """The program that the bundle names, not a helper next to it."""
+        rows = [r[0] for r in self.con.execute("SELECT path FROM binaries WHERE bundle=? ORDER BY is_helper_tool, "
+                                               "length(path)", (bundle,))]
+        exe = details.get("executable")
+        return next((p for p in rows if exe and p.endswith("/MacOS/" + exe)),
+                    next((p for p in rows if os.path.basename(p) == exe), rows[0] if rows else bundle))
+
+
+def _port(proto: str, port: str) -> str:
+    """Launchd files may give a service name: the same port has one spelling."""
+    if not port.isdigit():
+        try:
+            port = str(socket.getservbyname(port, proto))
+        except OSError:
+            pass
+    return "%s %s" % (proto, port)
+
+
+# --------------------------------------------------------------------------
 # The three areas
 # --------------------------------------------------------------------------
 def _start(profiles: Iterable[str], name: str) -> str:
     return next((p for p in sorted(profiles) if os.path.basename(p) == name), "")
 
 
-def browser(con, profiles: Dict[str, Set[surface.Rule]], sysroot: str = "/") -> Dict[str, Any]:
+def browser(con, profiles: Dict[str, Set[surface.Rule]], programs: Programs) -> Dict[str, Any]:
     rows: Dict[str, Dict[str, Any]] = {}
     counts = {}
     for p in sorted(x for x in profiles if WEB_PROFILE_RE.search(x)):
@@ -147,14 +214,15 @@ def browser(con, profiles: Dict[str, Set[surface.Rule]], sysroot: str = "/") -> 
     judged: Dict[str, Dict[str, Any]] = {}
     for n, r in rows.items():
         s = served.get(n) or {}
-        r.update(program=surface._short(s.get("path") or s.get("program") or "", sysroot), user=s.get("user") or "", root=False, sandbox="",
+        r.update(program=programs.show(s.get("path") or s.get("program") or ""), user=s.get("user") or "", root=False, sandbox="",
                  mig=False, inputs=[], checks=[])
         if s.get("path"):
             j = judged.get(s["path"])
             if j is None:
                 f = json.loads(s["facts"] or "{}")
                 f["bundle_info"] = json.loads(s["details"] or "{}") if s["details"] else {}
-                j = judged[s["path"]] = reach.judge(f)
+                j = judged[s["path"]] = reach.judge(f, programs.sandboxed(s["path"], f))
+            r["also_user"] = programs.get(s["path"]).get("also_user", False)
             r.update({k: j[k] for k in ("root", "sandbox", "mig", "inputs", "checks")})
         r["weight"] = max((60 if w == PAGE else 40) - _penalty(h) for w, h in r["from"].items())
         if r["program"]:
@@ -194,32 +262,19 @@ def kernel(con, profiles: Dict[str, Set[surface.Rule]]) -> Dict[str, Any]:
             "items": sorted(rows.values(), key=lambda r: (-r["weight"], r["class"]))}
 
 
-def network(con, sysroot: str = "/") -> Dict[str, Any]:
+def network(con, programs: Programs, live: bool) -> Dict[str, Any]:
     items: List[Dict[str, Any]] = []
-    bins = {}
-    root = sysroot.rstrip("/")
-
-    def facts(path: str) -> Dict[str, Any]:
-        """Root, own sandbox and vendor of a program; empty when it is not in the scan."""
-        if path not in bins:
-            r = con.execute("SELECT b.facts, b.is_apple, b.run_as_root, bu.details FROM binaries b LEFT JOIN bundles bu "
-                            "ON bu.path=b.bundle WHERE b.path IN (?,?) OR b.realpath=?", (path, root + path, path)).fetchone()
-            if r:
-                f = json.loads(r["facts"] or "{}")
-                f["bundle_info"] = json.loads(r["details"] or "{}") if r["details"] else {}
-                bins[path] = {"root": bool(r["run_as_root"]), "sandbox": patterns.is_sandboxed(f),
-                              "apple": bool(r["is_apple"]), "extracts": "unarchive" in (f.get("imports") or {})}
-            else:
-                bins[path] = {}
-        return bins[path]
+    facts = programs.get
 
     def add(way: str, weight: int, path: str, text: str, **more) -> None:
         f = facts(path)
         if f:
             weight += 15 * f["root"] + 10 * (not f["sandbox"]) + 10 * f["extracts"] - 30 * (not f["apple"])
-        items.append(dict(way=way, weight=weight, program=surface._short(path, sysroot), text=text, root=f.get("root", False),
+        items.append(dict(way=way, weight=weight, program=f.get("path") or programs.show(path), text=text,
+                          root=f.get("root", False), also_user=f.get("also_user", False),
                           sandbox=f.get("sandbox", ""), extracts=f.get("extracts", False),
-                          apple=f.get("apple", path.startswith(("/System/", "/usr/")) and not path.startswith("/usr/local/")), known=bool(f), **more))
+                          apple=f.get("apple", path.startswith(("/System/", "/usr/"))
+                                      and not path.startswith("/usr/local/")), known=bool(f), **more))
 
     # 1. nobody clicks: a message, a push or a file that only arrives
     rights: Dict[str, Dict[str, int]] = {}
@@ -239,27 +294,35 @@ def network(con, sysroot: str = "/") -> Dict[str, Any]:
             what = FILE_READERS["com.apple.spotlight.import" if bundle.endswith(".mdimporter")
                                 else "com.apple.quicklook.preview"]
         if what:
-            r = con.execute("SELECT path FROM binaries WHERE bundle=? ORDER BY length(path) LIMIT 1", (bundle,)).fetchone()
             types = d.get("extension_types") or []
-            add("no click", 25, r[0] if r else bundle, what + (" (%s%s)" % (
+            add("no click", 25, programs.main(bundle, d), what + (" (%s%s)" % (
                 ", ".join(types[:4]), ", ..." if len(types) > 4 else "") if types else ""), types=types)
     # 2. open ports
     ports: Dict[Tuple[str, str], Set[str]] = {}
-    for program, proto, port, scope in con.execute("SELECT program, proto, port, scope FROM listeners"):
-        ports.setdefault((program, scope), set()).add("%s %s" % (proto, port))
+    seen = set()
+    for source, program, proto, port, scope in con.execute("SELECT source, program, proto, port, scope FROM listeners"):
+        ports.setdefault((program, scope), set()).add(_port(proto, port))
+        if source == "seen open":  # launchd itself holds the port of a job that has not started
+            seen.add(_port(proto, port))
+    claimed = {p for (program, _s), ps in ports.items() if program != "/sbin/launchd" for p in ps}
     for (program, scope), ps in ports.items():
-        add("open port", 45 if scope == "network" else 5, program, "listens on %s (%s)" % (", ".join(sorted(ps)), scope),
-            ports=sorted(ps), scope=scope)
+        if program == "/sbin/launchd":  # it holds the ports of jobs that are listed with their own program
+            ps = ps - claimed
+            if not ps:
+                continue
+        closed = live and not ps & seen
+        add("open port", (45 if scope == "network" else 5) - 20 * closed, program, "%s %s (%s)%s" % (
+            "may listen on" if closed else "listens on", ", ".join(sorted(ps)), scope,
+            ", if its job is turned on: the port was not open during the scan" if closed else ""),
+            ports=sorted(ps), scope=scope, seen=not closed)
     # 3. one click
-    for bundle, schemes, types in con.execute("SELECT path, url_schemes, document_types FROM bundles"):
+    for bundle, schemes, types, details in con.execute("SELECT path, url_schemes, document_types, details FROM bundles"):
         schemes, types = ([x for x in (v or "").split(",") if x] for v in (schemes, types))
         if not schemes and not types:
             continue
-        r = con.execute("SELECT path FROM binaries WHERE bundle=? ORDER BY is_helper_tool, length(path) LIMIT 1",
-                        (bundle,)).fetchone()
         parts = ["%s %s%s" % (label, ", ".join(v[:6]), " and %d more" % (len(v) - 6) if len(v) > 6 else "")
                  for label, v in (("links", schemes), ("files", types)) if v]
-        add("one click", 25 if schemes else 10, r[0] if r else bundle, "opens " + "; ".join(parts), schemes=schemes,
+        add("one click", 25 if schemes else 10, programs.main(bundle, json.loads(details or "{}")), "opens " + "; ".join(parts), schemes=schemes,
             types=types)
     items.sort(key=lambda x: (-x["weight"], x["program"], x["text"]))
     ways: Dict[str, int] = {}
@@ -270,7 +333,6 @@ def network(con, sysroot: str = "/") -> Dict[str, Any]:
 
 def build(con) -> Dict[str, Any]:
     meta = db.get_meta(con)
-    root = str(meta.get("sysroot") or "/")
     notes = []
     profiles: Dict[str, Set[surface.Rule]] = {}
     if not isinstance(meta.get("surface"), dict):
@@ -283,8 +345,12 @@ def build(con) -> Dict[str, Any]:
             notes.append("no WebKit profile in this scan: scan the whole system, or add its Frameworks folders")
         if not meta.get("live"):
             notes.append("not a scan of a running Mac: only the ports that launchd opens are known")
-    out = {"notes": notes, "browser": browser(con, profiles, root), "kernel": kernel(con, profiles),
-           "network": network(con, root)}
+        if meta.get("live") and not isinstance(meta.get("sandboxed"), dict):
+            notes.append("run `machawkeye reach` on this scan first: it asks macOS which running programs have a sandbox, "
+                         "and without it that label comes from files and can be wrong")
+    programs = Programs(con, meta, profiles)
+    out = {"notes": notes, "browser": browser(con, profiles, programs), "kernel": kernel(con, profiles),
+           "network": network(con, programs, bool(meta.get("live")))}
     rewards = {c["id"]: c.get("reward") or bounty.REWARDS[c["bucket"]]["reward"] for c in bounty.CATEGORIES}
     for a in AREAS:
         out[a]["reward"] = rewards[a]
